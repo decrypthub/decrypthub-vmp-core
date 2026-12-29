@@ -296,32 +296,92 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         from elftools.elf.elffile import ELFFile
         from elftools.elf.relocation import RelocationSection
         from elftools.elf.sections import SymbolTableSection
+        from .binary_loader import (
+            _DT_ANDROID_RELA_TAGS,
+            _DT_ANDROID_RELASZ_TAGS,
+            _SHT_ANDROID_RELA_TYPES,
+            decode_android_rela_aps2,
+        )
         import io
 
         assert self.img is not None
+        # 1) Apply all relative relocations collected by binary_loader (covers .rela.dyn
+        #    R_AARCH64_RELATIVE, .relr.dyn SHT_RELR/DT_RELR, and SHT_ANDROID_RELA APS2).
+        for slot_va, addend in self.img.relatives.items():
+            self.uc.mem_write(
+                slot_va + self.image_slide,
+                struct.pack("<Q", (self.image_slide + addend) & 0xFFFFFFFFFFFFFFFF),
+            )
+
+        # 2) Apply symbolic and remaining RELA / APS2 relocations.
         elf = ELFFile(io.BytesIO(self.img.data))
+
+        def _apply_one_elf_rel(r_type: int, r_off: int, r_add: int, symtab: Any, si: int) -> None:
+            # R_AARCH64_RELATIVE = 1027
+            if r_type == 1027:
+                self.uc.mem_write(r_off, struct.pack("<Q", (self.image_slide + r_add) & 0xFFFFFFFFFFFFFFFF))
+            # R_AARCH64_ABS64=257, R_AARCH64_GLOB_DAT=1025, R_AARCH64_JUMP_SLOT=1026
+            elif r_type in (257, 1025, 1026) and isinstance(symtab, SymbolTableSection):
+                sym = symtab.get_symbol(si) if si else None
+                if sym and sym.name:
+                    val = int(sym["st_value"])
+                    if sym.name in ("__stack_chk_guard", "___stack_chk_guard") and val == 0:
+                        target = _TLS_BASE + 0x28 + r_add
+                    elif val > 0:
+                        target = val + self.image_slide + r_add
+                    else:
+                        target = self._get_or_create_stub(sym.name) + r_add
+                    self.uc.mem_write(r_off, struct.pack("<Q", target & 0xFFFFFFFFFFFFFFFF))
+
+        saw_aps2 = False
+        dynsym: Any = None
         for sec in elf.iter_sections():
-            if not isinstance(sec, RelocationSection):
-                continue
-            symtab = elf.get_section(sec["sh_link"])
-            for rel in sec.iter_relocations():
-                r_type = rel["r_info_type"]
-                r_off = int(rel["r_offset"]) + self.image_slide
-                r_add = int(rel["r_addend"]) if rel.is_RELA() else 0
-                # R_AARCH64_RELATIVE = 1027
-                if r_type == 1027:
-                    self.uc.mem_write(r_off, struct.pack("<Q", (self.image_slide + r_add) & 0xFFFFFFFFFFFFFFFF))
-                # R_AARCH64_ABS64=257, R_AARCH64_GLOB_DAT=1025, R_AARCH64_JUMP_SLOT=1026
-                elif r_type in (257, 1025, 1026) and isinstance(symtab, SymbolTableSection):
-                    si = rel["r_info_sym"]
-                    sym = symtab.get_symbol(si) if si else None
-                    if sym and sym.name:
-                        val = int(sym["st_value"])
-                        if val > 0:
-                            target = val + self.image_slide + r_add
-                        else:
-                            target = self._get_or_create_stub(sym.name)
-                        self.uc.mem_write(r_off, struct.pack("<Q", target & 0xFFFFFFFFFFFFFFFF))
+            if isinstance(sec, SymbolTableSection) and (sec.name == ".dynsym" or sec["sh_type"] == "SHT_DYNSYM"):
+                dynsym = sec
+        for sec in elf.iter_sections():
+            if isinstance(sec, RelocationSection):
+                symtab = elf.get_section(sec["sh_link"])
+                for rel in sec.iter_relocations():
+                    _apply_one_elf_rel(
+                        int(rel["r_info_type"]),
+                        int(rel["r_offset"]) + self.image_slide,
+                        int(rel["r_addend"]) if rel.is_RELA() else 0,
+                        symtab,
+                        int(rel["r_info_sym"]),
+                    )
+            elif sec["sh_type"] in _SHT_ANDROID_RELA_TYPES:
+                saw_aps2 = True
+                symtab = elf.get_section(sec["sh_link"]) if sec["sh_link"] else dynsym
+                for r_off, r_info, r_add in decode_android_rela_aps2(sec.data()):
+                    _apply_one_elf_rel(
+                        r_info & 0xFFFFFFFF,
+                        r_off + self.image_slide,
+                        r_add,
+                        symtab,
+                        (r_info >> 32) & 0xFFFFFFFF,
+                    )
+        if not saw_aps2:
+            aps2_va = aps2_sz = 0
+            for seg in elf.iter_segments():
+                if seg["p_type"] != "PT_DYNAMIC":
+                    continue
+                for tag in seg.iter_tags():
+                    dt = tag.entry.d_tag
+                    if dt in _DT_ANDROID_RELA_TAGS:
+                        aps2_va = int(tag.entry.d_val)
+                    elif dt in _DT_ANDROID_RELASZ_TAGS:
+                        aps2_sz = int(tag.entry.d_val)
+            if aps2_va and aps2_sz:
+                raw = self.img.read_va(aps2_va, aps2_sz)
+                if raw:
+                    for r_off, r_info, r_add in decode_android_rela_aps2(raw):
+                        _apply_one_elf_rel(
+                            r_info & 0xFFFFFFFF,
+                            r_off + self.image_slide,
+                            r_add,
+                            dynsym,
+                            (r_info >> 32) & 0xFFFFFFFF,
+                        )
 
     def load_snapshot_bundle(self, bundle_dir: str | Path, *, binary_override: str | Path | None = None) -> dict[str, Any]:
         """Load a standardized `emu_bundle/` captured from a live device (including cached lazy pages)."""

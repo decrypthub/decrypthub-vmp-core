@@ -162,6 +162,106 @@ class LoadedImage:
         ]
 
 
+_SHT_RELR_TYPES = {"SHT_RELR", 19, 0x6FFFFF00}
+_SHT_ANDROID_RELA_TYPES = {"SHT_ANDROID_RELA", 0x60000002}
+_DT_RELR_TAGS = {"DT_RELR", 36, 0x6FFFE000}
+_DT_RELRSZ_TAGS = {"DT_RELRSZ", 35, 0x6FFFE001}
+_DT_ANDROID_RELA_TAGS = {"DT_ANDROID_RELA", 0x6000000F}
+_DT_ANDROID_RELASZ_TAGS = {"DT_ANDROID_RELASZ", 0x60000010}
+
+
+def _decode_sleb128(buf: bytes, pos: int) -> tuple[int, int]:
+    result = 0
+    shift = 0
+    size = len(buf)
+    while pos < size:
+        b = buf[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        shift += 7
+        if not (b & 0x80):
+            if b & 0x40:
+                result |= -(1 << shift)
+            return result, pos
+        if shift > 70:
+            break
+    raise ValueError("Truncated SLEB128 in packed Android relocations")
+
+
+def decode_elf64_relr(raw: bytes) -> list[int]:
+    """Decode ELF64 `SHT_RELR` / `DT_RELR` relative relocation addresses."""
+    addrs: list[int] = []
+    where = 0
+    n = len(raw) // 8
+    for i in range(n):
+        entry = struct.unpack_from("<Q", raw, i * 8)[0]
+        if (entry & 1) == 0:
+            where = entry
+            addrs.append(where)
+            where += 8
+        else:
+            bitmap = entry >> 1
+            bit = 0
+            while bitmap:
+                if bitmap & 1:
+                    addrs.append(where + bit * 8)
+                bitmap >>= 1
+                bit += 1
+            where += 63 * 8
+    return addrs
+
+
+def decode_android_rela_aps2(raw: bytes) -> list[tuple[int, int, int]]:
+    """Decode AOSP bionic APS2 (`SHT_ANDROID_RELA` / `DT_ANDROID_RELA`) SLEB128 packed RELA entries.
+
+    Returns a list of `(r_offset, r_info, r_addend)` tuples.
+    """
+    if len(raw) < 4 or raw[:4] != b"APS2":
+        return []
+    pos = 4
+    num_relocs, pos = _decode_sleb128(raw, pos)
+    r_offset, pos = _decode_sleb128(raw, pos)
+    r_addend = 0
+    out: list[tuple[int, int, int]] = []
+    while len(out) < num_relocs and pos < len(raw):
+        group_size, pos = _decode_sleb128(raw, pos)
+        if group_size <= 0:
+            break
+        group_flags, pos = _decode_sleb128(raw, pos)
+        grouped_by_info = bool(group_flags & 1)
+        grouped_by_offset_delta = bool(group_flags & 2)
+        grouped_by_addend = bool(group_flags & 4)
+        group_has_addend = bool(group_flags & 8)
+
+        group_offset_delta = 0
+        if grouped_by_offset_delta:
+            group_offset_delta, pos = _decode_sleb128(raw, pos)
+        r_info = 0
+        if grouped_by_info:
+            r_info, pos = _decode_sleb128(raw, pos)
+        if group_has_addend and grouped_by_addend:
+            delta_addend, pos = _decode_sleb128(raw, pos)
+            r_addend += delta_addend
+        elif not group_has_addend:
+            r_addend = 0
+
+        for _ in range(group_size):
+            if grouped_by_offset_delta:
+                r_offset += group_offset_delta
+            else:
+                delta_off, pos = _decode_sleb128(raw, pos)
+                r_offset += delta_off
+            if not grouped_by_info:
+                r_info, pos = _decode_sleb128(raw, pos)
+            if group_has_addend and not grouped_by_addend:
+                delta_addend, pos = _decode_sleb128(raw, pos)
+                r_addend += delta_addend
+            out.append((r_offset, r_info, r_addend))
+            if len(out) >= num_relocs:
+                break
+    return out
+
+
 def _load_elf(path: Path, data: bytes) -> LoadedImage:
     from elftools.elf.elffile import ELFFile
     from elftools.elf.relocation import RelocationSection
@@ -184,12 +284,40 @@ def _load_elf(path: Path, data: bytes) -> LoadedImage:
             writable=bool(flags & 2),
             executable=bool(flags & 1),
         ))
+
+    def _apply_relr_raw(raw: bytes) -> None:
+        for slot_va in decode_elf64_relr(raw):
+            slot_bytes = img.read_va(slot_va, 8)
+            if slot_bytes is not None and len(slot_bytes) == 8:
+                val = struct.unpack("<Q", slot_bytes)[0]
+                img.relatives[slot_va] = val
+
+    def _apply_aps2_raw(raw: bytes, symtab: Any) -> None:
+        for r_off, r_info, r_add in decode_android_rela_aps2(raw):
+            r_type = r_info & 0xFFFFFFFF
+            if r_type == 1027:  # R_AARCH64_RELATIVE
+                if r_add >= 0:
+                    img.relatives[r_off] = r_add
+                continue
+            if isinstance(symtab, SymbolTableSection):
+                si = (r_info >> 32) & 0xFFFFFFFF
+                if si:
+                    sym = symtab.get_symbol(si)
+                    if sym and sym.name:
+                        img.imports[r_off] = sym.name
+                        if r_add:
+                            img.import_addends[r_off] = r_add
+
+    saw_relr_sec = False
+    saw_aps2_sec = False
+    dynsym: Any = None
     for sec in elf.iter_sections():
+        sh_type = sec["sh_type"]
         sh_flags = int(sec["sh_flags"])
         sh_addr = int(sec["sh_addr"])
         sh_size = int(sec["sh_size"])
         sh_off = int(sec["sh_offset"])
-        if sec["sh_type"] != "SHT_NOBITS" and sh_size > 0 and sh_addr > 0:
+        if sh_type != "SHT_NOBITS" and sh_size > 0 and sh_addr > 0:
             img.sections.append(Section(
                 name=sec.name,
                 segment="",
@@ -200,6 +328,8 @@ def _load_elf(path: Path, data: bytes) -> LoadedImage:
                 writable=bool(sh_flags & 0x1),
             ))
         if isinstance(sec, SymbolTableSection):
+            if sec.name == ".dynsym" or sh_type == "SHT_DYNSYM":
+                dynsym = sec
             for sym in sec.iter_symbols():
                 val = int(sym["st_value"])
                 if sym.name and val > 0:
@@ -221,6 +351,41 @@ def _load_elf(path: Path, data: bytes) -> LoadedImage:
                         sym = symtab.get_symbol(si)
                         if sym and sym.name:
                             img.imports[r_off] = sym.name
+                            if rel.is_RELA() and int(rel["r_addend"]):
+                                img.import_addends[r_off] = int(rel["r_addend"])
+        elif sh_type in _SHT_RELR_TYPES or sec.name == ".relr.dyn":
+            saw_relr_sec = True
+            _apply_relr_raw(sec.data())
+        elif sh_type in _SHT_ANDROID_RELA_TYPES:
+            saw_aps2_sec = True
+            link_sec = elf.get_section(sec["sh_link"]) if sec["sh_link"] else dynsym
+            _apply_aps2_raw(sec.data(), link_sec)
+
+    # Fallback for stripped / sectionless ELFs via PT_DYNAMIC tags
+    if not saw_relr_sec or not saw_aps2_sec:
+        relr_va = relr_sz = aps2_va = aps2_sz = 0
+        for seg in elf.iter_segments():
+            if seg["p_type"] != "PT_DYNAMIC":
+                continue
+            for tag in seg.iter_tags():
+                dt = tag.entry.d_tag
+                dv = int(tag.entry.d_val)
+                if dt in _DT_RELR_TAGS:
+                    relr_va = dv
+                elif dt in _DT_RELRSZ_TAGS:
+                    relr_sz = dv
+                elif dt in _DT_ANDROID_RELA_TAGS:
+                    aps2_va = dv
+                elif dt in _DT_ANDROID_RELASZ_TAGS:
+                    aps2_sz = dv
+        if not saw_relr_sec and relr_va and relr_sz:
+            raw = img.read_va(relr_va, relr_sz)
+            if raw:
+                _apply_relr_raw(raw)
+        if not saw_aps2_sec and aps2_va and aps2_sz:
+            raw = img.read_va(aps2_va, aps2_sz)
+            if raw:
+                _apply_aps2_raw(raw, dynsym)
     return img
 
 

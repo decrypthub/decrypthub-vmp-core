@@ -315,3 +315,46 @@ def test_macho_chained_fixups_lse_darwin_varargs_and_non_svc_trap(tmp_path: Path
     r_brk = wb.run_call(wb.image_slide + 0x10C0, [], max_insns=1000)
     assert r_brk["completed"] is False
     assert len(r_brk["syscalls"]) == 1 and r_brk["syscalls"][0]["abi"] == "fault"
+
+
+def test_elf64_relr_and_android_aps2_decoders():
+    """Regression (0.1.1): ELF64 SHT_RELR / DT_RELR and Android APS2 SHT_ANDROID_RELA decoding."""
+    from decrypthub_vmp_core.binary_loader import decode_android_rela_aps2, decode_elf64_relr
+
+    # RELR: base 0x2000 (emits 0x2000, where=0x2008), then bitmap with bits 0 and 2 set (emits 0x2008 and 0x2018)
+    raw_relr = struct.pack("<QQ", 0x2000, 1 | (1 << 1) | (1 << 3))
+    assert decode_elf64_relr(raw_relr) == [0x2000, 0x2008, 0x2018]
+
+    # APS2: 2 relocs, base offset 0x3000, group_size=2, flags=(grouped_by_info=1 | grouped_by_offset_delta=2 | group_has_addend=8)
+    def _enc_sleb(v: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = v & 0x7F
+            v >>= 7
+            if (v == 0 and (b & 0x40) == 0) or (v == -1 and (b & 0x40) != 0):
+                out.append(b)
+                return bytes(out)
+            out.append(b | 0x80)
+
+    aps2 = b"APS2" + b"".join([
+        _enc_sleb(2),          # num_relocs
+        _enc_sleb(0x3000),     # initial r_offset
+        _enc_sleb(2),          # group_size
+        _enc_sleb(1 | 2 | 8),  # grouped_by_info | grouped_by_offset_delta | group_has_addend
+        _enc_sleb(8),          # group_offset_delta
+        _enc_sleb(1027),       # r_info = R_AARCH64_RELATIVE
+        _enc_sleb(0x1000),     # addend delta #1 -> 0x1000
+        _enc_sleb(0x40),       # addend delta #2 -> 0x1040
+    ])
+    assert decode_android_rela_aps2(aps2) == [
+        (0x3008, 1027, 0x1000),
+        (0x3010, 1027, 0x1040),
+    ]
+
+    # Page-boundary read_cstr regression: string sitting at end of a mapped page before an unmapped gap
+    wb = Arm64EmuWorkbench()
+    page_base = 0x2000_0000
+    wb.uc.mem_map(page_base, 0x1000)
+    s_addr = page_base + 0x1000 - 18
+    wb.uc.mem_write(s_addr, b"/proc/self/status\x00")
+    assert wb.read_cstr(s_addr) == b"/proc/self/status"

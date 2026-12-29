@@ -89,11 +89,25 @@ class PosixStubsMixin:
         return self.alloc_bytes(raw + b"\x00")
 
     def read_cstr(self, addr: int, max_len: int = 4096) -> bytes:
-        if addr == 0:
+        if addr == 0 or max_len <= 0:
             return b""
-        raw = bytes(self.uc.mem_read(addr, min(max_len, 4096)))
-        nul = raw.find(b"\x00")
-        return raw[:nul] if nul >= 0 else raw
+        limit = min(max_len, 4096)
+        out = bytearray()
+        cur = addr
+        while len(out) < limit:
+            to_page_end = 0x1000 - (cur & 0xFFF)
+            chunk_len = min(limit - len(out), to_page_end)
+            try:
+                chunk = bytes(self.uc.mem_read(cur, chunk_len))
+            except UcError:
+                break
+            nul = chunk.find(b"\x00")
+            if nul >= 0:
+                out.extend(chunk[:nul])
+                break
+            out.extend(chunk)
+            cur += chunk_len
+        return bytes(out)
 
     def _register_stub(self, name: str, fn: Callable[[], None]) -> int:
         addr = self._stub_cursor
