@@ -235,7 +235,7 @@ def _fold_field_bitop(node: tuple[Any, ...], op_kind: str, imm1: int = 0, imm2: 
             return _const_e(0)
         return _make_field_e(w, off, lsb + imm1, cur_mask >> imm1)
     if op_kind == "ubfx":
-        if imm2 <= 0 or imm1 < 0 or lsb + imm1 >= w * 8:
+        if imm2 <= 0 or imm2 > 64 or imm1 < 0 or lsb + imm1 >= w * 8:
             return _const_e(0)
         new_mask = (cur_mask >> imm1) & ((1 << imm2) - 1)
         return _make_field_e(w, off, lsb + imm1, new_mask)
@@ -443,6 +443,10 @@ def _vm_expr_fmt(e: tuple[Any, ...], *, concrete: bool = False, depth: int = 0) 
             return f"ror32({ls}, {rs})"
         if op == "rol32":
             return f"rol32({ls}, {rs})"
+        if op == "sdiv":
+            return f"((int64_t)({ls}) / (int64_t)({rs}))"
+        if op == "asr":
+            return f"((int64_t)({ls}) >> {rs})"
         lp = f"({ls})" if l[0] == "bin" else ls
         rp = f"({rs})" if r[0] == "bin" else rs
         return f"{lp} {op} {rp}"
@@ -873,6 +877,42 @@ def _lift_vm_handler_body(
                 })
             continue
 
+        if mnem in {"ldp", "ldnp"} and len(ops) >= 3 and vsp_c:
+            d0, d1 = _canon_reg(ops[0]), _canon_reg(ops[1])
+            base, idx_r, _sh, imm_off, wb_d = _parse_mem_bracket(ops, 2)
+            w_bytes = _load_store_width_bytes("ldr", ops[0])
+            if base == vsp_c and idx_r is None and w_bytes == vsp_elem_bytes:
+                eff_vsp_off = vsp_delta + imm_off
+                if wb_d:
+                    vsp_delta += wb_d
+                    reg_env[vsp_c] = _bin_e("+", _sym_e("VSP"), _const_e(vsp_delta), mba_cnt) if vsp_delta >= 0 else _bin_e("-", _sym_e("VSP"), _const_e(-vsp_delta), mba_cnt)
+                if (eff_vsp_off % vsp_elem_bytes) == 0:
+                    slot0 = eff_vsp_off // vsp_elem_bytes
+                    if _CANON_REG_RE.match(d0) and d0 != vsp_c:
+                        reg_env[d0] = ("vstack", slot0)
+                        if d0 == "x0":
+                            reg_env_dirty_x0 = True
+                    if _CANON_REG_RE.match(d1) and d1 != vsp_c:
+                        reg_env[d1] = ("vstack", slot0 + 1)
+                        if d1 == "x0":
+                            reg_env_dirty_x0 = True
+                continue
+
+        if mnem in {"stp", "stnp"} and len(ops) >= 3 and vsp_c:
+            v0, v1 = _eval_op(ops[0]), _eval_op(ops[1])
+            base, idx_r, _sh, imm_off, wb_s = _parse_mem_bracket(ops, 2)
+            w_bytes = _load_store_width_bytes("str", ops[0])
+            if base == vsp_c and idx_r is None and w_bytes == vsp_elem_bytes:
+                eff_vsp_off = vsp_delta + imm_off
+                if wb_s:
+                    vsp_delta += wb_s
+                    reg_env[vsp_c] = _bin_e("+", _sym_e("VSP"), _const_e(vsp_delta), mba_cnt) if vsp_delta >= 0 else _bin_e("-", _sym_e("VSP"), _const_e(-vsp_delta), mba_cnt)
+                if (eff_vsp_off % vsp_elem_bytes) == 0:
+                    slot0 = eff_vsp_off // vsp_elem_bytes
+                    effects.append({"kind": "vstack_store", "slotOff": slot0, "valExpr": v0})
+                    effects.append({"kind": "vstack_store", "slotOff": slot0 + 1, "valExpr": v1})
+                continue
+
         if _LOAD_RE.match(mnem) and len(ops) >= 2 and mnem not in {"ldp", "ldnp"}:
             dst = _canon_reg(ops[0])
             if not _CANON_REG_RE.match(dst):
@@ -1006,11 +1046,12 @@ def _lift_vm_handler_body(
             wid_e = _eval_op(ops[3])
             if lsb_e[0] == "const" and wid_e[0] == "const":
                 b_lsb, b_wid = int(lsb_e[1]), int(wid_e[1])
-                if src_e[0] == "field":
-                    bf_e = _fold_field_bitop(src_e, "ubfx", b_lsb, b_wid)
-                else:
-                    bf_e = _bin_e("&", _bin_e(">>", src_e, lsb_e, mba_cnt), _const_e((1 << b_wid) - 1), mba_cnt)
-                expr = _un_e(f"sxt{b_wid}", bf_e, mba_cnt) if mnem == "sbfx" else bf_e
+                if 0 <= b_lsb < 64 and 0 < b_wid <= 64:
+                    if src_e[0] == "field":
+                        bf_e = _fold_field_bitop(src_e, "ubfx", b_lsb, b_wid)
+                    else:
+                        bf_e = _bin_e("&", _bin_e(">>", src_e, lsb_e, mba_cnt), _const_e((1 << b_wid) - 1), mba_cnt)
+                    expr = _un_e(f"sxt{b_wid}", bf_e, mba_cnt) if mnem == "sbfx" else bf_e
         elif mnem == "extr" and len(ops) >= 4 and _canon_reg(ops[1]) == _canon_reg(ops[2]):
             expr = _bin_e("ror32" if is_w_dst else "ror", _eval_op(ops[1]), _eval_op(ops[3]), mba_cnt)
         elif mnem in {"rev", "rev32"} and len(ops) >= 2:
@@ -1043,8 +1084,10 @@ def _lift_vm_handler_body(
                 expr = _bin_e("&", lhs, _un_e("~", rhs, mba_cnt), mba_cnt)
             elif mnem == "mul":
                 expr = _bin_e("*", lhs, rhs, mba_cnt)
-            elif mnem in {"udiv", "sdiv"}:
+            elif mnem == "udiv":
                 expr = _bin_e("/", lhs, rhs, mba_cnt)
+            elif mnem == "sdiv":
+                expr = _bin_e("sdiv", lhs, rhs, mba_cnt)
             elif mnem == "lsl":
                 expr = _bin_e("<<", lhs, rhs, mba_cnt)
             elif mnem == "lsr":
@@ -1058,6 +1101,8 @@ def _lift_vm_handler_body(
             acc = _eval_op(ops[3])
             expr = _bin_e("+" if mnem == "madd" else "-", acc, prod, mba_cnt)
         if expr is not None:
+            if _expr_size(expr, limit=49) > 48:
+                expr = _sym_e(f"tmp_{dst}_{len(effects)}")
             reg_env[dst] = expr
             if dst == "x0" and expr[0] != "const":
                 reg_env_dirty_x0 = True

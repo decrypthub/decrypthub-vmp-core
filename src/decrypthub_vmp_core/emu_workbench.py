@@ -27,6 +27,7 @@ try:
         UC_HOOK_MEM_WRITE,
         UC_HOOK_MEM_WRITE_UNMAPPED,
         UC_MEM_WRITE,
+        UC_MEM_WRITE_UNMAPPED,
         UC_MODE_ARM,
         UC_PROT_ALL,
         UC_PROT_EXEC,
@@ -41,6 +42,7 @@ except ImportError:  # pragma: no cover
     UC_ARCH_ARM64 = UC_HOOK_BLOCK = UC_HOOK_CODE = UC_HOOK_INTR = 0
     UC_HOOK_MEM_READ = UC_HOOK_MEM_READ_UNMAPPED = UC_HOOK_MEM_WRITE = UC_HOOK_MEM_WRITE_UNMAPPED = 0
     UC_MEM_WRITE = 17
+    UC_MEM_WRITE_UNMAPPED = 20
     UC_MODE_ARM = UC_PROT_ALL = UC_PROT_EXEC = UC_PROT_READ = UC_PROT_WRITE = 0
     Uc = A = None  # type: ignore[assignment]
     _XREGS = []
@@ -100,6 +102,12 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                 "(install with: pip install capstone unicorn pyelftools)"
             )
         self.uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+        # Enable ARMv8.1+ LSE atomics (ldaddal/casal) & ARMv8.3+ PAC emitted by Xcode for iOS/macOS arm64/arm64e
+        if hasattr(A, "UC_CPU_ARM64_MAX") and hasattr(self.uc, "ctl_set_cpu_model"):
+            try:
+                self.uc.ctl_set_cpu_model(A.UC_CPU_ARM64_MAX)
+            except Exception:
+                pass
         self.md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
         self.image_base = image_base
         self.tracer_pid = tracer_pid
@@ -206,7 +214,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             "page": hex(page),
             "accessAddr": hex(address),
             "size": int(size),
-            "op": "write" if access == UC_HOOK_MEM_WRITE_UNMAPPED else "read",
+            "op": "write" if access == UC_MEM_WRITE_UNMAPPED else "read",
             "source": source,
             "pc": hex(uc.reg_read(A.UC_ARM64_REG_PC)),
         })
@@ -231,21 +239,58 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
     # ------------------------------------------------------------------
     def load_image(self, path: str | Path) -> None:
         self.img = load_binary(path)
-        min_va = min(seg.vaddr for seg in self.img.segments)
-        max_va = max(seg.vaddr + seg.memsz for seg in self.img.segments)
-        # If ELF starts near 0 (PIE), relocate to self.image_base
+        loadable = [
+            seg for seg in self.img.segments
+            if seg.memsz > 0
+            and seg.name != "__PAGEZERO"
+            and (seg.filesz > 0 or seg.readable or seg.writable or seg.executable)
+        ]
+        if not loadable:
+            raise ValueError(f"Binary image contains no loadable segments: {path}")
+        min_va = min(seg.vaddr for seg in loadable)
+        # Relocate PIE ELF / Mach-O dylib starting near 0 to self.image_base; preserve Mach-O MH_EXECUTE at 0x100000000
         self.image_slide = self.image_base if min_va < 0x10000000 else 0
-        lo = _align_down(min_va + self.image_slide)
-        hi = _align_up(max_va + self.image_slide)
-        self.uc.mem_map(lo, hi - lo, UC_PROT_ALL)
-        for seg in self.img.segments:
+        # Map merged page-aligned segment intervals individually so huge Mach-O gaps never cause OOM or collide with heap/stubs
+        intervals = sorted(
+            (_align_down(seg.vaddr + self.image_slide), _align_up(seg.vaddr + seg.memsz + self.image_slide))
+            for seg in loadable
+        )
+        merged: list[list[int]] = []
+        for lo, hi in intervals:
+            if merged and lo <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], hi)
+            else:
+                merged.append([lo, hi])
+        for lo, hi in merged:
+            if hi > lo:
+                self.uc.mem_map(lo, hi - lo, UC_PROT_ALL)
+        for seg in loadable:
             if seg.filesz > 0:
                 blob = self.img.data[seg.fileoff:seg.fileoff + seg.filesz]
                 self.uc.mem_write(seg.vaddr + self.image_slide, blob)
 
-        # Apply ELF relocations (RELATIVE + GLOB_DAT / JUMP_SLOT / ABS64)
+        # Apply ELF or Mach-O chained fixup relocations & imports
         if self.img.fmt == "elf":
             self._apply_elf_relocations(Path(path))
+        elif self.img.fmt == "macho":
+            self._apply_macho_relocations()
+
+    def _apply_macho_relocations(self) -> None:
+        assert self.img is not None
+        for slot_va, target_va in self.img.relatives.items():
+            hi8 = target_va & (0xFF << 56)
+            lo = (target_va & 0x00FFFFFFFFFFFFFF) + self.image_slide
+            resolved = hi8 | (lo & 0x00FFFFFFFFFFFFFF)
+            self.uc.mem_write(slot_va + self.image_slide, struct.pack("<Q", resolved & 0xFFFFFFFFFFFFFFFF))
+        for slot_va, sym_name in self.img.imports.items():
+            addend = self.img.import_addends.get(slot_va, 0)
+            if sym_name in ("___stack_chk_guard", "__stack_chk_guard"):
+                target = _TLS_BASE + 0x28 + addend
+            elif sym_name in self.img.symbols:
+                target = self.img.symbols[sym_name] + self.image_slide + addend
+            else:
+                target = self._get_or_create_stub(sym_name) + addend
+            self.uc.mem_write(slot_va + self.image_slide, struct.pack("<Q", target & 0xFFFFFFFFFFFFFFFF))
 
     def _apply_elf_relocations(self, path: Path) -> None:
         from elftools.elf.elffile import ELFFile
@@ -278,7 +323,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                             target = self._get_or_create_stub(sym.name)
                         self.uc.mem_write(r_off, struct.pack("<Q", target & 0xFFFFFFFFFFFFFFFF))
 
-    def load_snapshot_bundle(self, bundle_dir: str | Path) -> dict[str, Any]:
+    def load_snapshot_bundle(self, bundle_dir: str | Path, *, binary_override: str | Path | None = None) -> dict[str, Any]:
         """Load a standardized `emu_bundle/` captured from a live device (including cached lazy pages)."""
         root = Path(bundle_dir).expanduser().resolve()
         manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
@@ -286,9 +331,10 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         if manifest.get("schemaVersion"):
             bundle = EmuBundle.load(root)
             self.bundle = bundle
-            if bundle.image_path and Path(bundle.image_path).is_file() and self.img is None:
+            img_src = binary_override or (bundle.image_path if (bundle.image_path and Path(bundle.image_path).is_file()) else None)
+            if img_src is not None and self.img is None:
                 self.image_base = bundle.image_base
-                self.load_image(bundle.image_path)
+                self.load_image(img_src)
             for seg in bundle.segments:
                 base = _align_down(seg.va)
                 end = _align_up(seg.va + max(seg.size, 1))
@@ -305,15 +351,20 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                 self.uc.mem_write(page_va, blob[:_PAGE].ljust(_PAGE, b"\x00"))
             regs = bundle.regs
         else:
+            if binary_override is not None and self.img is None:
+                self.load_image(binary_override)
             for seg in manifest.get("segments", []):
                 va_raw = seg.get("va") if "va" in seg else seg["base"]
                 va = int(va_raw, 0) if isinstance(va_raw, str) else int(va_raw)
                 size = _align_up(int(seg["size"]))
+                seg_path = (root / str(seg["file"])).resolve()
+                if not seg_path.is_relative_to(root):
+                    raise ValueError(f"emu_bundle segment escapes bundle root: {seg['file']}")
                 try:
                     self.uc.mem_map(_align_down(va), size, UC_PROT_ALL)
                 except Exception:
                     pass
-                self.uc.mem_write(va, (root / seg["file"]).read_bytes())
+                self.uc.mem_write(va, seg_path.read_bytes())
             regs_raw = json.loads((root / "regs.json").read_text(encoding="utf-8")) if (root / "regs.json").is_file() else {}
             regs = {str(k).lower(): (int(v, 0) if isinstance(v, str) else int(v)) for k, v in regs_raw.items()}
 
@@ -871,6 +922,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         opcode_to_handler: dict[str, str] = {}
         wait_next = [False]
         snapshot_ctx: list[Any] = []
+        snapshot_stack: list[tuple[int, bytes]] = []
         snapshot_regs: dict[str, int] = {}
 
         def _on_code(uc: Uc, pc: int, size: int, _u: Any) -> None:
@@ -887,6 +939,11 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                 if probe_opcodes and not snapshot_ctx:
                     snapshot_ctx.append(uc.context_save())
                     snapshot_regs["pc"] = pc
+                    sp_hit = int(uc.reg_read(A.UC_ARM64_REG_SP))
+                    st_lo = max(_STACK_BASE, _align_down(sp_hit - 0x4000))
+                    st_hi = min(_STACK_BASE + _STACK_SIZE, st_lo + 0x10000)
+                    if st_hi > st_lo:
+                        snapshot_stack.append((st_lo, bytes(uc.mem_read(st_lo, st_hi - st_lo))))
                 ev: dict[str, Any] = {"hit": len(events), "pc": hex(pc)}
                 if op_rc is not None:
                     ev["opcode"] = int(uc.reg_read(op_rc)) & 0xFFFF
@@ -906,14 +963,11 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         probed_map: dict[str, str] = {}
         if probe_opcodes and snapshot_ctx and op_rc is not None:
             saved_ctx = snapshot_ctx[0]
-            # Snapshot active stack frame for rollback between probes
-            sp_now = int(self.uc.reg_read(A.UC_ARM64_REG_SP))
-            st_lo = max(_STACK_BASE, _align_down(sp_now - 0x4000))
-            st_hi = min(_STACK_BASE + _STACK_SIZE, st_lo + 0x10000)
-            saved_stack = bytes(self.uc.mem_read(st_lo, st_hi - st_lo))
             for cand in range(max(1, min(probe_range, 256))):
                 self.uc.context_restore(saved_ctx)
-                self.uc.mem_write(st_lo, saved_stack)
+                if snapshot_stack:
+                    st_lo, saved_stack = snapshot_stack[0]
+                    self.uc.mem_write(st_lo, saved_stack)
                 self.uc.reg_write(op_rc, cand)
                 landing: list[int] = []
 
@@ -932,7 +986,9 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                 if landing:
                     probed_map[str(cand)] = hex(landing[0])
             self.uc.context_restore(saved_ctx)
-            self.uc.mem_write(st_lo, saved_stack)
+            if snapshot_stack:
+                st_lo, saved_stack = snapshot_stack[0]
+                self.uc.mem_write(st_lo, saved_stack)
 
         handler_disasm: dict[str, list[str]] = {}
         ordered_handlers: list[str] = [h for h, _ in sorted(handler_counts.items(), key=lambda kv: -kv[1])]

@@ -11,8 +11,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import sqlite3
 import struct
+import uuid
 from collections import deque
 from pathlib import Path
 from typing import Any
@@ -89,15 +91,15 @@ def detect_x30_dispatchers(img: LoadedImage) -> list[dict[str, Any]]:
         # Fast pre-scan over 32-bit words for `add x30, x30, wN, uxtw` (encoding: 0x8b2043de | (Rm << 16))
         # ARM64 ADD (extended register, 64-bit): sf=1 op=0 S=0 01011 opt=00 1 Rm option=010(uxtw) imm3=000 Rn=30 Rd=30
         # => 1 0 0 01011 00 1 Rm[4:0] 010 000 11110 11110 = 0x8b2043de (mask ~0x001f0000)
-        for off in range(4, len(raw) - 8, 4):
+        for off in range(4, len(raw) - 4, 4):
             w = struct.unpack_from("<I", raw, off)[0]
-            if (w & 0xFFE0FFFF) != 0x8B2043DE:
+            # Match `add x30, x30, wN, uxtw` (0x8B2043DE), `sxtw` (0x8B20C3DE), or `add x30, x30, xN` (0x8B0003DE)
+            if (w & 0xFFE0FFFF) not in (0x8B2043DE, 0x8B20C3DE, 0x8B0003DE):
                 continue
             rm = (w >> 16) & 0x1F
-            # Check previous instruction is `ldr w<rm>, [x30, w?, uxtw #2]`
+            # Check previous instruction is `ldr/ldrsw <rm>, [x30, w?/x?, uxtw/lsl #2]`
             prev = struct.unpack_from("<I", raw, off - 4)[0]
-            # LDR (register, 32-bit): 10 111 0 00 01 1 Rm[4:0] option=010(uxtw) S=1 10 Rn=30 Rt
-            if (prev & 0xFFE0FFE0) != 0xB8605BC0:
+            if (prev & 0xFFE0FFE0) not in (0xB8605BC0, 0xB8A05BC0, 0xB8607BC0, 0xB8A07BC0):
                 continue
             rt = prev & 0x1F
             if rt != rm:
@@ -673,12 +675,7 @@ class BinaryIndexCache:
 
     def save(self, img: LoadedImage, report: dict[str, Any]) -> None:
         size, mtime_ns, sha = _file_quick_fingerprint(self.binary_path)
-        tmp = self.cache_path.with_suffix(".sqlite.tmp")
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                return
+        tmp = self.cache_path.with_name(f"{self.cache_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
         con: sqlite3.Connection | None = None
         try:
             con = sqlite3.connect(str(tmp))
