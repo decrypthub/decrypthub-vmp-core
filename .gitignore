@@ -10,4 +10,3 @@ dist/
 .venv/
 venv/
 *.dhidx.sqlite
-MEMORY.md
