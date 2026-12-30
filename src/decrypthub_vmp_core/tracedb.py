@@ -367,8 +367,7 @@ def export_tracedb(
             r_text = (r.get("text") or "").strip()
             r_parts = r_text.split()
             r_mnem = r_parts[0].lower() if r_parts else ""
-            r_is_plt = r_mnem == "br" and len(r_parts) >= 2 and r_parts[1].lower() in {"x16", "x17"}
-            if not r_is_plt and (_INDIRECT_BRANCH_RE.match(r_mnem) or _RET_OP_RE.match(r_mnem)):
+            if _INDIRECT_BRANCH_RE.match(r_mnem) or _RET_OP_RE.match(r_mnem):
                 prev_resolved_tgt = _resolve_indirect_target_from_regs(r_text, r.get("regs"))
             else:
                 prev_resolved_tgt = None

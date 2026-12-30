@@ -96,8 +96,10 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
     elif platform == "ios":
         snapshot_properties["bundleId"] = {"type": "string", "description": "Optional IDH bundleId"}
         snapshot_properties["processGeneration"] = {"type": "string", "description": "Optional IDH processGeneration"}
+        snapshot_properties["pid"] = {"type": "integer", "minimum": 2, "description": "Optional target PID for iOS Mode-0 out-of-process memory reads (no injection required)"}
         emu_run_platform_properties["bundleId"] = {"type": "string", "description": "Optional IDH bundleId for lazy_live_fetch"}
         emu_run_platform_properties["processGeneration"] = {"type": "string", "description": "Optional IDH processGeneration for lazy_live_fetch"}
+        emu_run_platform_properties["pid"] = {"type": "integer", "minimum": 2, "description": "Optional target PID for iOS Mode-0 lazy_live_fetch"}
     elif platform is not None and platform != "generic":
         raise ValueError(f"Unsupported vmp_tool_definitions platform: {platform!r}")
 
@@ -118,6 +120,7 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
                 "properties": {
                     "path": {"type": "string", "description": "Local path to ELF (.so) or Mach-O binary on PC"},
                     "use_cache": {"type": "boolean", "description": "Persist/reuse <binary>.dhidx.sqlite cache (default true)"},
+                    "detail": {"type": "boolean", "description": "Include full per-block x30 callsite disassembly (default false, compact summary)"},
                     "cluster_interpreter": {"type": ["string", "integer"], "description": "Optional interpreter symbol or hex VA to cluster all bl callsites"},
                 },
             },
@@ -181,9 +184,9 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
                     "symbol": {"type": ["string", "integer"], "description": "Export symbol name or hex VA to invoke"},
                     "args": {
                         "type": "array",
-                        "maxItems": 8,
+                        "maxItems": 16,
                         "description": (
-                            "Up to 8 call arguments. Each item may be an integer/hex int OR a typed object: "
+                            "Up to 16 call arguments (x0..x7 + AAPCS64 stack spill args[8:]). Each item may be an integer/hex int OR a typed object: "
                             "{type:'bytes', hex:'...'} | {type:'cstr', value:'...'} | {type:'outbuf', size:32} | {type:'jni_env'}"
                         ),
                     },
@@ -288,7 +291,8 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
                     "bundle": {"type": "string"},
                     "symbol": {"type": ["string", "integer"]},
                     "dispatch_pc": {"type": ["string", "integer"], "description": "Dispatcher VA (file VA or runtime VA)"},
-                    "args": {"type": "array", "maxItems": 8},
+                    "opcode_inject_pc": {"type": ["string", "integer"], "description": "Optional VA before table lookup where opcode_reg is mutated during probe_opcodes (auto-backtracked if omitted)"},
+                    "args": {"type": "array", "maxItems": 16},
                     "opcode_reg": {"type": "string", "description": "Register holding opcode/state index at dispatch_pc (e.g. 'x0', 'x8')"},
                     "target_reg": {"type": "string", "description": "Optional branch target register at dispatch_pc (e.g. 'x13')"},
                     "probe_opcodes": {"type": "boolean", "description": "Actively snapshot at first hit and probe opcodes 0..probe_range-1 (default false)"},
@@ -311,9 +315,9 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
                 "properties": {
                     "binary": {"type": "string"},
                     "symbol": {"type": ["string", "integer"]},
-                    "args_a": {"type": "array", "maxItems": 8},
-                    "args_b": {"type": "array", "maxItems": 8},
-                    "out_arg_index": {"type": "integer", "minimum": 0, "maximum": 7, "description": "Index of {type:'outbuf'} arg to compare (auto-detected if omitted)"},
+                    "args_a": {"type": "array", "maxItems": 16},
+                    "args_b": {"type": "array", "maxItems": 16},
+                    "out_arg_index": {"type": "integer", "minimum": 0, "maximum": 15, "description": "Index of {type:'outbuf'} arg to compare (auto-detected if omitted)"},
                     "max_insns": {"type": "integer", "minimum": 1, "maximum": 10000000},
                 },
             },
@@ -344,6 +348,7 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
                     "binary": {"type": "string", "description": "Optional local ELF/Mach-O binary for handler disassembly in mode='profile'"},
                     "image_base": {"type": ["string", "integer"], "description": "Optional runtime image base slide for mode='profile'"},
                     "max_handlers": {"type": "integer", "minimum": 1, "maximum": 256, "description": "Max handlers in mode='profile' ISA table (default 64)"},
+                    "max_pseudo_lines": {"type": "integer", "minimum": 16, "maximum": 2000, "description": "Max lines returned for virtualPseudoC in mode='profile' (default 160)"},
                     "out_dir": {"type": "string", "description": "Output directory for mode='export_tracedb'"},
                     "module_base": {"type": ["string", "integer"], "description": "Optional module base for TraceDB address rebasing"},
                     "module_end": {"type": ["string", "integer"], "description": "Optional module end for TraceDB external-call classification"},
@@ -380,6 +385,7 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
                     "out_size": {"type": "integer", "minimum": 1, "maximum": 1024, "description": "Output buffer length in bytes (default 32)"},
                     "max_probe_bytes": {"type": "integer", "minimum": 1, "maximum": 64, "description": "How many payload bytes to flip (default 16)"},
                     "probe_extra_args": {"type": "boolean", "description": "Also perturb ts (+1), nonce (^1), device_id, and tracer_pid (0 vs 4242) to detect silent anti-tamper (default true)"},
+                    "arg_template": {"type": "array", "maxItems": 16, "description": "Optional custom call ABI template using placeholders '$payload_ptr','$payload_len','$ts','$nonce','$device_id','$out_ptr' or normal typed args"},
                 },
             },
             "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
@@ -397,12 +403,14 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
                 "required": ["binary", "symbol", "candidate_script", "candidate_func"],
                 "properties": {
                     "binary": {"type": "string", "description": "Local ELF/Mach-O target binary"},
-                    "symbol": {"type": ["string", "integer"], "description": "Target sign function symbol/VA taking (payload, len, ts, nonce, dev_cstr, out_buf)"},
+                    "symbol": {"type": ["string", "integer"], "description": "Target sign function symbol/VA (defaults to 6-arg ABI or custom arg_template)"},
                     "candidate_script": {"type": "string", "description": "Path to candidate Python re-implementation .py file"},
                     "candidate_func": {"type": "string", "description": "Callable name in candidate_script with signature (payload: bytes, ts: int, nonce: int, device_id: str) -> bytes|hex"},
                     "out_size": {"type": "integer", "minimum": 1, "maximum": 1024, "description": "Expected output length in bytes (default 32)"},
                     "count": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Number of test vectors (default 100)"},
                     "seed": {"type": "integer", "description": "Deterministic PRNG seed (default 20261227)"},
+                    "arg_template": {"type": "array", "maxItems": 16, "description": "Optional custom call ABI template using placeholders '$payload_ptr','$payload_len','$ts','$nonce','$device_id','$out_ptr' or normal typed args"},
+                    "preserve_state": {"type": "boolean", "description": "Skip resetting writable image segments/heap between vectors (default false)"},
                     "use_live_oracle": {"type": "boolean", "description": "Also compare against connected live device oracle if configured"},
                 },
             },
@@ -470,6 +478,52 @@ def _standard_sign_call(
     return [p_ptr, len(payload), ts, nonce, d_ptr, o_ptr], (lambda w: bytes(w.uc.mem_read(o_ptr, out_size)))
 
 
+def _templated_sign_call(
+    wb: Arm64EmuWorkbench,
+    template: list[Any] | None,
+    payload: bytes,
+    ts: int,
+    nonce: int,
+    device_id: str,
+    out_size: int,
+) -> tuple[list[int], Callable[[Arm64EmuWorkbench], bytes]]:
+    if not template:
+        return _standard_sign_call(wb, payload, ts, nonce, device_id, out_size)
+    p_ptr: int | None = None
+    d_ptr: int | None = None
+    o_ptr: int | None = None
+    resolved_spec: list[Any] = []
+    for item in template:
+        tok = item if isinstance(item, str) else (item.get("placeholder") if isinstance(item, dict) else None)
+        if tok == "$payload_ptr":
+            if p_ptr is None:
+                p_ptr = wb.alloc_bytes(payload)
+            resolved_spec.append(p_ptr)
+        elif tok == "$payload_len":
+            resolved_spec.append(len(payload))
+        elif tok == "$ts":
+            resolved_spec.append(ts)
+        elif tok == "$nonce":
+            resolved_spec.append(nonce)
+        elif tok == "$device_id":
+            if d_ptr is None:
+                d_ptr = wb.alloc_cstr(device_id)
+            resolved_spec.append(d_ptr)
+        elif tok == "$out_ptr":
+            if o_ptr is None:
+                o_ptr = wb.alloc_bytes(b"\x00" * out_size)
+            resolved_spec.append(o_ptr)
+        else:
+            resolved_spec.append(item)
+    vals, outbufs = _materialize_args(wb, resolved_spec)
+    if o_ptr is not None:
+        return vals, (lambda w, p=o_ptr, s=out_size: bytes(w.uc.mem_read(p, s)))
+    if outbufs:
+        _, ptr_b, sz_b = outbufs[-1]
+        return vals, (lambda w, p=ptr_b, s=sz_b: bytes(w.uc.mem_read(p, s)))
+    return vals, (lambda _w: b"")
+
+
 def dispatch_vmp_tool(
     name: str,
     arguments: dict[str, Any],
@@ -486,6 +540,7 @@ def dispatch_vmp_tool(
                 args["path"],
                 use_cache=bool(args.get("use_cache", True)),
                 cluster_interpreter=args.get("cluster_interpreter"),
+                detail=bool(args.get("detail", False)),
             ),
         }
 
@@ -526,6 +581,13 @@ def dispatch_vmp_tool(
             extra_ranges=extras,
             meta={"source": f"{bridge.platform}-mcp-snapshot"},
         )
+        cap_errs = (res.get("meta") or {}).get("captureErrors") or []
+        if res.get("segmentCount", 0) == 0 and cap_errs:
+            return {
+                "ok": False,
+                "error": f"all {len(cap_errs)} requested live memory range(s) failed to read (see meta.captureErrors)",
+                **res,
+            }
         return {"ok": True, **res}
 
     if name == "vmp_emu_run":
@@ -564,7 +626,12 @@ def dispatch_vmp_tool(
             replay_list = raw_b.get("boundaries", []) if isinstance(raw_b, dict) else list(raw_b)
 
         trace_mode = str(args.get("trace_mode") or "full")
-        want_trace = bool(args.get("record_trace", False)) or trace_mode in {"edge", "dispatcher"} or bool(args.get("export_tracedb_dir"))
+        want_trace = (
+            bool(args.get("record_trace", False))
+            or bool(args.get("trace_out"))
+            or trace_mode in {"edge", "dispatcher"}
+            or bool(args.get("export_tracedb_dir"))
+        )
         res = wb.run_call(
             args["symbol"],
             call_vals,
@@ -585,7 +652,7 @@ def dispatch_vmp_tool(
         trace_rows = res.pop("traceRows", [])
         if args.get("record_boundaries") and wb.bundle is not None and res.get("boundaries"):
             wb.bundle.save_boundaries(res["boundaries"])
-        if args.get("trace_out") and trace_rows:
+        if args.get("trace_out"):
             out_p = Path(args["trace_out"]).resolve()
             out_p.parent.mkdir(parents=True, exist_ok=True)
             with out_p.open("w", encoding="utf-8") as fh:
@@ -593,10 +660,24 @@ def dispatch_vmp_tool(
                     fh.write(json.dumps(row, ensure_ascii=False) + "\n")
             res["traceOut"] = str(out_p)
             res["traceRowCount"] = len(trace_rows)
+            if not trace_rows:
+                res["traceWarning"] = (
+                    f"0 trace rows captured (trace_mode={trace_mode!r}, stopReason={res.get('stopReason')!r}); "
+                    "wrote empty trace_out file. Verify dispatcher_pcs or use trace_mode='edge'/'full'."
+                )
         elif trace_rows:
             res["traceRowCount"] = len(trace_rows)
             res["tracePreview"] = trace_rows[:24]
             res["traceHint"] = "Pass trace_out='/path/to/trace.jsonl' to persist all rows for vmp_analyze_trace."
+        # Bound inline boundaries / hookHits to prevent MCP token blowup
+        if isinstance(res.get("boundaries"), list) and len(res["boundaries"]) > 128:
+            res["boundariesTotal"] = len(res["boundaries"])
+            res["boundariesTruncated"] = True
+            res["boundaries"] = res["boundaries"][:128]
+        if isinstance(res.get("hookHits"), list) and len(res["hookHits"]) > 128:
+            res["hookHitsTotal"] = len(res["hookHits"])
+            res["hookHitsTruncated"] = True
+            res["hookHits"] = res["hookHits"][:128]
         if args.get("export_tracedb_dir") and trace_rows:
             loadable_segs = (
                 [s for s in wb.img.segments if s.memsz > 0 and s.name != "__PAGEZERO" and (s.filesz > 0 or s.readable or s.writable or s.executable)]
@@ -616,7 +697,7 @@ def dispatch_vmp_tool(
                 {"argIndex": idx, "size": sz, "hex": bytes(wb.uc.mem_read(ptr, sz)).hex()}
                 for idx, ptr, sz in outbufs
             ]
-        return {"ok": True, **res}
+        return {"ok": "error" not in res, **res}
 
     if name == "vmp_emu_dispatch":
         bundle = args.get("bundle")
@@ -628,6 +709,7 @@ def dispatch_vmp_tool(
             args["symbol"],
             call_vals,
             dispatch_pc=args["dispatch_pc"],
+            opcode_inject_pc=args.get("opcode_inject_pc"),
             target_reg=args.get("target_reg"),
             opcode_reg=args.get("opcode_reg"),
             probe_opcodes=bool(args.get("probe_opcodes", False)),
@@ -673,6 +755,13 @@ def dispatch_vmp_tool(
                 max_handlers=int(args.get("max_handlers", 64)),
                 max_rows=max_scan,
             )
+            max_pl = int(args.get("max_pseudo_lines", 160))
+            if isinstance(out.get("virtualPseudoC"), str) and out["virtualPseudoC"]:
+                plines = out["virtualPseudoC"].splitlines()
+                if len(plines) > max_pl:
+                    out["virtualPseudoCTotalLines"] = len(plines)
+                    out["virtualPseudoCTruncated"] = True
+                    out["virtualPseudoC"] = "\n".join(plines[:max_pl]) + f"\n// ... ({len(plines) - max_pl} more lines; pass max_pseudo_lines={len(plines)} to view all)"
             return {"ok": True, "mode": mode, **out}
         if mode == "export_tracedb":
             if not args.get("out_dir"):
@@ -705,6 +794,7 @@ def dispatch_vmp_tool(
                 before_seq=args.get("before_seq"),
                 max_scan=max_scan,
                 include_address_deps=bool(args.get("include_address_deps", False)),
+                track_simd=bool(args.get("track_simd", False)),
             )
         elif mode == "slice":
             out = slice_trace_rows(
@@ -732,11 +822,12 @@ def dispatch_vmp_tool(
         nonce = int(args.get("nonce", 0x11223344))
         dev = str(args.get("device_id") or "probe_dev")
         out_sz = int(args.get("out_size", 32))
+        arg_tpl = args.get("arg_template")
         res = Arm64EmuWorkbench.probe_crypto_oracle(
             args["binary"],
             args["symbol"],
             payload,
-            lambda wb, p: _standard_sign_call(wb, p, ts, nonce, dev, out_sz),
+            lambda wb, p: _templated_sign_call(wb, arg_tpl, p, ts, nonce, dev, out_sz),
             max_probe_bytes=int(args.get("max_probe_bytes", 16)),
         )
         if bool(args.get("probe_extra_args", True)):
@@ -749,10 +840,13 @@ def dispatch_vmp_tool(
                 ("device_id_flip", ts, nonce, mut_dev, 0),
                 ("tracer_pid_4242", ts, nonce, dev, 4242),
             ]
+            wb_e = Arm64EmuWorkbench(args["binary"], tracer_pid=0)
+            clean_e = wb_e.capture_clean_state()
             for label, c_ts, c_nonce, c_dev, c_tpid in cases:
-                wb_e = Arm64EmuWorkbench(args["binary"], tracer_pid=c_tpid)
-                c_args, c_read = _standard_sign_call(wb_e, payload, c_ts, c_nonce, c_dev, out_sz)
-                wb_e.run_call(args["symbol"], c_args, max_insns=3_000_000)
+                wb_e.restore_clean_state(clean_e)
+                wb_e.tracer_pid = c_tpid
+                c_args, c_read = _templated_sign_call(wb_e, arg_tpl, payload, c_ts, c_nonce, c_dev, out_sz)
+                wb_e.run_call(args["symbol"], c_args, max_insns=3_000_000, scan_aes_schedules=False)
                 c_out = c_read(wb_e)
                 diff_pos = [j for j in range(min(len(base_out), len(c_out))) if base_out[j] != c_out[j]]
                 bit_flips = sum((base_out[j] ^ c_out[j]).bit_count() for j in diff_pos)
@@ -771,20 +865,23 @@ def dispatch_vmp_tool(
         out_sz = int(args.get("out_size", 32))
         count = int(args.get("count", 100))
         seed = int(args.get("seed", 20261227))
+        arg_tpl = args.get("arg_template")
+        preserve_state = bool(args.get("preserve_state", False))
+        if args.get("use_live_oracle") and (bridge is None or bridge.live_oracle is None):
+            raise RuntimeError("use_live_oracle=True was requested, but the active host bridge has no live_oracle wired")
         candidate = load_python_candidate(args["candidate_script"], args["candidate_func"])
         vectors = generate_test_vectors(count, seed=seed)
 
-        # Reusable Unicorn instance across vectors for high speed
+        # Reusable Unicorn instance with per-vector clean writable-segment/heap reset
         wb = Arm64EmuWorkbench(binary)
+        clean_snap = wb.capture_clean_state() if not preserve_state else None
 
         def _emu_oracle(payload: bytes, ts: int, nonce: int, dev: str) -> bytes:
-            call_args, reader = _standard_sign_call(wb, payload, ts, nonce, dev, out_sz)
+            if clean_snap is not None:
+                wb.restore_clean_state(clean_snap)
+            call_args, reader = _templated_sign_call(wb, arg_tpl, payload, ts, nonce, dev, out_sz)
             run_res = wb.run_call(symbol, call_args, max_insns=5_000_000, scan_aes_schedules=False)
             out = reader(wb)
-            # Free temporary buffers to keep heap bounded across 100+ vectors
-            wb.free(call_args[0])
-            wb.free(call_args[4])
-            wb.free(call_args[5])
             if not run_res.get("completed"):
                 raise RuntimeError(f"Unicorn oracle did not complete ({run_res.get('stopReason')}, error={run_res.get('error')})")
             return out

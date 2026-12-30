@@ -52,6 +52,28 @@ def _merge_byte_ranges(addrs: set[int]) -> list[dict[str, Any]]:
     return ranges
 
 
+def _find_mem_bracket_idx(operands: str) -> int:
+    """Locate the `[` starting the ARM64 memory address operand (skipping vector lane indices like `v0.b[0]`)."""
+    idx = operands.rfind("[")
+    while idx >= 0:
+        inner = operands[idx + 1:].split("]", 1)[0]
+        if _REG_TOKEN_RE.search(inner):
+            return idx
+        idx = operands.rfind("[", 0, idx)
+    return -1
+
+
+_RMW_DST_MNEMS = {
+    "movk", "bfi", "bfxil", "bfm",
+    "aese", "aesd", "sha1c", "sha1p", "sha1m", "sha1su0",
+    "sha256h", "sha256h2", "sha256su0", "sha256su1",
+    "sha512h", "sha512h2", "sha512su0", "sha512su1",
+    "sm4e", "sm4ekey", "tbx", "ins",
+    "usra", "ssra", "sli", "sri", "bsl", "bit", "bif",
+    "mla", "mls", "fmla", "fmls",
+}
+
+
 def slice_trace_rows(
     rows: list[dict[str, Any]],
     *,
@@ -97,16 +119,42 @@ def slice_trace_rows(
         next_row = window[idx_w + 1] if idx_w + 1 < len(window) else None
         if not needed_regs and not needed_bytes and not needed_flags:
             break
+        if row.get("kind") == "stub_call":
+            stub_name = str(row.get("stub") or "external_stub")
+            writes = [a for a in (row.get("mem") or []) if a.get("op") in {"w", "rw"}]
+            if needed_bytes and any(_overlaps_bytes(needed_bytes, _parse_int_addr(w["addr"]), w["size"]) for w in writes):
+                selected.append({**row, "reason": "stub-mem-write"})
+                barrier = {"seq": row["seq"], "reason": f"external stub memory write: {stub_name}"}
+                break
+            if "x0" in needed_regs or (not writes and needed_bytes):
+                selected.append({**row, "reason": "stub-call"})
+                barrier = {"seq": row["seq"], "reason": f"external stub call: {stub_name}"}
+                break
+            continue
+
         parts = row["text"].strip().lower().split()
         mnem = parts[0] if parts else ""
         operands = " ".join(parts[1:])
-        bidx = operands.find("[")
+        bidx = _find_mem_bracket_idx(operands)
         pre_bracket = operands[:bidx] if bidx >= 0 else operands
         in_bracket = operands[bidx:] if bidx >= 0 else ""
         pre_regs = _extract_regs(pre_bracket, track_simd=track_simd)
         addr_regs = [_canon_reg(t) for t in _REG_TOKEN_RE.findall(in_bracket) if not _is_zero_reg(t)]
         addr_regs = [r for r in addr_regs if _CANON_REG_RE.match(r)]
-        has_wb = ("]!" in operands) or ("]," in operands)
+        has_wb = ("]!" in in_bracket) or ("]," in in_bracket)
+
+        # Detect PLT trampoline `br x16`/`br x17` whose body was skipped (returned straight to caller `bl+4`)
+        if mnem == "br" and pre_regs and _canon_reg(pre_regs[0]) in {"x16", "x17"} and idx_w >= 2 and next_row is not None:
+            # Look back up to 4 instructions for the calling `bl` whose return site equals next_row["addr"]
+            nxt_pc = _parse_int_addr(next_row["addr"])
+            for back_k in range(1, min(6, idx_w + 1)):
+                bt = (window[idx_w - back_k].get("text") or "").strip().lower()
+                if bt.startswith("bl ") and (_parse_int_addr(window[idx_w - back_k]["addr"]) + 4) == nxt_pc:
+                    if needed_regs or needed_bytes or needed_flags:
+                        barrier = {"seq": row["seq"], "reason": f"skipped external PLT call via {row['text']}"}
+                        break
+            if barrier is not None:
+                break
 
         if _FLAG_ONLY_SET_RE.match(mnem):
             if needed_flags:
@@ -130,13 +178,35 @@ def slice_trace_rows(
             touched_mem: list[dict[str, Any]] = []
             if writes and needed_bytes:
                 is_pair = mnem in {"stp", "stnp"}
+                is_vec_multi = mnem in {"st1", "st2", "st3", "st4"}
                 if (is_pair and len(pre_regs) < 2) or (not is_pair and len(pre_regs) < 1):
                     overlapping = [w for w in writes if _overlaps_bytes(needed_bytes, _parse_int_addr(w["addr"]), w["size"])]
                     if overlapping:
                         selected.append({**row, "reason": "non-gpr-store", "memTouched": overlapping})
                         barrier = {"seq": row["seq"], "reason": f"non-GPR store provenance not tracked: {row['text']}"}
                         break
-                if is_pair and len(pre_regs) >= 2:
+                if is_vec_multi and len(pre_regs) >= 2:
+                    if len(writes) >= len(pre_regs):
+                        for idx_v, reg_tok in enumerate(pre_regs):
+                            w = writes[idx_v]
+                            base = _parse_int_addr(w["addr"])
+                            if _overlaps_bytes(needed_bytes, base, w["size"]):
+                                _clear_bytes(needed_bytes, base, w["size"])
+                                if not _is_zero_reg(reg_tok):
+                                    needed_regs.add(_canon_reg(reg_tok))
+                                touched_mem.append(w)
+                                touched = True
+                    else:
+                        for w in writes:
+                            base = _parse_int_addr(w["addr"])
+                            if _overlaps_bytes(needed_bytes, base, w["size"]):
+                                _clear_bytes(needed_bytes, base, w["size"])
+                                for reg_tok in pre_regs:
+                                    if not _is_zero_reg(reg_tok):
+                                        needed_regs.add(_canon_reg(reg_tok))
+                                touched_mem.append(w)
+                                touched = True
+                elif is_pair and len(pre_regs) >= 2:
                     if len(writes) >= 2:
                         for idx in (0, 1):
                             w = writes[idx]
@@ -184,7 +254,9 @@ def slice_trace_rows(
 
         if _LOAD_RE.match(mnem):
             is_pair = mnem in {"ldp", "ldnp"}
-            raw_dests = pre_regs[:2] if is_pair else pre_regs[:1]
+            is_vec_multi = mnem in {"ld1", "ld2", "ld3", "ld4"}
+            is_lane_load = is_vec_multi and ("[" in pre_bracket)
+            raw_dests = pre_regs[:4] if is_vec_multi else (pre_regs[:2] if is_pair else pre_regs[:1])
             dests = [(idx, "" if _is_zero_reg(tok) else _canon_reg(tok)) for idx, tok in enumerate(raw_dests)]
             matched = [(idx, reg) for idx, reg in dests if reg and reg in needed_regs]
             if not matched:
@@ -197,14 +269,15 @@ def slice_trace_rows(
                 barrier = {"seq": row["seq"], "reason": "memory provenance requires recorded access addresses and values"}
                 break
             touched_mem = []
-            if is_pair and len(dests) == 2:
-                if len(reads) >= 2:
+            if (is_pair or is_vec_multi) and len(dests) >= 2:
+                if len(reads) >= len(dests):
                     for idx, reg in matched:
-                        needed_regs.discard(reg)
+                        if not is_lane_load:
+                            needed_regs.discard(reg)
                         acc = reads[idx]
                         _add_bytes(needed_bytes, _parse_int_addr(acc["addr"]), acc["size"])
                         touched_mem.append(acc)
-                else:
+                elif is_pair and len(dests) == 2:
                     acc = reads[0]
                     base = _parse_int_addr(acc["addr"])
                     half = max(1, acc["size"] // 2)
@@ -212,9 +285,17 @@ def slice_trace_rows(
                         needed_regs.discard(reg)
                         _add_bytes(needed_bytes, base if idx == 0 else base + half, half if idx == 0 else acc["size"] - half)
                     touched_mem.append(acc)
+                else:
+                    for idx, reg in matched:
+                        if not is_lane_load:
+                            needed_regs.discard(reg)
+                    for acc in reads:
+                        _add_bytes(needed_bytes, _parse_int_addr(acc["addr"]), acc["size"])
+                        touched_mem.append(acc)
             else:
                 for _, reg in matched:
-                    needed_regs.discard(reg)
+                    if not is_lane_load:
+                        needed_regs.discard(reg)
                 for acc in reads:
                     _add_bytes(needed_bytes, _parse_int_addr(acc["addr"]), acc["size"])
                     touched_mem.append(acc)
@@ -272,8 +353,10 @@ def slice_trace_rows(
             continue
         selected.append(row if writes_needed_dst else {**row, "reason": "flags"})
         if writes_needed_dst:
-            needed_regs.discard(dst)
-            if mnem in {"movk", "bfi", "bfxil", "bfm", "aese", "aesd", "sha1c", "sha1p", "sha1m", "sha256h", "sha256h2", "ins"}:
+            is_lane_dst = "[" in first_op
+            if not is_lane_dst and mnem not in _RMW_DST_MNEMS:
+                needed_regs.discard(dst)
+            else:
                 needed_regs.add(dst)
         if sets_needed_flags:
             needed_flags = False
@@ -367,6 +450,35 @@ def diff_trace_rows(rows_a: list[dict[str, Any]], rows_b: list[dict[str, Any]]) 
                 "memDiffs": mem_diffs[:4],
                 "regDiffs": reg_diffs[:12],
             }
+
+    if first_pc_div is not None:
+        # Continue collecting post-divergence memory-write value differences by address so a brief
+        # branch divergence does not blind subsequent divergentMemoryWrites.
+        post_writes_a: dict[str, tuple[str, int, str]] = {}
+        post_writes_b: dict[str, tuple[str, int, str]] = {}
+        start_idx = first_pc_div["index"]
+        for r in rows_a[start_idx:]:
+            for ma in r.get("mem") or ():
+                if ma.get("op") in {"w", "rw"}:
+                    post_writes_a[ma["addr"]] = (r["addr"], r["seq"], ma["val"])
+        for r in rows_b[start_idx:]:
+            for mb in r.get("mem") or ():
+                if mb.get("op") in {"w", "rw"}:
+                    post_writes_b[mb["addr"]] = (r["addr"], r["seq"], mb["val"])
+        for addr_k, (pc_a, seq_a, val_a) in post_writes_a.items():
+            if addr_k in post_writes_b and post_writes_b[addr_k][2] != val_a:
+                if addr_k in div_writes:
+                    div_writes[addr_k]["count"] += 1
+                elif len(div_writes) < 64:
+                    div_writes[addr_k] = {
+                        "addr": addr_k,
+                        "pc": pc_a,
+                        "seq": seq_a,
+                        "valA": val_a,
+                        "valB": post_writes_b[addr_k][2],
+                        "count": 1,
+                        "postPcDivergence": True,
+                    }
 
     shared = sum(1 for pc in pcs_a if pc in pcs_b)
     only_a = sorted(({"pc": pc, "hits": h} for pc, h in pcs_a.items() if pc not in pcs_b), key=lambda x: -x["hits"])

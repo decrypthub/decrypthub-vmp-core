@@ -16,12 +16,16 @@ from .binary_vmp import (
     scan_indirect_and_syscalls,
     strip_arm64_pac,
 )
-from .emu_bundle import BundleSegment, EmuBundle, snapshot_bundle_via_reader
-from .emu_workbench import (
-    Arm64EmuWorkbench,
+from .aes_scanner import (
     scan_buffer_aes128_schedules,
+    scan_buffer_aes192_schedules,
     scan_buffer_aes256_schedules,
+    scan_buffer_chacha20_states,
+    scan_buffer_crypto_schedules,
+    scan_buffer_sm4_schedules,
 )
+from .emu_bundle import BundleSegment, EmuBundle, snapshot_bundle_via_reader
+from .emu_workbench import Arm64EmuWorkbench
 from .mcp_tools import (
     LiveBridge,
     VMP_TOOL_NAMES,
@@ -48,7 +52,7 @@ from .trace_analysis import (
     slice_trace_rows,
 )
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
@@ -81,7 +85,11 @@ __all__ = [
     "normalize_trace_row",
     "profile_vm_architecture",
     "scan_buffer_aes128_schedules",
+    "scan_buffer_aes192_schedules",
     "scan_buffer_aes256_schedules",
+    "scan_buffer_chacha20_states",
+    "scan_buffer_crypto_schedules",
+    "scan_buffer_sm4_schedules",
     "scan_crypto_and_whitebox",
     "scan_indirect_and_syscalls",
     "slice_trace_rows",

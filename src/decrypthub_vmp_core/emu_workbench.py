@@ -34,9 +34,11 @@ try:
         UC_PROT_READ,
         UC_PROT_WRITE,
         Uc,
+        UcError,
         arm64_const as A,
     )
     _XREGS = [getattr(A, f"UC_ARM64_REG_X{i}") for i in range(31)]
+    _QREGS = [getattr(A, f"UC_ARM64_REG_Q{i}") for i in range(32)]
 except ImportError:  # pragma: no cover
     CS_ARCH_ARM64 = CS_MODE_ARM = Cs = None  # type: ignore[assignment]
     UC_ARCH_ARM64 = UC_HOOK_BLOCK = UC_HOOK_CODE = UC_HOOK_INTR = 0
@@ -45,7 +47,9 @@ except ImportError:  # pragma: no cover
     UC_MEM_WRITE_UNMAPPED = 20
     UC_MODE_ARM = UC_PROT_ALL = UC_PROT_EXEC = UC_PROT_READ = UC_PROT_WRITE = 0
     Uc = A = None  # type: ignore[assignment]
+    UcError = Exception  # type: ignore[assignment,misc]
     _XREGS = []
+    _QREGS = []
 
 from .aes_scanner import (
     _AES_RCON,
@@ -54,6 +58,7 @@ from .aes_scanner import (
     _subword,
     scan_buffer_aes128_schedules,
     scan_buffer_aes256_schedules,
+    scan_buffer_crypto_schedules,
 )
 from .binary_vmp import (
     LoadedImage,
@@ -159,13 +164,19 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         self._capture_ephemeral: bool = False
         self.ephemeral_buffers: list[dict[str, Any]] = []
 
-        # Map stack, TLS (for stack-protector canary at tpidr_el0+0x28), heap, and stub pages
+        # Map stack, TLS (for stack-protector canary at tpidr_el0+0x28 and Darwin tpidrro_el0), heap, and stub pages
         self.uc.mem_map(_STACK_BASE, _STACK_SIZE, UC_PROT_READ | UC_PROT_WRITE)
-        self.uc.mem_map(_TLS_BASE, _PAGE, UC_PROT_READ | UC_PROT_WRITE)
+        self.uc.mem_map(_TLS_BASE, _PAGE * 4, UC_PROT_READ | UC_PROT_WRITE)
         self.uc.mem_write(_TLS_BASE + 0x28, struct.pack("<Q", 0x5A5A_CAFE_BABE_1337))
         self.uc.reg_write(A.UC_ARM64_REG_TPIDR_EL0, _TLS_BASE)
+        if hasattr(A, "UC_ARM64_REG_TPIDRRO_EL0"):
+            self.uc.reg_write(A.UC_ARM64_REG_TPIDRRO_EL0, _TLS_BASE + _PAGE)
         self.uc.mem_map(_HEAP_BASE, _HEAP_SIZE, UC_PROT_READ | UC_PROT_WRITE)
         self.uc.mem_map(_STUB_BASE, _STUB_SIZE, UC_PROT_ALL)
+        self._active_trace_rows: list[dict[str, Any]] | None = None
+        self._active_max_trace_rows: int = 262144
+        self._disasm_cache: dict[int, str] = {}
+        self.registered_natives: list[dict[str, Any]] = []
         # Sentinel RET instruction at _SENTINEL
         self.uc.mem_write(_SENTINEL, struct.pack("<I", 0xD65F03C0))
 
@@ -292,96 +303,58 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                 target = self._get_or_create_stub(sym_name) + addend
             self.uc.mem_write(slot_va + self.image_slide, struct.pack("<Q", target & 0xFFFFFFFFFFFFFFFF))
 
-    def _apply_elf_relocations(self, path: Path) -> None:
-        from elftools.elf.elffile import ELFFile
-        from elftools.elf.relocation import RelocationSection
-        from elftools.elf.sections import SymbolTableSection
-        from .binary_loader import (
-            _DT_ANDROID_RELA_TAGS,
-            _DT_ANDROID_RELASZ_TAGS,
-            _SHT_ANDROID_RELA_TYPES,
-            decode_android_rela_aps2,
-        )
-        import io
+    def _map_missing_range(self, lo: int, hi: int, prot: int = UC_PROT_ALL) -> None:
+        """Map only unmapped page sub-intervals in [lo, hi) so partially overlapping segments never crash."""
+        lo = _align_down(lo)
+        hi = _align_up(max(hi, lo + 1))
+        existing = sorted((r_lo, r_hi + 1) for r_lo, r_hi, _ in self.uc.mem_regions() if r_hi + 1 > lo and r_lo < hi)
+        cur = lo
+        for e_lo, e_hi in existing:
+            if e_lo > cur:
+                self.uc.mem_map(cur, e_lo - cur, prot)
+            if e_hi > cur:
+                cur = e_hi
+        if cur < hi:
+            self.uc.mem_map(cur, hi - cur, prot)
 
+    def _apply_elf_relocations(self, path: Path) -> None:
+        """Apply all ELF relocations directly from LoadedImage (supports normal + stripped e_shnum==0 ELFs + IFUNC)."""
+        _ = path
         assert self.img is not None
-        # 1) Apply all relative relocations collected by binary_loader (covers .rela.dyn
-        #    R_AARCH64_RELATIVE, .relr.dyn SHT_RELR/DT_RELR, and SHT_ANDROID_RELA APS2).
+        # 1) Apply all relative relocations (covers .rela.dyn, .relr.dyn SHT_RELR/DT_RELR, APS2, and PT_DYNAMIC fallback)
         for slot_va, addend in self.img.relatives.items():
             self.uc.mem_write(
                 slot_va + self.image_slide,
                 struct.pack("<Q", (self.image_slide + addend) & 0xFFFFFFFFFFFFFFFF),
             )
-
-        # 2) Apply symbolic and remaining RELA / APS2 relocations.
-        elf = ELFFile(io.BytesIO(self.img.data))
-
-        def _apply_one_elf_rel(r_type: int, r_off: int, r_add: int, symtab: Any, si: int) -> None:
-            # R_AARCH64_RELATIVE = 1027
-            if r_type == 1027:
-                self.uc.mem_write(r_off, struct.pack("<Q", (self.image_slide + r_add) & 0xFFFFFFFFFFFFFFFF))
-            # R_AARCH64_ABS64=257, R_AARCH64_GLOB_DAT=1025, R_AARCH64_JUMP_SLOT=1026
-            elif r_type in (257, 1025, 1026) and isinstance(symtab, SymbolTableSection):
-                sym = symtab.get_symbol(si) if si else None
-                if sym and sym.name:
-                    val = int(sym["st_value"])
-                    if sym.name in ("__stack_chk_guard", "___stack_chk_guard") and val == 0:
-                        target = _TLS_BASE + 0x28 + r_add
-                    elif val > 0:
-                        target = val + self.image_slide + r_add
-                    else:
-                        target = self._get_or_create_stub(sym.name) + r_add
-                    self.uc.mem_write(r_off, struct.pack("<Q", target & 0xFFFFFFFFFFFFFFFF))
-
-        saw_aps2 = False
-        dynsym: Any = None
-        for sec in elf.iter_sections():
-            if isinstance(sec, SymbolTableSection) and (sec.name == ".dynsym" or sec["sh_type"] == "SHT_DYNSYM"):
-                dynsym = sec
-        for sec in elf.iter_sections():
-            if isinstance(sec, RelocationSection):
-                symtab = elf.get_section(sec["sh_link"])
-                for rel in sec.iter_relocations():
-                    _apply_one_elf_rel(
-                        int(rel["r_info_type"]),
-                        int(rel["r_offset"]) + self.image_slide,
-                        int(rel["r_addend"]) if rel.is_RELA() else 0,
-                        symtab,
-                        int(rel["r_info_sym"]),
-                    )
-            elif sec["sh_type"] in _SHT_ANDROID_RELA_TYPES:
-                saw_aps2 = True
-                symtab = elf.get_section(sec["sh_link"]) if sec["sh_link"] else dynsym
-                for r_off, r_info, r_add in decode_android_rela_aps2(sec.data()):
-                    _apply_one_elf_rel(
-                        r_info & 0xFFFFFFFF,
-                        r_off + self.image_slide,
-                        r_add,
-                        symtab,
-                        (r_info >> 32) & 0xFFFFFFFF,
-                    )
-        if not saw_aps2:
-            aps2_va = aps2_sz = 0
-            for seg in elf.iter_segments():
-                if seg["p_type"] != "PT_DYNAMIC":
-                    continue
-                for tag in seg.iter_tags():
-                    dt = tag.entry.d_tag
-                    if dt in _DT_ANDROID_RELA_TAGS:
-                        aps2_va = int(tag.entry.d_val)
-                    elif dt in _DT_ANDROID_RELASZ_TAGS:
-                        aps2_sz = int(tag.entry.d_val)
-            if aps2_va and aps2_sz:
-                raw = self.img.read_va(aps2_va, aps2_sz)
-                if raw:
-                    for r_off, r_info, r_add in decode_android_rela_aps2(raw):
-                        _apply_one_elf_rel(
-                            r_info & 0xFFFFFFFF,
-                            r_off + self.image_slide,
-                            r_add,
-                            dynsym,
-                            (r_info >> 32) & 0xFFFFFFFF,
-                        )
+        # 2) Apply all symbolic imports / ABS64 / GLOB_DAT / JUMP_SLOT from LoadedImage
+        for slot_va, sym_name in self.img.imports.items():
+            addend = self.img.import_addends.get(slot_va, 0)
+            if sym_name in ("__stack_chk_guard", "___stack_chk_guard"):
+                target = _TLS_BASE + 0x28 + addend
+            elif sym_name in self.img.symbols:
+                target = self.img.symbols[sym_name] + self.image_slide + addend
+            else:
+                target = self._get_or_create_stub(sym_name) + addend
+            self.uc.mem_write(
+                slot_va + self.image_slide,
+                struct.pack("<Q", target & 0xFFFFFFFFFFFFFFFF),
+            )
+        # 3) Apply R_AARCH64_IRELATIVE (1032) IFUNC resolvers safely
+        for slot_va, resolver_va in self.img.irelatives.items():
+            try:
+                saved_sp = int(self.uc.reg_read(A.UC_ARM64_REG_SP))
+                saved_lr = int(self.uc.reg_read(A.UC_ARM64_REG_LR))
+                self.uc.reg_write(A.UC_ARM64_REG_SP, _STACK_BASE + _STACK_SIZE - 0x2000)
+                self.uc.reg_write(A.UC_ARM64_REG_LR, _SENTINEL)
+                self.uc.emu_start(resolver_va + self.image_slide, _SENTINEL, count=200_000)
+                resolved_fn = int(self.uc.reg_read(A.UC_ARM64_REG_X0))
+                self.uc.reg_write(A.UC_ARM64_REG_SP, saved_sp)
+                self.uc.reg_write(A.UC_ARM64_REG_LR, saved_lr)
+                if resolved_fn:
+                    self.uc.mem_write(slot_va + self.image_slide, struct.pack("<Q", resolved_fn & 0xFFFFFFFFFFFFFFFF))
+            except Exception:
+                self.uc.mem_write(slot_va + self.image_slide, struct.pack("<Q", (resolver_va + self.image_slide) & 0xFFFFFFFFFFFFFFFF))
 
     def load_snapshot_bundle(self, bundle_dir: str | Path, *, binary_override: str | Path | None = None) -> dict[str, Any]:
         """Load a standardized `emu_bundle/` captured from a live device (including cached lazy pages)."""
@@ -396,18 +369,10 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                 self.image_base = bundle.image_base
                 self.load_image(img_src)
             for seg in bundle.segments:
-                base = _align_down(seg.va)
-                end = _align_up(seg.va + max(seg.size, 1))
-                try:
-                    self.uc.mem_map(base, end - base, UC_PROT_ALL)
-                except Exception:
-                    pass
+                self._map_missing_range(seg.va, seg.va + max(seg.size, 1), UC_PROT_ALL)
                 self.uc.mem_write(seg.va, bundle.read_segment_bytes(seg))
             for page_va, blob in bundle.list_lazy_pages():
-                try:
-                    self.uc.mem_map(page_va, _PAGE, UC_PROT_ALL)
-                except Exception:
-                    pass
+                self._map_missing_range(page_va, page_va + _PAGE, UC_PROT_ALL)
                 self.uc.mem_write(page_va, blob[:_PAGE].ljust(_PAGE, b"\x00"))
             regs = bundle.regs
         else:
@@ -416,14 +381,11 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             for seg in manifest.get("segments", []):
                 va_raw = seg.get("va") if "va" in seg else seg["base"]
                 va = int(va_raw, 0) if isinstance(va_raw, str) else int(va_raw)
-                size = _align_up(int(seg["size"]))
+                size = max(int(seg["size"]), 1)
                 seg_path = (root / str(seg["file"])).resolve()
                 if not seg_path.is_relative_to(root):
                     raise ValueError(f"emu_bundle segment escapes bundle root: {seg['file']}")
-                try:
-                    self.uc.mem_map(_align_down(va), size, UC_PROT_ALL)
-                except Exception:
-                    pass
+                self._map_missing_range(va, va + size, UC_PROT_ALL)
                 self.uc.mem_write(va, seg_path.read_bytes())
             regs_raw = json.loads((root / "regs.json").read_text(encoding="utf-8")) if (root / "regs.json").is_file() else {}
             regs = {str(k).lower(): (int(v, 0) if isinstance(v, str) else int(v)) for k, v in regs_raw.items()}
@@ -436,8 +398,16 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             self.uc.reg_write(A.UC_ARM64_REG_SP, regs["sp"])
         if "pc" in regs:
             self.uc.reg_write(A.UC_ARM64_REG_PC, regs["pc"])
+        if "nzcv" in regs:
+            self.uc.reg_write(A.UC_ARM64_REG_NZCV, regs["nzcv"] & 0xFFFFFFFF)
         if "tpidr_el0" in regs:
             self.uc.reg_write(A.UC_ARM64_REG_TPIDR_EL0, regs["tpidr_el0"])
+        if "tpidrro_el0" in regs and hasattr(A, "UC_ARM64_REG_TPIDRRO_EL0"):
+            self.uc.reg_write(A.UC_ARM64_REG_TPIDRRO_EL0, regs["tpidrro_el0"])
+        for qi in range(min(32, len(_QREGS))):
+            qval = regs.get(f"q{qi}") if f"q{qi}" in regs else regs.get(f"v{qi}")
+            if qval is not None:
+                self.uc.reg_write(_QREGS[qi], int(qval) & ((1 << 128) - 1))
         return manifest
 
     def _decode_branch_target_reg(self, va: int) -> int | None:
@@ -803,48 +773,71 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
 
                 hooks.append(self.uc.hook_add(UC_HOOK_CODE, _make_disp_hook(), begin=dpc, end=dpc))
         elif record_trace:
+            dis_cache = self._disasm_cache
+            active_row_flag = [False]
+            self._active_trace_rows = trace_rows
+            self._active_max_trace_rows = max_trace_rows
+
             def _on_insn(uc: Uc, pc: int, size: int, _u: Any) -> None:
                 if _STUB_BASE <= pc < _STUB_BASE + _STUB_SIZE:
+                    active_row_flag[0] = False
                     return
                 seq = insn_count[0]
                 insn_count[0] = seq + 1
                 if seq < skip_insns or len(trace_rows) >= max_trace_rows:
+                    active_row_flag[0] = False
                     return
-                raw = bytes(uc.mem_read(pc, 4))
-                dis = list(self.md.disasm(raw, pc))
-                text = f"{dis[0].mnemonic} {dis[0].op_str}".strip() if dis else f".word {struct.unpack('<I', raw)[0]:#x}"
+                text = dis_cache.get(pc)
+                if text is None:
+                    raw = bytes(uc.mem_read(pc, 4))
+                    dis = list(self.md.disasm(raw, pc))
+                    text = f"{dis[0].mnemonic} {dis[0].op_str}".strip() if dis else f".word {struct.unpack('<I', raw)[0]:#x}"
+                    if len(dis_cache) < 262144:
+                        dis_cache[pc] = text
                 trace_rows.append({
                     "seq": seq,
                     "addr": hex(pc),
                     "text": text,
                     "sp": hex(uc.reg_read(A.UC_ARM64_REG_SP)),
                 })
+                active_row_flag[0] = True
 
             hooks.append(self.uc.hook_add(UC_HOOK_CODE, _on_insn))
 
             if record_mem:
                 def _on_mem(uc: Uc, access: int, maddr: int, msize: int, value: int, _u: Any) -> None:
-                    if not trace_rows:
+                    if not active_row_flag[0] or not trace_rows:
                         return
                     row = trace_rows[-1]
                     mem_list = row.setdefault("mem", [])
-                    if len(mem_list) >= 2:
+                    if len(mem_list) >= 4:
                         return
                     is_write = access == UC_MEM_WRITE
+                    val_hex_full: str | None = None
                     if not is_write:
                         try:
-                            raw_v = bytes(uc.mem_read(maddr, min(msize, 8)))
-                            val_int = int.from_bytes(raw_v, "little")
+                            raw_v = bytes(uc.mem_read(maddr, min(msize, 16)))
+                            val_int = int.from_bytes(raw_v[:min(len(raw_v), 8)], "little")
+                            if msize > 8:
+                                val_hex_full = raw_v.hex()
                         except Exception:
                             val_int = 0
                     else:
                         val_int = value & ((1 << (min(msize, 8) * 8)) - 1)
-                    mem_list.append({
+                        if msize > 8:
+                            try:
+                                val_hex_full = bytes(uc.mem_read(maddr, min(msize, 16))).hex()
+                            except Exception:
+                                pass
+                    m_rec: dict[str, Any] = {
                         "op": "w" if is_write else "r",
                         "addr": hex(maddr),
                         "size": int(msize),
                         "val": hex(val_int),
-                    })
+                    }
+                    if val_hex_full:
+                        m_rec["valHex"] = val_hex_full
+                    mem_list.append(m_rec)
 
                 hooks.append(self.uc.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, _on_mem))
         elif count_insns:
@@ -855,8 +848,34 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
 
             hooks.append(self.uc.hook_add(UC_HOOK_BLOCK, _on_block))
 
+        emu_err_msg: str | None = None
+        crash_diag: dict[str, Any] | None = None
         try:
             self.uc.emu_start(addr, _SENTINEL, count=max_insns)
+        except UcError as exc:
+            emu_err_msg = str(exc)
+            crash_pc = int(self.uc.reg_read(A.UC_ARM64_REG_PC))
+            crash_fva = crash_pc - self.image_slide if (self.image_slide and crash_pc >= self.image_slide) else crash_pc
+            crash_insn = ""
+            try:
+                raw_c = bytes(self.uc.mem_read(crash_pc, 4))
+                dis_c = list(self.md.disasm(raw_c, crash_pc))
+                crash_insn = f"{dis_c[0].mnemonic} {dis_c[0].op_str}".strip() if dis_c else raw_c.hex()
+            except Exception:
+                crash_insn = "<unreadable>"
+            crash_diag = {
+                "error": emu_err_msg,
+                "crashPc": hex(crash_pc),
+                "crashFileVa": hex(crash_fva),
+                "crashInsn": crash_insn,
+                "lr": hex(int(self.uc.reg_read(A.UC_ARM64_REG_LR))),
+                "sp": hex(int(self.uc.reg_read(A.UC_ARM64_REG_SP))),
+                "regs": {f"x{ri}": hex(int(self.uc.reg_read(_XREGS[ri]))) for ri in range(16)},
+                "lastTraceTail": [
+                    {k: v for k, v in r.items() if k in {"seq", "addr", "text", "from", "to", "stub"}}
+                    for r in trace_rows[-8:]
+                ],
+            }
         finally:
             for h in hooks:
                 self.uc.hook_del(h)
@@ -867,17 +886,19 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             self._replay_stats = prev_replay_stats
             self._active_seq_ref = prev_seq_ref
             self._capture_ephemeral = prev_cap_eph
+            self._active_trace_rows = None
 
-        # Scan active heap & stack for live AES-128 and AES-256 schedules
+        # Scan active heap & stack for live AES-128/192/256, SM4, and ChaCha20 schedules
         end_pc = int(self.uc.reg_read(A.UC_ARM64_REG_PC))
-        completed = (end_pc == _SENTINEL)
+        completed = (emu_err_msg is None) and (end_pc == _SENTINEL)
         live_scheds = self.scan_live_aes_schedules() if scan_aes_schedules else list(self.aes_schedules_captured)
         out: dict[str, Any] = {
             "target": hex(addr),
             "returnX0": int(self.uc.reg_read(A.UC_ARM64_REG_X0)),
             "completed": completed,
             "endPc": hex(end_pc),
-            "stopReason": "returned" if completed else "max_insns_reached",
+            "stopReason": "uc_error" if emu_err_msg else ("returned" if completed else "max_insns_reached"),
+            **({"error": emu_err_msg, "crashDiagnostics": crash_diag} if emu_err_msg else {}),
             "traceMode": mode if record_trace else "none",
             "executedInsns": insn_count[0] if (record_trace or count_insns) else None,
             **(
@@ -890,6 +911,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             "memoryMap": self.memory_map_summary(),
             "syscalls": list(self.syscalls),
             "jniCalls": list(self._jni_calls),
+            **({"registeredNatives": list(self.registered_natives)} if self.registered_natives else {}),
             "lazyPagesFetched": list(self.lazy_pages_fetched),
             "aesSchedules": live_scheds,
             "traceRows": trace_rows,
@@ -909,12 +931,13 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
 
     def scan_live_aes_schedules(self) -> list[dict[str, Any]]:
         found = list(self.aes_schedules_captured)
-        seen = {h["keyHex"] for h in found}
+        seen = {(h.get("algo", "AES"), h["keyHex"]) for h in found}
 
-        def _collect(buf: bytes, base: int, source: str) -> None:
-            for h in scan_buffer_aes128_schedules(buf, base) + scan_buffer_aes256_schedules(buf, base):
-                if h["keyHex"] not in seen:
-                    seen.add(h["keyHex"])
+        def _collect(buf: bytes, base: int, source: str, *, unaligned: bool = False) -> None:
+            for h in scan_buffer_crypto_schedules(buf, base, scan_unaligned=unaligned):
+                sig = (h.get("algo", "AES"), h["keyHex"])
+                if sig not in seen:
+                    seen.add(sig)
                     found.append({
                         **h,
                         "region": self._classify_addr_region(int(h["addr"], 16)),
@@ -923,14 +946,14 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
 
         # 1. Scan active heap
         used = self._heap_cursor - _HEAP_BASE
-        if used >= 176:
+        if used >= 64:
             heap_bytes = bytes(self.uc.mem_read(_HEAP_BASE, min(used, 4 * 1024 * 1024)))
-            _collect(heap_bytes, _HEAP_BASE, "live-heap-scan")
-        # 2. Scan active stack frame window (catches stack-allocated transient key schedules)
+            _collect(heap_bytes, _HEAP_BASE, "live-heap-scan", unaligned=(len(heap_bytes) <= 262144))
+        # 2. Scan active stack frame window (catches stack-allocated transient key schedules, incl. unaligned)
         stack_top = _STACK_BASE + _STACK_SIZE
         stack_lo = max(_STACK_BASE, stack_top - 0x20000)
         stack_bytes = bytes(self.uc.mem_read(stack_lo, stack_top - stack_lo))
-        _collect(stack_bytes, stack_lo, "live-stack-scan")
+        _collect(stack_bytes, stack_lo, "live-stack-scan", unaligned=True)
         return found
 
     def trace_dispatch(
@@ -939,6 +962,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         args: list[int] | tuple[int, ...] = (),
         *,
         dispatch_pc: int | str,
+        opcode_inject_pc: int | str | None = None,
         target_reg: str | None = None,
         opcode_reg: str | None = None,
         max_insns: int = 5_000_000,
@@ -947,8 +971,9 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         probe_range: int = 256,
         probe_steps: int = 40,
     ) -> dict[str, Any]:
-        """Observe dynamic VMP dispatch hits at `dispatch_pc` and optionally snapshot CPU state at the
-        first hit to actively probe `0..probe_range-1` opcodes -> handler targets (DroidGuard sim_dispatch).
+        """Observe dynamic VMP dispatch hits at `dispatch_pc` using targeted zero-overhead PC hooks
+        and optionally snapshot CPU state at `opcode_inject_pc` (auto-backtracked before table lookup)
+        to actively probe `0..probe_range-1` opcodes -> exact handler targets.
         """
         entry_addr = self.resolve_symbol(target)
         disp_va = int(dispatch_pc, 0) if isinstance(dispatch_pc, str) else int(dispatch_pc)
@@ -968,6 +993,58 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         tgt_rc = _reg_const(target_reg)
         op_rc = _reg_const(opcode_reg)
 
+        # Resolve (inject_va, branch_va):
+        # - If dispatch_pc is already a `br`/`braa`/`ret`, branch_va = dispatch_pc and inject_va backtracks
+        #   up to 6 instructions to the prelude instruction that first reads `opcode_reg`.
+        # - If dispatch_pc is the `ldr`/prelude before `br`, inject_va = dispatch_pc and branch_va scans
+        #   forward up to 8 instructions for the `br`/`braa`/`ret`.
+        branch_va = disp_va
+        branch_tgt_rc = tgt_rc or self._decode_branch_target_reg(branch_va)
+        if branch_tgt_rc is None:
+            for step_f in range(4, 36, 4):
+                cand_rc = self._decode_branch_target_reg(disp_va + step_f)
+                if cand_rc is not None:
+                    branch_va = disp_va + step_f
+                    branch_tgt_rc = cand_rc
+                    break
+
+        if opcode_inject_pc is not None:
+            inject_va = int(opcode_inject_pc, 0) if isinstance(opcode_inject_pc, str) else int(opcode_inject_pc)
+            if inject_va < _IMG_BASE and self.image_slide:
+                inject_va += self.image_slide
+        elif branch_va != disp_va:
+            inject_va = disp_va
+        else:
+            inject_va = disp_va
+            if opcode_reg:
+                op_num = opcode_reg.strip().lower().lstrip("xw")
+                op_re = re.compile(rf"\b[xw]{re.escape(op_num)}\b")
+                _NON_DST_MNEMS = {"str", "strb", "strh", "stur", "stp", "st1", "st2", "st3", "st4", "cmp", "cmn", "tst", "cbz", "cbnz", "tbz", "tbnz"}
+                try:
+                    lo_scan = max(0, branch_va - 24)
+                    raw_pre = bytes(self.uc.mem_read(lo_scan, branch_va - lo_scan))
+                    pre_ins = list(self.md.disasm(raw_pre, lo_scan))
+                    for ins in reversed(pre_ins):
+                        mn = ins.mnemonic.lower()
+                        if mn in {"b", "br", "ret", "bl", "blr"} or mn.startswith("b."):
+                            break
+                        ops_l = ins.op_str.lower()
+                        parts = ops_l.split(",", 1)
+                        if mn in _NON_DST_MNEMS:
+                            writes_op = False
+                            reads_op = bool(op_re.search(ops_l))
+                        else:
+                            writes_op = bool(op_re.search(parts[0]))
+                            reads_op = bool(op_re.search(parts[1])) if len(parts) > 1 else False
+                        if writes_op and not reads_op:
+                            # Pure producer of opcode_reg (e.g. `ldrb w8, [x20]` or `mov x8, x0`):
+                            # stop BEFORE it so injecting opcode_reg isn't immediately clobbered!
+                            break
+                        if reads_op:
+                            inject_va = ins.address
+                except Exception:
+                    pass
+
         sp = _STACK_BASE + _STACK_SIZE - 0x4000
         self.uc.reg_write(A.UC_ARM64_REG_SP, sp)
         self.uc.reg_write(A.UC_ARM64_REG_X29, sp)
@@ -980,44 +1057,52 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         events: list[dict[str, Any]] = []
         handler_counts: dict[str, int] = {}
         opcode_to_handler: dict[str, str] = {}
-        wait_next = [False]
         snapshot_ctx: list[Any] = []
         snapshot_stack: list[tuple[int, bytes]] = []
-        snapshot_regs: dict[str, int] = {}
+        last_inject_opcode: list[int | None] = [None]
 
-        def _on_code(uc: Uc, pc: int, size: int, _u: Any) -> None:
-            if wait_next[0]:
-                wait_next[0] = False
-                if events:
-                    h_hex = hex(pc)
-                    events[-1]["handlerPc"] = h_hex
-                    handler_counts[h_hex] = handler_counts.get(h_hex, 0) + 1
-                    op_val = events[-1].get("opcode")
-                    if op_val is not None:
-                        opcode_to_handler[str(op_val)] = h_hex
-            if pc == disp_va:
-                if probe_opcodes and not snapshot_ctx:
-                    snapshot_ctx.append(uc.context_save())
-                    snapshot_regs["pc"] = pc
-                    sp_hit = int(uc.reg_read(A.UC_ARM64_REG_SP))
-                    st_lo = max(_STACK_BASE, _align_down(sp_hit - 0x4000))
-                    st_hi = min(_STACK_BASE + _STACK_SIZE, st_lo + 0x10000)
-                    if st_hi > st_lo:
-                        snapshot_stack.append((st_lo, bytes(uc.mem_read(st_lo, st_hi - st_lo))))
-                ev: dict[str, Any] = {"hit": len(events), "pc": hex(pc)}
-                if op_rc is not None:
-                    ev["opcode"] = int(uc.reg_read(op_rc)) & 0xFFFF
+        def _capture_snapshot(uc: Uc) -> None:
+            snapshot_ctx.append(uc.context_save())
+            sp_hit = int(uc.reg_read(A.UC_ARM64_REG_SP))
+            st_lo = max(_STACK_BASE, _align_down(sp_hit - 0x4000))
+            st_hi = min(_STACK_BASE + _STACK_SIZE, st_lo + 0x10000)
+            if st_hi > st_lo:
+                snapshot_stack.append((st_lo, bytes(uc.mem_read(st_lo, st_hi - st_lo))))
+
+        def _on_inject(uc: Uc, _pc: int, _sz: int, _u: Any) -> None:
+            if op_rc is not None:
+                last_inject_opcode[0] = int(uc.reg_read(op_rc)) & 0xFFFF
+            if probe_opcodes and not snapshot_ctx:
+                _capture_snapshot(uc)
+
+        def _on_branch(uc: Uc, pc: int, _sz: int, _u: Any) -> None:
+            if probe_opcodes and inject_va == branch_va and not snapshot_ctx:
+                _capture_snapshot(uc)
+            h_pc = int(uc.reg_read(branch_tgt_rc)) if branch_tgt_rc is not None else pc
+            h_hex = hex(h_pc)
+            handler_counts[h_hex] = handler_counts.get(h_hex, 0) + 1
+            op_val = last_inject_opcode[0] if (inject_va != branch_va and last_inject_opcode[0] is not None) else (
+                (int(uc.reg_read(op_rc)) & 0xFFFF) if op_rc is not None else None
+            )
+            if op_val is not None:
+                opcode_to_handler[str(op_val)] = h_hex
+            if len(events) < max_events:
+                ev: dict[str, Any] = {"hit": len(events), "pc": hex(pc), "handlerPc": h_hex}
+                if op_val is not None:
+                    ev["opcode"] = op_val
                 if tgt_rc is not None:
                     ev["targetRegVal"] = hex(int(uc.reg_read(tgt_rc)))
-                if len(events) < max_events:
-                    events.append(ev)
-                    wait_next[0] = True
+                events.append(ev)
 
-        h = self.uc.hook_add(UC_HOOK_CODE, _on_code)
+        active_hooks: list[int] = []
+        if inject_va != branch_va:
+            active_hooks.append(self.uc.hook_add(UC_HOOK_CODE, _on_inject, begin=inject_va, end=inject_va))
+        active_hooks.append(self.uc.hook_add(UC_HOOK_CODE, _on_branch, begin=branch_va, end=branch_va))
         try:
             self.uc.emu_start(entry_addr, _SENTINEL, count=max_insns)
         finally:
-            self.uc.hook_del(h)
+            for h in active_hooks:
+                self.uc.hook_del(h)
 
         ret_x0 = int(self.uc.reg_read(A.UC_ARM64_REG_X0))
         probed_map: dict[str, str] = {}
@@ -1031,14 +1116,20 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                 self.uc.reg_write(op_rc, cand)
                 landing: list[int] = []
 
-                def _probe_cb(uc_p: Uc, pc_p: int, _sz: int, _u: Any) -> None:
-                    if pc_p != disp_va and not landing:
-                        landing.append(pc_p)
-                        uc_p.emu_stop()
-
-                ph = self.uc.hook_add(UC_HOOK_CODE, _probe_cb)
+                if branch_tgt_rc is not None and inject_va != branch_va:
+                    def _probe_br(uc_p: Uc, _pc_p: int, _sz: int, _u: Any) -> None:
+                        if not landing:
+                            landing.append(int(uc_p.reg_read(branch_tgt_rc)))
+                            uc_p.emu_stop()
+                    ph = self.uc.hook_add(UC_HOOK_CODE, _probe_br, begin=branch_va, end=branch_va)
+                else:
+                    def _probe_cb(uc_p: Uc, pc_p: int, _sz: int, _u: Any) -> None:
+                        if pc_p != branch_va and pc_p != inject_va and not landing:
+                            landing.append(pc_p)
+                            uc_p.emu_stop()
+                    ph = self.uc.hook_add(UC_HOOK_CODE, _probe_cb)
                 try:
-                    self.uc.emu_start(disp_va, _SENTINEL, count=probe_steps)
+                    self.uc.emu_start(inject_va, _SENTINEL, count=probe_steps)
                 except Exception:
                     pass
                 finally:
@@ -1137,6 +1228,42 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             "firstMemDivergence": first_mem_div,
         }
 
+    def capture_clean_state(self) -> dict[str, Any]:
+        """Snapshot writable image segments + heap cursor so repeated probes/oracle calls run cleanly
+        on ONE loaded Unicorn instance instead of re-parsing & re-relocating the binary N times.
+        """
+        wr_segs: list[tuple[int, bytes]] = []
+        if self.img is not None:
+            for seg in self.img.segments:
+                if seg.writable and seg.memsz > 0 and seg.memsz <= 16 * 1024 * 1024:
+                    va = seg.vaddr + self.image_slide
+                    try:
+                        wr_segs.append((va, bytes(self.uc.mem_read(va, seg.memsz))))
+                    except Exception:
+                        pass
+        return {
+            "wr_segs": wr_segs,
+            "heap_cursor": self._heap_cursor,
+            "allocs": dict(self._allocs),
+            "free_list": list(self._free_list),
+            "pthread_once": set(self._pthread_once_done),
+            "pthread_keys": dict(getattr(self, "_pthread_keys", {})),
+        }
+
+    def restore_clean_state(self, snap: dict[str, Any]) -> None:
+        """Restore writable image segments and heap cursor captured by `capture_clean_state`."""
+        for va, blob in snap["wr_segs"]:
+            self.uc.mem_write(va, blob)
+        self._heap_cursor = snap["heap_cursor"]
+        self._allocs = dict(snap["allocs"])
+        self._free_list = list(snap["free_list"])
+        self._pthread_once_done = set(snap["pthread_once"])
+        if hasattr(self, "_pthread_keys"):
+            self._pthread_keys = dict(snap["pthread_keys"])
+        self.syscalls.clear()
+        self.stub_calls.clear()
+        self._jni_calls.clear()
+
     @classmethod
     def probe_crypto_oracle(
         cls,
@@ -1149,11 +1276,14 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         max_insns: int = 3_000_000,
         image_base: int = _IMG_BASE,
     ) -> dict[str, Any]:
-        """Differential byte-flip avalanche & live crypto-schedule probe over a black-box/white-box function."""
-        wb0 = cls(binary_path, image_base=image_base)
-        args0, read0 = make_call(wb0, base_payload)
-        res0 = wb0.run_call(target, args0, max_insns=max_insns, record_trace=True, record_mem=True, max_trace_rows=16384)
-        base_out = read0(wb0)
+        """Differential byte-flip avalanche & live crypto-schedule probe over a single loaded binary."""
+        wb = cls(binary_path, image_base=image_base)
+        clean_snap = wb.capture_clean_state()
+        args0, read0 = make_call(wb, base_payload)
+        res0 = wb.run_call(target, args0, max_insns=max_insns, record_trace=True, record_mem=True, max_trace_rows=16384)
+        base_out = read0(wb)
+        base_aes = list(res0["aesSchedules"])
+        base_syscalls = list(res0["syscalls"])
 
         probe_n = min(len(base_payload), max(1, max_probe_bytes))
         byte_influence: list[dict[str, Any]] = []
@@ -1161,9 +1291,9 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         for idx in range(probe_n):
             mut = bytearray(base_payload)
             mut[idx] ^= 0x01
-            wb = cls(binary_path, image_base=image_base)
+            wb.restore_clean_state(clean_snap)
             args_m, read_m = make_call(wb, bytes(mut))
-            wb.run_call(target, args_m, max_insns=max_insns)
+            wb.run_call(target, args_m, max_insns=max_insns, scan_aes_schedules=False)
             out_m = read_m(wb)
             changed_positions = [j for j in range(min(len(base_out), len(out_m))) if base_out[j] != out_m[j]]
             bit_flips = sum((base_out[j] ^ out_m[j]).bit_count() for j in changed_positions)
@@ -1193,12 +1323,19 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             "avgOutputByteSpread": round(avg_spread, 3),
             "classification": classification,
             "byteInfluence": byte_influence,
-            "aesSchedules": res0["aesSchedules"],
-            "syscalls": res0["syscalls"],
+            "aesSchedules": base_aes,
+            "syscalls": base_syscalls,
         }
 
     def patch_bytes(self, target: str | int, data: bytes) -> bytes:
         addr = self.resolve_symbol(target)
         orig = bytes(self.uc.mem_read(addr, len(data)))
         self.uc.mem_write(addr, data)
+        # Invalidate QEMU TCG translation block cache + local Capstone disasm cache
+        try:
+            self.uc.ctl_remove_cache(addr, addr + max(4, len(data)))
+        except Exception:
+            pass
+        for pc_off in range(0, len(data) + 4, 4):
+            self._disasm_cache.pop((addr + pc_off) & ~3, None)
         return orig

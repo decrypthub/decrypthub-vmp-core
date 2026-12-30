@@ -47,12 +47,22 @@ _SHA256_K_LE = struct.pack("<4I", 0x428A2F98, 0x71374491, 0xB5C0FBCF, 0xE9B5DBA5
 _SHA256_K_BE = struct.pack(">4I", 0x428A2F98, 0x71374491, 0xB5C0FBCF, 0xE9B5DBA5)
 _SHA256_IV_LE = struct.pack("<4I", 0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A)
 _SHA1_IV_LE = struct.pack("<5I", 0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0)
+_MD5_IV_LE = struct.pack("<4I", 0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476)
+_SM4_SBOX_HEAD = bytes.fromhex("d690e9fecce13db716b614c228fb2c05")
+_SM4_FK_LE = struct.pack("<4I", 0xA3B1BAC6, 0x56AA3350, 0x677D9197, 0xB27022DC)
+_SM4_FK_BE = struct.pack(">4I", 0xA3B1BAC6, 0x56AA3350, 0x677D9197, 0xB27022DC)
+_SM3_IV_LE = struct.pack("<4I", 0x7380166F, 0x4914B2B9, 0x172442D7, 0xDA8A0600)
+_SM3_IV_BE = struct.pack(">4I", 0x7380166F, 0x4914B2B9, 0x172442D7, 0xDA8A0600)
+_CHACHA20_SIGMA = b"expand 32-byte k"
 _BASE64_STD = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
 _ARMV8_CRYPTO_MNEMS = {
     "aese", "aesd", "aesmc", "aesimc",
     "sha1c", "sha1p", "sha1m", "sha1h", "sha1su0", "sha1su1",
     "sha256h", "sha256h2", "sha256su0", "sha256su1",
+    "sha512h", "sha512h2", "sha512su0", "sha512su1",
+    "sm4e", "sm4ekey", "sm3ss1", "sm3tt1a", "sm3tt1b", "sm3tt2a", "sm3tt2b",
+    "eor3", "rax1", "xar", "bcax",
     "pmull", "pmull2",
 }
 
@@ -345,12 +355,37 @@ def _shannon_entropy(buf: bytes) -> float:
     return ent
 
 
+def _is_plt_veneer_br(raw: bytes, off: int, rn: int) -> bool:
+    """Return True only when `br x16`/`br x17` matches a genuine 2-3 insn PLT/linker veneer
+    (`adrp x16/x17, #page; ldr/add x16/x17, [x16/x17, #imm]; br x16/x17`) rather than a
+    computed-table OLLVM indirect-branch or copied-LR VMP dispatcher.
+    """
+    if rn not in (16, 17) or off < 8:
+        return False
+    w_prev1 = struct.unpack_from("<I", raw, off - 4)[0]
+    w_prev2 = struct.unpack_from("<I", raw, off - 8)[0]
+    # PLT veneer #1: adrp x16, #... ; ldr x17, [x16, #uimm] ; (optional add x16) ; br x17
+    # PLT veneer #2: adrp x16, #... ; add x16, x16, #imm ; br x16
+    is_adrp_16_17_2 = (w_prev2 & 0x9F00001E) == 0x90000010
+    is_ldr_uimm_16_17_1 = (w_prev1 & 0xFFC003DE) == 0xF9400210
+    is_add_imm_16_17_1 = (w_prev1 & 0xFF8003DE) == 0x91000210
+    if is_adrp_16_17_2 and (is_ldr_uimm_16_17_1 or is_add_imm_16_17_1):
+        return True
+    if off >= 12:
+        w_prev3 = struct.unpack_from("<I", raw, off - 12)[0]
+        is_adrp_3 = (w_prev3 & 0x9F00001E) == 0x90000010
+        is_ldr_2 = (w_prev2 & 0xFFC003DE) == 0xF9400210
+        if is_adrp_3 and is_ldr_2 and is_add_imm_16_17_1:
+            return True
+    return False
+
+
 def scan_indirect_and_syscalls(img: LoadedImage, *, max_hits: int = 128) -> dict[str, Any]:
     """Scan executable sections for `br xN`/`braa*` indirect dispatchers, `svc #0` direct syscalls,
-    ARM64e PAC usage, and ARMv8 hardware crypto instruction clusters.
+    ARM64e PAC usage, ARMv8/v8.2 hardware crypto instruction clusters, and OLLVM CFF hotspots.
     """
     md = _make_arm64_cs()
-    br_sites: list[dict[str, Any]] = []
+    br_candidates: list[tuple[int, dict[str, Any]]] = []
     svc_sites: list[dict[str, Any]] = []
     crypto_clusters: dict[int, int] = {}
     pac_fn_count = 0
@@ -384,32 +419,55 @@ def scan_indirect_and_syscalls(img: LoadedImage, *, max_hits: int = 128) -> dict
                     "syscallName": lookup_arm64_syscall_name(nr_guess, darwin=(w == 0xD4001001)),
                     "context": [f"{i.address:#x}: {i.mnemonic} {i.op_str}" for i in pre[-4:]],
                 })
-            # ARM64 `br xN`: (w & 0xFFFFFC1F) == 0xD61F0000
-            # ARM64e `braaz`/`brabz`: (w & 0xFFFFFC1F) in (0xD61F081F, 0xD61F0C1F)
-            # ARM64e `braa`/`brab`: (w & 0xFFFFFC00) in (0xD71F0800, 0xD71F0C00)
+            # ARM64 `br xN` / ARM64e `braa*`/`brab*`
             elif (
                 (w & 0xFFFFFC1F) == 0xD61F0000
                 or (w & 0xFFFFFC1F) in (0xD61F081F, 0xD61F0C1F)
                 or (w & 0xFFFFFC00) in (0xD71F0800, 0xD71F0C00)
-            ) and len(br_sites) < max_hits:
+            ):
                 rn = (w >> 5) & 0x1F
-                if rn not in (16, 17):  # skip PLT/linker veneers
-                    lo = max(0, off - 16)
+                if _is_plt_veneer_br(raw, off, rn):
+                    continue
+                if len(br_candidates) < max_hits * 8:
+                    lo = max(0, off - 20)
                     pre = [f"{i.address:#x}: {i.mnemonic} {i.op_str}" for i in md.disasm(raw[lo:off + 4], sec.vaddr + lo)]
                     is_pac = (w & 0xFFFFFC1F) != 0xD61F0000
-                    br_sites.append({
+                    pre_blob = " ".join(pre[:-1]).lower()
+                    score = 1
+                    copied_lr = ("x30" in pre_blob or "lr" in pre_blob) and ("mov " in pre_blob or "add " in pre_blob)
+                    if "ldrsw" in pre_blob or ("ldr " in pre_blob and "add " in pre_blob):
+                        score += 3
+                    if copied_lr:
+                        score += 4
+                    if rn not in (16, 17):
+                        score += 1
+                    entry_br: dict[str, Any] = {
                         "va": hex(va),
                         "section": sec.name,
                         "reg": f"x{rn}",
                         "pac": is_pac,
-                        "context": pre,
-                    })
-            # ARMv8 crypto extension instructions (AESE/AESD/AESMC/AESIMC/SHA1*/SHA256*/PMULL)
-            elif (w & 0xFF3E0C00) in (0x4E280800, 0x5E280800) or (w & 0xFF208C00) == 0x5E000000:
+                        "context": pre[-5:],
+                    }
+                    if copied_lr:
+                        entry_br["copiedLrDispatch"] = True
+                    br_candidates.append((score, entry_br))
+            # ARMv8 / v8.2 crypto extension instructions:
+            # - AESE/AESD/AESMC/AESIMC/SHA1*/SHA256*
+            # - PMULL/PMULL2: (w & 0xBF20FC00) == 0x0E20E000 (size=00 or 11, opcode=11100)
+            # - ARMv8.2 SM4E/SM4EKEY/SHA512*/SM3*/EOR3/RAX1/XAR/BCAX: top byte 0xCE
+            elif (
+                (w & 0xFF3E0C00) in (0x4E280800, 0x5E280800)
+                or (w & 0xFF208C00) == 0x5E000000
+                or (w & 0xBF20FC00) == 0x0E20E000
+                or (w & 0xFF000000) == 0xCE000000
+            ):
                 dis = list(md.disasm(raw[off:off + 4], va))
                 if dis and dis[0].mnemonic in _ARMV8_CRYPTO_MNEMS:
                     bucket = va & ~0xFFF
                     crypto_clusters[bucket] = crypto_clusters.get(bucket, 0) + 1
+
+    br_candidates.sort(key=lambda item: -item[0])
+    br_sites = [item[1] for item in br_candidates[:max_hits]]
 
     return {
         "indirectBranches": br_sites,
@@ -428,10 +486,17 @@ def scan_crypto_and_whitebox(img: LoadedImage) -> dict[str, Any]:
         ("AES_SBOX", _AES_SBOX_HEAD),
         ("AES_INV_SBOX", _AES_INV_SBOX_HEAD),
         ("OPENSSL_AES_TTABLE", _OPENSSL_AES_TTABLE),
+        ("SM4_SBOX", _SM4_SBOX_HEAD),
+        ("SM4_FK_LE", _SM4_FK_LE),
+        ("SM4_FK_BE", _SM4_FK_BE),
+        ("SM3_IV_LE", _SM3_IV_LE),
+        ("SM3_IV_BE", _SM3_IV_BE),
+        ("CHACHA20_SIGMA", _CHACHA20_SIGMA),
         ("SHA256_K_LE", _SHA256_K_LE),
         ("SHA256_K_BE", _SHA256_K_BE),
         ("SHA256_IV_LE", _SHA256_IV_LE),
         ("SHA1_IV_LE", _SHA1_IV_LE),
+        ("MD5_IV_LE", _MD5_IV_LE),
         ("BASE64_ALPHABET", _BASE64_STD),
     ]
     const_hits: list[dict[str, Any]] = []
@@ -712,10 +777,11 @@ def analyze_binary_vmp(
     *,
     use_cache: bool = False,
     cluster_interpreter: int | str | None = None,
+    detail: bool = False,
 ) -> dict[str, Any]:
     """Full offline VMP & cryptographic triage report for an ELF or Mach-O ARM64 binary."""
     p = Path(path).resolve()
-    cache = BinaryIndexCache(p) if use_cache else None
+    cache = BinaryIndexCache(p) if (use_cache and not detail) else None
     if cache is not None and cluster_interpreter is None:
         cached = cache.load_if_fresh()
         if cached is not None:
@@ -737,6 +803,27 @@ def analyze_binary_vmp(
         }
 
     x30 = detect_x30_dispatchers(img)
+    if not detail and x30:
+        x30_compact: list[dict[str, Any]] = []
+        for d in x30:
+            cs_list = d.get("callSites") or []
+            compact_sites = []
+            for cs in cs_list[:8]:
+                compact_sites.append({
+                    "blVa": cs.get("blVa"),
+                    "tableVa": cs.get("tableVa"),
+                    "startState": cs.get("startState"),
+                    "stateCount": cs.get("stateCount", len(cs.get("states") or {})),
+                    "blockCount": len(cs.get("blocks") or []),
+                    **({"viaPltVa": cs["viaPltVa"]} if cs.get("viaPltVa") else {}),
+                })
+            x30_compact.append({
+                **{k: v for k, v in d.items() if k != "callSites"},
+                "callSiteCount": len(cs_list),
+                "callSitesTruncated": len(cs_list) > 8,
+                "callSites": compact_sites,
+            })
+        x30 = x30_compact
     ctrl = scan_indirect_and_syscalls(img)
     crypto = scan_crypto_and_whitebox(img)
     sym_entries: list[dict[str, Any]] = []
@@ -766,6 +853,8 @@ def analyze_binary_vmp(
             for s in img.sections[:64]
         ],
         "symbolCount": len(img.symbols),
+        "importCount": len(img.imports),
+        "relativeCount": len(img.relatives),
         "symbols": sym_entries[:160],
         "pacFunctionCount": ctrl.get("pacFunctionCount", 0),
         "x30InlineDispatchers": x30,

@@ -146,3 +146,173 @@ def scan_buffer_aes256_schedules(buf: bytes, base_addr: int) -> list[dict[str, A
                     "keyHex": key_bytes.hex(),
                 })
     return hits
+
+
+def scan_buffer_aes192_schedules(buf: bytes, base_addr: int) -> list[dict[str, Any]]:
+    """Scan a raw memory region for valid FIPS-197 52-word AES-192 key schedules."""
+    hits: list[dict[str, Any]] = []
+    n_words = len(buf) // 4
+    if n_words < 52:
+        return hits
+    words_native = array.array("I")
+    words_native.frombytes(buf[:n_words * 4])
+    limit = n_words - 51
+    for i in range(limit):
+        w6 = words_native[i + 6]
+        w1 = words_native[i + 1]
+        w7 = words_native[i + 7]
+        if w7 != (w1 ^ w6):
+            continue
+        w2 = words_native[i + 2]
+        if words_native[i + 8] != (w2 ^ w7):
+            continue
+        if not (words_native[i] | w1 | w2 | words_native[i + 3] | words_native[i + 4] | words_native[i + 5]):
+            continue
+        off = i * 4
+        for endian, fmt in (("le32", "<52I"), ("be32", ">52I")):
+            words = struct.unpack_from(fmt, buf, off)
+            t = _subword(_rotword(words[5])) ^ _AES_RCON[0]
+            if words[6] != (words[0] ^ t) or words[7] != (words[1] ^ words[6]):
+                continue
+            ok = True
+            for k in range(8, 52):
+                prev = words[k - 1]
+                x = (_subword(_rotword(prev)) ^ _AES_RCON[k // 6 - 1]) if (k % 6) == 0 else prev
+                if words[k] != (words[k - 6] ^ x):
+                    ok = False
+                    break
+            if ok:
+                key_bytes = struct.pack(">6I", *words[:6])
+                hits.append({
+                    "addr": hex(base_addr + off),
+                    "wordEndian": endian,
+                    "keyBits": 192,
+                    "keyHex": key_bytes.hex(),
+                })
+    return hits
+
+
+_SM4_FK = (0xA3B1BAC6, 0x56AA3350, 0x677D9197, 0xB27022DC)
+_SM4_CK = tuple(
+    (((4 * i + 0) * 7 & 0xFF) << 24)
+    | (((4 * i + 1) * 7 & 0xFF) << 16)
+    | (((4 * i + 2) * 7 & 0xFF) << 8)
+    | (((4 * i + 3) * 7 & 0xFF))
+    for i in range(32)
+)
+_SM4_SBOX_HEX = (
+    "d690e9fecce13db716b614c228fb2c052b679a762abe04c3aa44132649860699"
+    "9c4250f491ef987a33540b43edcfac62e4b31ca9c908e89580df94fa758f3fa6"
+    "4707a7fcf37317ba83593c19e6854fa8686b81b27164da8bf8eb0f4b70569d35"
+    "1e240e5e6358d1a225227c3b01217887d40046579fd327524c3602e7a0c4c89e"
+    "eabf8ad240c738b5a3f7f2cef96115a1e0ae5da49b341a55ad933230f58cb1e3"
+    "1df6e22e8266ca60c02923ab0d534e6fd5db3745defd8e2f03ff6a726d6c5b51"
+    "8d1baf92bbddbc7f11d95c411f105ad80ac13188a5cd7bbd2d74d012b8e5b4b0"
+    "8969974a0c96777e65b9f109c56ec68418f07dec3adc4d2079ee5f3ed7cb3948"
+)
+_SM4_SBOX = bytes.fromhex(_SM4_SBOX_HEX)
+
+
+def _rotl32(v: int, n: int) -> int:
+    return ((v << n) | (v >> (32 - n))) & 0xFFFFFFFF
+
+
+def _sm4_t_prime(x: int) -> int:
+    b = (
+        (_SM4_SBOX[(x >> 24) & 0xFF] << 24)
+        | (_SM4_SBOX[(x >> 16) & 0xFF] << 16)
+        | (_SM4_SBOX[(x >> 8) & 0xFF] << 8)
+        | _SM4_SBOX[x & 0xFF]
+    )
+    return b ^ _rotl32(b, 13) ^ _rotl32(b, 23)
+
+
+def scan_buffer_sm4_schedules(buf: bytes, base_addr: int) -> list[dict[str, Any]]:
+    """Scan memory for valid GB/T 32907-2016 32-word SM4 round-key schedules and recover the 128-bit MK."""
+    hits: list[dict[str, Any]] = []
+    n_words = len(buf) // 4
+    if n_words < 32:
+        return hits
+    for endian, fmt in (("le32", "<32I"), ("be32", ">32I")):
+        for i in range(n_words - 31):
+            off = i * 4
+            w0, w1, w2, w3, w4 = struct.unpack_from(fmt[:1] + "5I", buf, off)
+            if not (w0 | w1 | w2 | w3):
+                continue
+            # Forward relation for rk[4] = rk[0] ^ T'(rk[1] ^ rk[2] ^ rk[3] ^ CK[4])
+            if w4 != (w0 ^ _sm4_t_prime(w1 ^ w2 ^ w3 ^ _SM4_CK[4])):
+                continue
+            rk = struct.unpack_from(fmt, buf, off)
+            ok = True
+            for k in range(5, 32):
+                if rk[k] != (rk[k - 4] ^ _sm4_t_prime(rk[k - 3] ^ rk[k - 2] ^ rk[k - 1] ^ _SM4_CK[k])):
+                    ok = False
+                    break
+            if ok:
+                # Invert K[3], K[2], K[1], K[0] backwards from rk[0..3]
+                k3 = rk[3] ^ _sm4_t_prime(rk[0] ^ rk[1] ^ rk[2] ^ _SM4_CK[3])
+                k2 = rk[2] ^ _sm4_t_prime(k3 ^ rk[0] ^ rk[1] ^ _SM4_CK[2])
+                k1 = rk[1] ^ _sm4_t_prime(k2 ^ k3 ^ rk[0] ^ _SM4_CK[1])
+                k0 = rk[0] ^ _sm4_t_prime(k1 ^ k2 ^ k3 ^ _SM4_CK[0])
+                mk = (k0 ^ _SM4_FK[0], k1 ^ _SM4_FK[1], k2 ^ _SM4_FK[2], k3 ^ _SM4_FK[3])
+                hits.append({
+                    "addr": hex(base_addr + off),
+                    "algo": "SM4",
+                    "wordEndian": endian,
+                    "keyBits": 128,
+                    "keyHex": struct.pack(">4I", *mk).hex(),
+                })
+    return hits
+
+
+def scan_buffer_chacha20_states(buf: bytes, base_addr: int) -> list[dict[str, Any]]:
+    """Scan memory for ChaCha20 64-byte state matrices (`expand 32-byte k` + 256-bit key + counter + nonce)."""
+    hits: list[dict[str, Any]] = []
+    needle = b"expand 32-byte k"
+    start = 0
+    while True:
+        idx = buf.find(needle, start)
+        if idx < 0 or idx + 64 > len(buf):
+            break
+        key = buf[idx + 16:idx + 48]
+        ctr_nonce = buf[idx + 48:idx + 64]
+        if any(key):
+            hits.append({
+                "addr": hex(base_addr + idx),
+                "algo": "ChaCha20",
+                "wordEndian": "le32",
+                "keyBits": 256,
+                "keyHex": key.hex(),
+                "nonceHex": ctr_nonce[4:].hex(),
+                "counter": struct.unpack_from("<I", ctr_nonce, 0)[0],
+            })
+        start = idx + 16
+        if len(hits) >= 32:
+            break
+    return hits
+
+
+def scan_buffer_crypto_schedules(buf: bytes, base_addr: int, *, scan_unaligned: bool = False) -> list[dict[str, Any]]:
+    """Unified scanner for AES-128, AES-192, AES-256, SM4, and ChaCha20 schedules (optional unaligned sweep for small buffers)."""
+    hits: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    offsets = (0, 1, 2, 3) if (scan_unaligned and len(buf) <= 262144) else (0,)
+    for delta in offsets:
+        sub = buf[delta:] if delta else buf
+        sub_base = base_addr + delta
+        for h in (
+            scan_buffer_aes128_schedules(sub, sub_base)
+            + scan_buffer_aes192_schedules(sub, sub_base)
+            + scan_buffer_aes256_schedules(sub, sub_base)
+            + scan_buffer_sm4_schedules(sub, sub_base)
+        ):
+            key_sig = (h.get("algo", "AES"), h["keyHex"])
+            if key_sig not in seen:
+                seen.add(key_sig)
+                hits.append(h)
+    for h in scan_buffer_chacha20_states(buf, base_addr):
+        key_sig = ("ChaCha20", h["keyHex"])
+        if key_sig not in seen:
+            seen.add(key_sig)
+            hits.append(h)
+    return hits

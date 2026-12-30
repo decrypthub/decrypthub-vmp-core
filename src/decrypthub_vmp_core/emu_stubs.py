@@ -16,7 +16,11 @@ except ImportError:  # pragma: no cover
     UcError = Exception  # type: ignore[assignment,misc]
     _XREGS = []
 
-from .aes_scanner import scan_buffer_aes128_schedules, scan_buffer_aes256_schedules
+from .aes_scanner import (
+    scan_buffer_aes128_schedules,
+    scan_buffer_aes256_schedules,
+    scan_buffer_crypto_schedules,
+)
 from .binary_loader import lookup_arm64_syscall_name
 from .emu_jni import _s32, _u32
 
@@ -425,7 +429,27 @@ class PosixStubsMixin:
                 in_args = [hex(v) for v in raw_in_args]
                 seq = self._active_seq_ref[0] if self._active_seq_ref else len(self._boundary_events)
             self._last_stub_ret_blob = None
+            pre_dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            pre_n = int(uc.reg_read(A.UC_ARM64_REG_X2))
             fn()
+            # Emit lightweight stub_call marker into full traces so backward taint slicing never
+            # silently walks past PLT -> stub memory writes (e.g. memcpy/memset/SHA256).
+            active_tr = getattr(self, "_active_trace_rows", None)
+            if active_tr is not None and len(active_tr) < getattr(self, "_active_max_trace_rows", 262144):
+                seq_s = self._active_seq_ref[0] if self._active_seq_ref else len(active_tr)
+                stub_mem: list[dict[str, Any]] = []
+                if name in {"memcpy", "__memcpy_chk", "memmove", "__memmove_chk", "memset", "__memset_chk"} and pre_dst >= 0x10000 and 0 < pre_n <= 65536:
+                    stub_mem.append({"op": "w", "addr": hex(pre_dst), "size": min(pre_n, 64), "val": "0x0"})
+                elif name in {"SHA256", "CC_SHA256", "MD5", "CC_MD5"} and pre_n >= 0x10000:
+                    stub_mem.append({"op": "w", "addr": hex(pre_n), "size": 32 if "SHA" in name else 16, "val": "0x0"})
+                active_tr.append({
+                    "seq": seq_s,
+                    "addr": hex(addr),
+                    "text": f"stub {name}",
+                    "kind": "stub_call",
+                    "stub": name,
+                    **({"mem": stub_mem} if stub_mem else {}),
+                })
             if rec:
                 ret_x0 = int(uc.reg_read(A.UC_ARM64_REG_X0))
                 caller_fva = caller_lr - self.image_slide if (self.image_slide and caller_lr >= self.image_slide) else caller_lr
@@ -553,16 +577,13 @@ class PosixStubsMixin:
 
         def s_free() -> None:
             p = int(uc.reg_read(A.UC_ARM64_REG_X0))
-            # Scan buffer right before free for ephemeral AES-128/256 key schedules (e.g. L3 st->mix_aes!)
+            # Scan buffer right before free for ephemeral AES-128/192/256, SM4, ChaCha20 schedules
             cap = self._allocs.get(p)
             if cap and cap >= 64:
                 self._snapshot_ephemeral(p, cap, "free")
-            if cap and cap >= 176:
                 try:
                     raw = bytes(uc.mem_read(p, min(cap, 65536)))
-                    hits = list(scan_buffer_aes128_schedules(raw, p))
-                    if len(raw) >= 240:
-                        hits.extend(scan_buffer_aes256_schedules(raw, p))
+                    hits = scan_buffer_crypto_schedules(raw, p, scan_unaligned=True)
                     for h in hits:
                         if h["keyHex"] not in self._seen_keys:
                             self._seen_keys.add(h["keyHex"])
@@ -587,13 +608,11 @@ class PosixStubsMixin:
             dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
             val = int(uc.reg_read(A.UC_ARM64_REG_X1)) & 0xFF
             n = int(uc.reg_read(A.UC_ARM64_REG_X2))
-            if 176 <= n <= _HEAP_SIZE and val == 0:
-                # Capture any AES-128/256 key schedule right before it gets zeroized!
+            if 64 <= n <= _HEAP_SIZE and val == 0:
+                # Capture any AES/SM4/ChaCha20 key schedule right before it gets zeroized!
                 try:
                     raw = bytes(uc.mem_read(dst, min(n, 65536)))
-                    hits = list(scan_buffer_aes128_schedules(raw, dst))
-                    if len(raw) >= 240:
-                        hits.extend(scan_buffer_aes256_schedules(raw, dst))
+                    hits = scan_buffer_crypto_schedules(raw, dst, scan_unaligned=True)
                     for h in hits:
                         if h["keyHex"] not in self._seen_keys:
                             self._seen_keys.add(h["keyHex"])
@@ -664,7 +683,28 @@ class PosixStubsMixin:
                                     v -= (1 << 64)
                             else:
                                 v = _s32(v)
-                        out.append(str(v))
+                        body_spec = spec[:-1]
+                        width_part, _, prec_part = body_spec.partition(".")
+                        # Strip length modifiers (`l`, `z`) before extracting width digits
+                        w_clean = width_part.replace("l", "").replace("z", "")
+                        left_align = "-" in w_clean
+                        width_digits = "".join(c for c in w_clean if c.isdigit())
+                        prec_digits = "".join(c for c in prec_part if c.isdigit())
+                        pad_zero = (not left_align) and (w_clean.lstrip("+ #").startswith("0") or bool(prec_digits))
+                        width = max(int(prec_digits) if prec_digits else 0, int(width_digits) if width_digits else 0)
+                        sign_prefix = "-" if v < 0 else ""
+                        digits_s = str(abs(v))
+                        if width > len(sign_prefix) + len(digits_s):
+                            pad_n = width - len(sign_prefix) - len(digits_s)
+                            if left_align:
+                                formatted = sign_prefix + digits_s + (" " * pad_n)
+                            elif pad_zero:
+                                formatted = sign_prefix + ("0" * pad_n) + digits_s
+                            else:
+                                formatted = (" " * pad_n) + sign_prefix + digits_s
+                        else:
+                            formatted = sign_prefix + digits_s
+                        out.append(formatted)
                     elif conv in ("x", "X"):
                         v = var_regs[vi] if vi < len(var_regs) else 0
                         vi += 1
@@ -734,20 +774,22 @@ class PosixStubsMixin:
             dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
             cap = int(uc.reg_read(A.UC_ARM64_REG_X1))
             fmt_ptr = int(uc.reg_read(A.UC_ARM64_REG_X2))
+            sp_val = int(uc.reg_read(A.UC_ARM64_REG_SP))
             if _is_macho_abi():
-                var_args = _read_darwin_stack_varargs(int(uc.reg_read(A.UC_ARM64_REG_SP)))
+                var_args = _read_darwin_stack_varargs(sp_val)
             else:
-                var_args = [int(uc.reg_read(_XREGS[i])) for i in range(3, 8)]
+                var_args = [int(uc.reg_read(_XREGS[i])) for i in range(3, 8)] + _read_darwin_stack_varargs(sp_val, max_args=8)
             _format_from_args(dst, cap, fmt_ptr, var_args)
 
         def s_snprintf_chk() -> None:
             dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
             cap = int(uc.reg_read(A.UC_ARM64_REG_X1))
             fmt_ptr = int(uc.reg_read(A.UC_ARM64_REG_X4))
+            sp_val = int(uc.reg_read(A.UC_ARM64_REG_SP))
             if _is_macho_abi():
-                var_args = _read_darwin_stack_varargs(int(uc.reg_read(A.UC_ARM64_REG_SP)))
+                var_args = _read_darwin_stack_varargs(sp_val)
             else:
-                var_args = [int(uc.reg_read(_XREGS[i])) for i in range(5, 8)]
+                var_args = [int(uc.reg_read(_XREGS[i])) for i in range(5, 8)] + _read_darwin_stack_varargs(sp_val, max_args=8)
             _format_from_args(dst, cap, fmt_ptr, var_args)
 
         def s_vsnprintf() -> None:
@@ -772,12 +814,90 @@ class PosixStubsMixin:
                 uc.mem_write(tv, struct.pack("<QQ", self.fixed_time_sec, 123456))
             uc.reg_write(A.UC_ARM64_REG_X0, 0)
 
+        def _apply_mem_prot(addr: int, sz: int, prot: int) -> None:
+            lo = _align_down(addr)
+            hi = _align_up(addr + max(1, sz))
+            uc_prot = 0
+            if prot & 1:
+                uc_prot |= 1  # UC_PROT_READ
+            if prot & 2:
+                uc_prot |= 2  # UC_PROT_WRITE
+            if prot & 4:
+                uc_prot |= 4  # UC_PROT_EXEC
+            if uc_prot == 0:
+                uc_prot = UC_PROT_ALL
+            try:
+                uc.mem_protect(lo, hi - lo, uc_prot)
+            except Exception:
+                pass
+            if uc_prot & 4:
+                try:
+                    uc.ctl_remove_cache(lo, hi)
+                except Exception:
+                    pass
+
         def s_mmap() -> None:
             sz = _align_up(max(4096, int(uc.reg_read(A.UC_ARM64_REG_X1))))
+            prot = int(uc.reg_read(A.UC_ARM64_REG_X2))
             p = self.malloc(sz)
             self._zero_mem_chunked(p, sz)
+            if prot & 4:
+                _apply_mem_prot(p, sz, prot | 3)
             self._mmap_regions[p] = sz
             uc.reg_write(A.UC_ARM64_REG_X0, p)
+
+        def s_mprotect() -> None:
+            addr = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            sz = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            prot = int(uc.reg_read(A.UC_ARM64_REG_X2))
+            if addr >= 0x10000 and sz > 0:
+                _apply_mem_prot(addr, sz, prot)
+            uc.reg_write(A.UC_ARM64_REG_X0, 0)
+
+        def s_cxa_guard_acquire() -> None:
+            guard_ptr = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            if guard_ptr < 0x10000:
+                uc.reg_write(A.UC_ARM64_REG_X0, 0)
+                return
+            try:
+                b0 = bytes(uc.mem_read(guard_ptr, 1))[0]
+            except Exception:
+                b0 = 1
+            uc.reg_write(A.UC_ARM64_REG_X0, 0 if (b0 & 1) else 1)
+
+        def s_cxa_guard_release() -> None:
+            guard_ptr = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            if guard_ptr >= 0x10000:
+                try:
+                    uc.mem_write(guard_ptr, b"\x01")
+                except Exception:
+                    pass
+            uc.reg_write(A.UC_ARM64_REG_X0, 0)
+
+        def s_pthread_key_create() -> None:
+            key_ptr = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            if not hasattr(self, "_pthread_keys"):
+                self._pthread_keys: dict[int, int] = {}
+                self._next_pthread_key = 1
+            k = self._next_pthread_key
+            self._next_pthread_key += 1
+            self._pthread_keys[k] = 0
+            if key_ptr >= 0x10000:
+                uc.mem_write(key_ptr, struct.pack("<I", k))
+            uc.reg_write(A.UC_ARM64_REG_X0, 0)
+
+        def s_pthread_setspecific() -> None:
+            k = int(uc.reg_read(A.UC_ARM64_REG_X0)) & 0xFFFFFFFF
+            v = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            if not hasattr(self, "_pthread_keys"):
+                self._pthread_keys = {}
+            self._pthread_keys[k] = v
+            uc.reg_write(A.UC_ARM64_REG_X0, 0)
+
+        def s_pthread_getspecific() -> None:
+            k = int(uc.reg_read(A.UC_ARM64_REG_X0)) & 0xFFFFFFFF
+            v = getattr(self, "_pthread_keys", {}).get(k, 0)
+            uc.reg_write(A.UC_ARM64_REG_X0, v)
 
         def s_munmap() -> None:
             p = int(uc.reg_read(A.UC_ARM64_REG_X0))
@@ -1047,7 +1167,26 @@ class PosixStubsMixin:
             ("__android_log_vprint", s_android_log),
             ("__android_log_write", s_android_log),
             ("mmap", s_mmap),
+            ("mprotect", s_mprotect),
             ("munmap", s_munmap),
+            ("__cxa_guard_acquire", s_cxa_guard_acquire),
+            ("__cxa_guard_release", s_cxa_guard_release),
+            ("__cxa_guard_abort", lambda: uc.reg_write(A.UC_ARM64_REG_X0, 0)),
+            ("_Znwm", s_malloc),
+            ("_Znam", s_malloc),
+            ("_ZdlPv", s_free),
+            ("_ZdaPv", s_free),
+            ("_ZdlPvm", s_free),
+            ("pthread_mutex_init", lambda: uc.reg_write(A.UC_ARM64_REG_X0, 0)),
+            ("pthread_mutex_lock", lambda: uc.reg_write(A.UC_ARM64_REG_X0, 0)),
+            ("pthread_mutex_unlock", lambda: uc.reg_write(A.UC_ARM64_REG_X0, 0)),
+            ("pthread_mutex_destroy", lambda: uc.reg_write(A.UC_ARM64_REG_X0, 0)),
+            ("pthread_key_create", s_pthread_key_create),
+            ("pthread_setspecific", s_pthread_setspecific),
+            ("pthread_getspecific", s_pthread_getspecific),
+            ("objc_retain", lambda: None),
+            ("objc_autoreleaseReturnValue", lambda: None),
+            ("objc_release", lambda: uc.reg_write(A.UC_ARM64_REG_X0, 0)),
             ("getauxval", s_getauxval),
             ("pthread_once", s_pthread_once),
             ("__stack_chk_fail", s_stack_chk_fail),
@@ -1200,9 +1339,83 @@ class PosixStubsMixin:
             elif nr in (6, 399):  # close / close_nocancel
                 self._fds.pop(x0, None)
                 ret = 0
+            elif nr == 197:  # Darwin mmap(addr, len, prot, flags, fd, off)
+                sz = _align_up(max(4096, x1))
+                p = self.malloc(sz)
+                self._zero_mem_chunked(p, sz)
+                if x2 & 4:
+                    try:
+                        uc.mem_protect(_align_down(p), sz, UC_PROT_ALL)
+                        uc.ctl_remove_cache(_align_down(p), _align_down(p) + sz)
+                    except Exception:
+                        pass
+                self._mmap_regions[p] = sz
+                ret = p
+            elif nr == 73:  # Darwin munmap
+                sz = self._mmap_regions.pop(x0, self._allocs.get(x0, 0))
+                if sz:
+                    self._snapshot_ephemeral(x0, sz, "svc_munmap")
+                self.free(x0)
+                ret = 0
+            elif nr == 74:  # Darwin mprotect(addr, len, prot)
+                if x0 >= 0x10000 and x1 > 0:
+                    lo = _align_down(x0)
+                    hi = _align_up(x0 + x1)
+                    try:
+                        uc.mem_protect(lo, hi - lo, UC_PROT_ALL if (x2 & 4) else (x2 & 7 or UC_PROT_ALL))
+                        if x2 & 4:
+                            uc.ctl_remove_cache(lo, hi)
+                    except Exception:
+                        pass
+                ret = 0
             else:
                 ret = 78  # Darwin ENOSYS
                 darwin_err = True
+        elif nr == 222:  # Linux mmap(addr, len, prot, flags, fd, off)
+            sz = _align_up(max(4096, x1))
+            p = self.malloc(sz)
+            self._zero_mem_chunked(p, sz)
+            if x2 & 4:
+                try:
+                    uc.mem_protect(_align_down(p), sz, UC_PROT_ALL)
+                    uc.ctl_remove_cache(_align_down(p), _align_down(p) + sz)
+                except Exception:
+                    pass
+            self._mmap_regions[p] = sz
+            ret = p
+        elif nr == 215:  # Linux munmap
+            sz = self._mmap_regions.pop(x0, self._allocs.get(x0, 0))
+            if sz:
+                self._snapshot_ephemeral(x0, sz, "svc_munmap")
+            self.free(x0)
+            ret = 0
+        elif nr == 226:  # Linux mprotect(addr, len, prot)
+            if x0 >= 0x10000 and x1 > 0:
+                lo = _align_down(x0)
+                hi = _align_up(x0 + x1)
+                try:
+                    uc.mem_protect(lo, hi - lo, UC_PROT_ALL if (x2 & 4) else (x2 & 7 or UC_PROT_ALL))
+                    if x2 & 4:
+                        uc.ctl_remove_cache(lo, hi)
+                except Exception:
+                    pass
+            ret = 0
+        elif nr in (48, 79, 80):  # faccessat / newfstatat / fstat
+            ret = -2  # -ENOENT
+        elif nr == 98:  # futex
+            ret = 0
+        elif nr == 160:  # uname
+            if x0 >= 0x10000:
+                ub = b"Linux".ljust(65, b"\x00") + b"localhost".ljust(65, b"\x00") + b"6.1.0".ljust(65, b"\x00") + b"#1 SMP".ljust(65, b"\x00") + b"aarch64".ljust(65, b"\x00")
+                uc.mem_write(x0, ub)
+            ret = 0
+        elif nr == 167:  # prctl
+            ret = 0
+        elif nr == 169:  # gettimeofday
+            if x0 >= 0x10000:
+                tv_bytes = struct.pack("<QQ", self.fixed_time_sec, 123456)
+                uc.mem_write(x0, tv_bytes)
+            ret = 0
         elif nr == 56:  # Linux openat
             path = self.read_cstr(x1).decode("utf-8", "replace")
             detail["path"] = path

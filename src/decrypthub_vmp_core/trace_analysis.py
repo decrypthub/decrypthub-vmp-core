@@ -228,21 +228,20 @@ def analyze_vmp_rows(rows: list[dict[str, Any]], *, max_preview: int = 64) -> di
                 elif i > 0:
                     is_sparse_ret = rows[i]["addr"] in dispatchers
         if _INDIRECT_BRANCH_RE.match(mnem) or is_x30_ret_dispatch or is_sparse_ret:
-            # Skip ARM64 PLT veneer jumps (`br x16` / `br x17`) to keep VMP dispatcher list clean
-            is_plt_veneer = (not is_x30_ret_dispatch) and mnem == "br" and len(parts) >= 2 and parts[1].lower() in {"x16", "x17"}
-            if not is_plt_veneer:
-                win["indirectBranches"] += 1
-                reg_tgt = _resolve_indirect_target_from_regs(text_s, row.get("regs"))
-                nxt = reg_tgt if reg_tgt is not None else (rows[i + 1]["addr"] if i + 1 < len(rows) else None)
-                if nxt is not None:
-                    _rec_disp(
-                        dispatchers,
-                        row["addr"],
-                        text_s,
-                        "x30-ret-table" if is_x30_ret_dispatch else ("indirect-reg-snapshot" if reg_tgt is not None else "indirect-branch"),
-                        row["seq"],
-                        nxt,
-                    )
+            # Do NOT blacklist `br x16`/`br x17` by register name alone (OLLVM -ibr & VMP dispatchers
+            # frequently use x16/x17); polymorphic filtering (`uniqueTargets >= 2`) excludes monomorphic PLT veneers.
+            win["indirectBranches"] += 1
+            reg_tgt = _resolve_indirect_target_from_regs(text_s, row.get("regs"))
+            nxt = reg_tgt if reg_tgt is not None else (rows[i + 1]["addr"] if i + 1 < len(rows) else None)
+            if nxt is not None:
+                _rec_disp(
+                    dispatchers,
+                    row["addr"],
+                    text_s,
+                    "x30-ret-table" if is_x30_ret_dispatch else ("indirect-reg-snapshot" if reg_tgt is not None else "indirect-branch"),
+                    row["seq"],
+                    nxt,
+                )
 
         for acc in row.get("mem") or []:
             addr = _parse_int_addr(acc["addr"])
@@ -298,6 +297,12 @@ def analyze_vmp_rows(rows: list[dict[str, Any]], *, max_preview: int = 64) -> di
                 "_seqs": d["seqs"],
             }
             for pc, d in dispatchers.items()
+            # Filter out genuine monomorphic PLT veneers (`br x16`/`br x17` with 1 fixed target)
+            if not (
+                len(d["targets"]) <= 1
+                and d["insn"].lower().startswith("br ")
+                and d["insn"].lower().split()[1] in {"x16", "x17"}
+            )
         ),
         key=lambda item: (-_dispatcher_rank_key(item["hits"], item["uniqueTargets"])[0], -_dispatcher_rank_key(item["hits"], item["uniqueTargets"])[1]),
     )
@@ -337,24 +342,38 @@ def analyze_vmp_rows(rows: list[dict[str, Any]], *, max_preview: int = 64) -> di
 
     lut_candidates: list[dict[str, Any]] = []
     vm_state_candidates: list[dict[str, Any]] = []
-    ro_page_bases = sorted(pb for pb, p in pages.items() if p["writes"] == 0)
+    # Include both static RO pages (`writes == 0`) AND runtime-decrypted dynamic LUT pages
+    # (`reads >= 16 && reads >= writes * 4 && len(read_offs) >= 8`).
+    lut_page_bases = sorted(
+        pb for pb, p in pages.items()
+        if p["reads"] > 0 and (p["writes"] == 0 or (p["reads"] >= p["writes"] * 4 and len(p["read_offs"]) >= 8))
+    )
     ro_clusters: list[dict[str, Any]] = []
-    for pb in ro_page_bases:
+    for pb in lut_page_bases:
         p = pages[pb]
-        if ro_clusters and pb == ro_clusters[-1]["last_page"] + 0x1000 and (p["max_addr"] - ro_clusters[-1]["min_addr"] + 1) <= 524288:
+        is_dyn = p["writes"] > 0
+        if (
+            ro_clusters
+            and ro_clusters[-1]["dynamic"] == is_dyn
+            and pb == ro_clusters[-1]["last_page"] + 0x1000
+            and (p["max_addr"] - ro_clusters[-1]["min_addr"] + 1) <= 524288
+        ):
             c = ro_clusters[-1]
             c["last_page"] = pb
             c["max_addr"] = max(c["max_addr"], p["max_addr"])
             c["reads"] += p["reads"]
+            c["writes"] += p["writes"]
             c["unique_offsets"] += len(p["read_offs"])
             for pc, cnt in p["reader_pcs"].items():
                 c["reader_pcs"][pc] = c["reader_pcs"].get(pc, 0) + cnt
         else:
             ro_clusters.append({
                 "last_page": pb,
+                "dynamic": is_dyn,
                 "min_addr": p["min_addr"],
                 "max_addr": p["max_addr"],
                 "reads": p["reads"],
+                "writes": p["writes"],
                 "unique_offsets": len(p["read_offs"]),
                 "reader_pcs": dict(p["reader_pcs"]),
             })
@@ -366,6 +385,8 @@ def analyze_vmp_rows(rows: list[dict[str, Any]], *, max_preview: int = 64) -> di
                 "end": hex(c["max_addr"] + 1),
                 "spanBytes": span,
                 "reads": c["reads"],
+                "writes": c["writes"],
+                "kind": "dynamic-rw" if c["dynamic"] else "static-ro",
                 "uniqueOffsets": c["unique_offsets"],
                 "hint": _classify_table_span(span),
                 "topReaderPcs": _top_pcs(c["reader_pcs"]),
@@ -400,7 +421,7 @@ def analyze_vmp_rows(rows: list[dict[str, Any]], *, max_preview: int = 64) -> di
         {k: v for k, v in d.items() if k != "_seqs"}
         for d in all_indirect if d["likelyVmpDispatcher"]
     ][:8]
-    full_vm_stream = fold_vm_stream(rows, {d["pc"] for d in likely_dispatchers}, max_steps=256) if likely_dispatchers else []
+    full_vm_stream = fold_vm_stream(rows, {d["pc"] for d in likely_dispatchers}, max_steps=256, already_normalized=True) if likely_dispatchers else []
     vm_stream = full_vm_stream[:prev_cap]
 
     trace_kind = (
@@ -436,13 +457,14 @@ def fold_vm_stream(
     dispatcher_pcs: set[str],
     *,
     max_steps: int = 128,
+    already_normalized: bool = False,
 ) -> list[dict[str, Any]]:
     """Compress raw ARM64 instruction trace into a compact handler-level logical VM op stream
     with run-length folding of tight repeated handler sequences (massively cuts AI token usage).
     """
     if not raw_rows or not dispatcher_pcs:
         return []
-    rows = [normalize_trace_row(r, idx) for idx, r in enumerate(raw_rows)]
+    rows = raw_rows if already_normalized else [normalize_trace_row(r, idx) for idx, r in enumerate(raw_rows)]
     norm_pcs = {p.lower() for p in dispatcher_pcs}
     steps: list[dict[str, Any]] = []
     cur: dict[str, Any] | None = None
@@ -531,8 +553,8 @@ def profile_vm_architecture(
     """
     dispatchers: dict[str, dict[str, Any]] = {}
     compact_edges: dict[str, dict[str, Any]] = {}
-    # Store per-dispatcher event tuples (handlerPc, regs[:29], vpcAddr_int|None, vpcBytesHex|None, vpcPreDelta)
-    disp_events_by_pc: dict[str, list[tuple[str, list[int] | None, int | None, str | None, int]]] = {}
+    # Store per-dispatcher event tuples (seq, handlerPc, regs[:29], vpcAddr_int|None, vpcBytesHex|None, vpcPreDelta)
+    disp_events_by_pc: dict[str, list[tuple[int, str, list[int] | None, int | None, str | None, int]]] = {}
     # For full traces, capture executed instruction mnemonics per handler
     dyn_handler_mnems: dict[str, list[str]] = {}
     dyn_handler_disasm: dict[str, list[str]] = {}
@@ -578,7 +600,7 @@ def profile_vm_architecture(
             return
         bucket = disp_events_by_pc.setdefault(src, [])
         if len(bucket) < 4096:
-            bucket.append((dst, regs_parsed, vpc_addr_i, vpc_bytes, vpc_pre))
+            bucket.append((int(row_obj.get("seq", total_rows)), dst, regs_parsed, vpc_addr_i, vpc_bytes, vpc_pre))
 
     for r in _iter_rows(rows_or_path, max_rows=max_rows):
         total_rows += 1
@@ -626,8 +648,7 @@ def profile_vm_architecture(
         parts = text_s.split()
         mnem = parts[0].lower() if parts else ""
         is_x30_ret = bool(_RET_OP_RE.match(mnem) and any(_is_lr_compute_insn(t) for t in recent_texts[-3:]))
-        is_plt = (not is_x30_ret) and mnem == "br" and len(parts) >= 2 and parts[1].lower() in {"x16", "x17"}
-        is_ind_now = bool((_INDIRECT_BRANCH_RE.match(mnem) or is_x30_ret) and not is_plt)
+        is_ind_now = bool(_INDIRECT_BRANCH_RE.match(mnem) or is_x30_ret)
         is_cand_sparse_ret = bool(_RET_OP_RE.match(mnem) and not is_x30_ret and isinstance(r.get("regs"), list) and len(r["regs"]) >= 31)
 
         if pending_reg_handler_pc is not None:
@@ -702,17 +723,87 @@ def profile_vm_architecture(
                 "_seqs": d["seqs"],
             }
             for pc, d in dispatchers.items()
+            if not (
+                len(d["targets"]) <= 1
+                and d["insn"].lower().startswith("br ")
+                and d["insn"].lower().split()[1] in {"x16", "x17"}
+            )
         ),
         key=lambda item: (-_dispatcher_rank_key(item["hits"], item["uniqueTargets"])[0], -_dispatcher_rank_key(item["hits"], item["uniqueTargets"])[1]),
     )
 
     primary = next((d for d in ranked if d["likelyVmpDispatcher"]), ranked[0] if ranked else None)
 
+    # Threaded-code multi-dispatcher unification: merge dispatchers that either (a) jump into an
+    # overlapping handler pool (Jaccard >= 0.25 or >= 2 shared targets), or (b) sit inside the tail
+    # of a handler targeted by another dispatcher in the group (direct-threaded cycle A -> B -> C).
+    threaded_dispatcher_pcs: list[str] = []
+    if primary is not None:
+        primary_tgts = set(primary["_targets"].keys())
+        group_disps = [primary]
+        group_pcs_set = {primary["pc"]}
+        group_pc_ints = [_parse_int_addr(primary["pc"])]
+        group_tgt_ints = [_parse_int_addr(t) for t in primary_tgts]
+        changed = True
+        while changed:
+            changed = False
+            for cand in ranked:
+                if cand["pc"] in group_pcs_set:
+                    continue
+                cand_tgts = set(cand["_targets"].keys())
+                if not cand_tgts:
+                    continue
+                inter = len(primary_tgts & cand_tgts)
+                union = len(primary_tgts | cand_tgts)
+                cand_pc_i = _parse_int_addr(cand["pc"])
+                cand_tgt_ints = [_parse_int_addr(t) for t in cand_tgts]
+                in_handler_tail = any(0 <= (cand_pc_i - h_i) <= 0x800 for h_i in group_tgt_ints) or any(
+                    0 <= (g_i - t_i) <= 0x800 for g_i in group_pc_ints for t_i in cand_tgt_ints
+                )
+                if inter >= 2 or (union > 0 and (inter / union) >= 0.25) or in_handler_tail:
+                    group_disps.append(cand)
+                    group_pcs_set.add(cand["pc"])
+                    group_pc_ints.append(cand_pc_i)
+                    primary_tgts |= cand_tgts
+                    group_tgt_ints = [_parse_int_addr(t) for t in primary_tgts]
+                    changed = True
+        if len(group_disps) >= 2:
+            threaded_dispatcher_pcs = [d["pc"] for d in group_disps]
+            merged_targets: dict[str, int] = {}
+            merged_seqs: list[tuple[int, str]] = []
+            merged_raw_events: list[tuple[int, str, list[int] | None, int | None, str | None, int]] = []
+            for d in group_disps:
+                for t_pc, t_cnt in d["_targets"].items():
+                    merged_targets[t_pc] = merged_targets.get(t_pc, 0) + t_cnt
+                merged_seqs.extend(d["_seqs"])
+                merged_raw_events.extend(disp_events_by_pc.get(d["pc"]) or ())
+            merged_seqs.sort(key=lambda kv: kv[0])
+            merged_raw_events.sort(key=lambda ev: ev[0])
+            primary = {
+                **primary,
+                "kind": "threaded-multi-dispatcher",
+                "hits": sum(d["hits"] for d in group_disps),
+                "uniqueTargets": len(merged_targets),
+                "likelyVmpDispatcher": True,
+                "_targets": merged_targets,
+                "_seqs": merged_seqs[:4096],
+            }
+            primary_events_with_seq = merged_raw_events[:4096]
+        else:
+            primary_events_with_seq = disp_events_by_pc.get(primary["pc"]) or []
+    else:
+        primary_events_with_seq = []
+
+    # Strip leading `seq` into the 5-tuple expected by downstream CFG/format helpers
+    primary_events = [
+        (ev[1], ev[2], ev[3], ev[4], ev[5])
+        for ev in primary_events_with_seq
+    ] if primary_events_with_seq else None
+
     # 1. Automated VPC / VM-Context / Scratch Register Profiling from dispatcher reg snapshots
     vpc_candidates: list[dict[str, Any]] = []
     vm_ctx_candidates: list[dict[str, Any]] = []
     vm_scratch_regs: list[dict[str, Any]] = []
-    primary_events = disp_events_by_pc.get(primary["pc"]) if primary is not None else None
     reg_samples = [ev[1] for ev in (primary_events or ()) if ev[1] is not None]
     handler_pc_samples = [_parse_int_addr(ev[0]) for ev in (primary_events or ()) if ev[1] is not None]
     if primary is not None and len(reg_samples) >= 4:
@@ -830,9 +921,24 @@ def profile_vm_architecture(
             if not inferred_slide and primary is not None:
                 p_va = _parse_int_addr(primary["pc"])
                 min_seg_va = min((s.vaddr for s in img_obj.segments if s.filesz > 0), default=0)
-                # Standard Unicorn default image base 0x1_0000_0000 for PIE ELF (vaddr near 0)
-                if p_va >= 0x1_0000_0000 and min_seg_va < 0x1000_0000:
-                    inferred_slide = 0x1_0000_0000
+                max_seg_va = max((s.vaddr + s.memsz for s in img_obj.segments if s.filesz > 0), default=0)
+                if not (min_seg_va <= p_va < max_seg_va):
+                    # Try matching page-offset (low 12 bits) of primary dispatcher against static `br` sites
+                    # to recover true ASLR slide on real Android/iOS traces (e.g. 0x7b4c200000 / 0x104a8c000).
+                    try:
+                        from .binary_vmp import scan_indirect_and_syscalls
+                        p_low12 = p_va & 0xFFF
+                        cand_slides: list[int] = []
+                        for b in scan_indirect_and_syscalls(img_obj, max_hits=256).get("indirectBranches") or ():
+                            b_va = _parse_int_addr(b["va"])
+                            if (b_va & 0xFFF) == p_low12 and p_va >= b_va:
+                                cand_slides.append((p_va - b_va) & ~0xFFF)
+                        if len(set(cand_slides)) == 1:
+                            inferred_slide = cand_slides[0]
+                    except Exception:
+                        pass
+                    if not inferred_slide and p_va >= 0x1_0000_0000 and min_seg_va < 0x1000_0000:
+                        inferred_slide = 0x1_0000_0000
         except Exception:
             img_obj = None
             md_obj = None
@@ -1031,6 +1137,7 @@ def profile_vm_architecture(
                 "uniqueHandlers": primary["uniqueTargets"],
                 "avgArmInsnsPerHandler": avg_insns_overall,
                 "regSnapshotsAnalyzed": len(reg_samples),
+                **({"threadedDispatcherPcs": threaded_dispatcher_pcs} if threaded_dispatcher_pcs else {}),
             }
             if primary is not None
             else None

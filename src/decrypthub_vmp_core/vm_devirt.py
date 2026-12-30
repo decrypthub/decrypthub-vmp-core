@@ -46,6 +46,28 @@ def reconstruct_virtual_cfg_and_format(
             if v_cur not in vpc_meta or (vpc_meta[v_cur][1] is None and v_hex is not None):
                 vpc_meta[v_cur] = (h_pc, v_hex)
 
+    # Learn per-handler expected VPC stride (handles variable-length bytecode VMs like 1B/3B/5B/9B
+    # as well as negative-stride VMs without shattering straight-line basic blocks!)
+    h_delta_counts: dict[str, Counter[int]] = {}
+    for idx in range(len(primary_events) - 1):
+        h_cur = primary_events[idx][0]
+        v0, v1 = ev_vpcs[idx], ev_vpcs[idx + 1]
+        if v0 is not None and v1 is not None:
+            d = v1 - v0
+            if -64 <= d <= 64 and d != 0:
+                h_delta_counts.setdefault(h_cur, Counter())[d] += 1
+
+    per_handler_stride: dict[str, int] = {}
+    for h_cur, cnts in h_delta_counts.items():
+        top_d, top_c = cnts.most_common(1)[0]
+        tot_c = sum(cnts.values())
+        # If handler advances by a consistent small stride (>=70% or only observed small delta), treat it as that handler's natural length
+        if (top_d > 0 and top_vpc_stride >= 0) or (top_d < 0 and top_vpc_stride < 0):
+            if top_c * 10 >= tot_c * 7:
+                per_handler_stride[h_cur] = top_d
+    is_varlen_vm = len(set(per_handler_stride.values())) > 1
+    vpc_expected_next: dict[int, int] = {}
+
     for idx in range(len(primary_events) - 1):
         h_cur, regs_cur, _va0, _vh0, _vp0 = primary_events[idx]
         _h_nxt, regs_nxt, _va1, _vh1, _vp1 = primary_events[idx + 1]
@@ -56,10 +78,12 @@ def reconstruct_virtual_cfg_and_format(
                 if regs_cur[ri] != regs_nxt[ri]:
                     mc[ri] += 1
         v0, v1 = ev_vpcs[idx], ev_vpcs[idx + 1]
-        if v0 is not None and v1 is not None and top_vpc_stride > 0:
-            if v1 == v0 + top_vpc_stride:
+        exp_stride = per_handler_stride.get(h_cur, top_vpc_stride)
+        if v0 is not None and v1 is not None and exp_stride != 0:
+            vpc_expected_next.setdefault(v0, v0 + exp_stride)
+            if v1 == v0 + exp_stride:
                 h_vpc_seq[h_cur] = h_vpc_seq.get(h_cur, 0) + 1
-            elif v1 < v0:
+            elif (v1 < v0) if exp_stride > 0 else (v1 > v0):
                 h_vpc_back[h_cur] = h_vpc_back.get(h_cur, 0) + 1
                 non_seq_edges[(v0, v1, h_cur)] = non_seq_edges.get((v0, v1, h_cur), 0) + 1
             else:
@@ -90,7 +114,7 @@ def reconstruct_virtual_cfg_and_format(
             "isVmBranch": vbeh in {"loop_or_backward_branch", "conditional_branch", "unconditional_jump"},
         }
 
-    if top_vpc_stride > 0 and len(vpc_hits) >= 2:
+    if top_vpc_stride != 0 and len(vpc_hits) >= 2:
         leaders: set[int] = set()
         if ev_vpcs[0] is not None:
             leaders.add(ev_vpcs[0])
@@ -98,19 +122,26 @@ def reconstruct_virtual_cfg_and_format(
         for (v0, v1, _h_pc) in non_seq_edges:
             leaders.add(v1)
             branch_src_vpcs.add(v0)
-            if (v0 + top_vpc_stride) in vpc_hits:
-                leaders.add(v0 + top_vpc_stride)
-        ordered_vpcs = sorted(vpc_hits.keys())
+            exp_ft = vpc_expected_next.get(v0, v0 + top_vpc_stride)
+            if exp_ft in vpc_hits:
+                leaders.add(exp_ft)
+        ordered_vpcs = sorted(vpc_hits.keys(), reverse=(top_vpc_stride < 0))
         for i_v in range(1, len(ordered_vpcs)):
-            if ordered_vpcs[i_v] != ordered_vpcs[i_v - 1] + top_vpc_stride:
+            prev_v = ordered_vpcs[i_v - 1]
+            exp_nxt = vpc_expected_next.get(prev_v, prev_v + top_vpc_stride)
+            if ordered_vpcs[i_v] != exp_nxt:
                 leaders.add(ordered_vpcs[i_v])
 
         blocks_raw: list[list[int]] = []
         cur_blk: list[int] = []
         for v in ordered_vpcs:
-            if cur_blk and (v in leaders or v != cur_blk[-1] + top_vpc_stride):
-                blocks_raw.append(cur_blk)
-                cur_blk = [v]
+            if cur_blk:
+                exp_nxt = vpc_expected_next.get(cur_blk[-1], cur_blk[-1] + top_vpc_stride)
+                if v in leaders or v != exp_nxt:
+                    blocks_raw.append(cur_blk)
+                    cur_blk = [v]
+                else:
+                    cur_blk.append(v)
             else:
                 cur_blk.append(v)
             if v in branch_src_vpcs:
@@ -158,10 +189,12 @@ def reconstruct_virtual_cfg_and_format(
         virtual_cfg = {
             "vpcReg": top_vpc_reg,
             "stride": top_vpc_stride,
+            "variableLength": is_varlen_vm,
+            **({"perHandlerStride": per_handler_stride} if is_varlen_vm else {}),
             "uniqueVpcs": len(vpc_hits),
             "blockCount": len(blocks_raw),
             "branchEdgeCount": len(non_seq_edges),
-            "loopBackEdges": sum(1 for (v0, v1, _) in non_seq_edges if v1 <= v0),
+            "loopBackEdges": sum(1 for (v0, v1, _) in non_seq_edges if (v1 <= v0 if top_vpc_stride > 0 else v1 >= v0)),
             "vmBranchHandlers": vm_branch_handlers,
             "blocks": vblocks_out,
             "edges": edges_out,
@@ -225,9 +258,28 @@ def reconstruct_virtual_cfg_and_format(
                 ]
                 bytecode_format = {
                     "strideBytes": top_vpc_stride,
+                    "encryptedOrRollingKey": False,
                     "sampledUniqueInstructions": len(word_samples),
                     "opcodeField": best_field,
                     "operandByteOffsets": operand_offs,
+                }
+            elif best_field is not None:
+                # Encrypted / rolling-key bytecode: raw byte purity < 0.85, preserve dynamic handler map
+                bytecode_format = {
+                    "strideBytes": top_vpc_stride,
+                    "encryptedOrRollingKey": True,
+                    "sampledUniqueInstructions": len(word_samples),
+                    "rawBestPurity": best_field["purity"],
+                    "opcodeField": {
+                        "offset": best_field["offset"],
+                        "width": best_field["width"],
+                        "endian": "le",
+                        "purity": best_field["purity"],
+                        "distinctOpcodeValues": best_field["distinctOpcodeValues"],
+                        "uniqueHandlers": uniq_h_in_words,
+                        "opcodeToHandler": {},
+                    },
+                    "operandByteOffsets": [],
                 }
 
     return handler_reg_deltas, virtual_cfg, bytecode_format

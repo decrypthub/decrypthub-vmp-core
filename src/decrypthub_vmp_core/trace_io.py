@@ -26,8 +26,12 @@ _SUPPORTED_ALU_RE = re.compile(
 )
 _SIMD_CRYPTO_OP_RE = re.compile(
     r"^(?:aese|aesd|aesmc|aesimc|sha1c|sha1p|sha1m|sha1h|sha1su0|sha1su1|"
-    r"sha256h|sha256h2|sha256su0|sha256su1|pmull|pmull2|"
-    r"eor|orr|and|bic|not|mvn|mov|movi|dup|ext|tbl|tbx|ins|umov|smov|fmov|rev16|rev32|rev64|shl|ushr|sshr|add|sub)$"
+    r"sha256h|sha256h2|sha256su0|sha256su1|sha512h|sha512h2|sha512su0|sha512su1|"
+    r"sm4e|sm4ekey|sm3ss1|sm3tt1a|sm3tt1b|sm3tt2a|sm3tt2b|pmull|pmull2|"
+    r"eor|eor3|orr|and|bic|not|mvn|mov|movi|dup|ext|tbl|tbx|ins|umov|smov|fmov|"
+    r"rev16|rev32|rev64|shl|ushr|sshr|usra|ssra|ushl|sshl|shrn|sli|sri|"
+    r"xtn|xtn2|uzp1|uzp2|zip1|zip2|trn1|trn2|bsl|bit|bif|xar|rax1|bcax|"
+    r"add|sub|mul|mla|mls|fmla|fmls|saddl|uaddl|addv|eorv|cnt)$"
 )
 _INDIRECT_BRANCH_RE = re.compile(r"^(?:br|blr|braa|braaz|brab|brabz|blraa|blraaz|blrab|blrabz)$")
 _RET_OP_RE = re.compile(r"^(?:ret|retaa|retab)$")
@@ -161,19 +165,26 @@ def normalize_trace_row(raw: dict[str, Any], default_seq: int) -> dict[str, Any]
     mem = raw.get("mem")
     if isinstance(mem, list) and mem:
         norm_mem = []
-        for acc in mem[:2]:
+        for acc in mem[:4]:
             if not isinstance(acc, dict) or acc.get("addr") is None:
                 continue
             op = acc.get("op", "r")
             val_raw = acc.get("val")
-            norm_mem.append({
+            entry_m: dict[str, Any] = {
                 "op": op if op in {"r", "w", "rw"} else "r",
                 "addr": _hex64(acc["addr"]),
                 "size": int(acc.get("size", 0) or 0),
                 "val": _hex64(val_raw if val_raw is not None else 0),
-            })
+            }
+            if isinstance(acc.get("valHex"), str) and acc["valHex"]:
+                entry_m["valHex"] = acc["valHex"].lower()
+            norm_mem.append(entry_m)
         if norm_mem:
             row["mem"] = norm_mem
+    if isinstance(raw.get("kind"), str) and raw["kind"]:
+        row["kind"] = raw["kind"]
+    if isinstance(raw.get("stub"), str) and raw["stub"]:
+        row["stub"] = raw["stub"]
     sp = raw.get("sp")
     if isinstance(sp, (str, int)) and not isinstance(sp, bool):
         row["sp"] = _hex64(sp)

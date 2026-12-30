@@ -10,6 +10,7 @@ from .trace_io import (
     _STORE_RE,
     _canon_reg,
     _is_zero_reg,
+    _parse_int_addr,
 )
 from .trace_slicer import slice_trace_rows
 
@@ -159,6 +160,8 @@ def _un_e(op: str, x: tuple[Any, ...], mba_cnt: list[int]) -> tuple[Any, ...]:
         return x[2]
     if op in {"uxtb", "uxth", "uxtw"} and x[0] == "un" and x[1] == op:
         return x
+    if op == "uxtw" and x[0] == "bin" and x[1] in {"ror32", "rol32", "lsr32", "asr32", "udiv32", "sdiv32"}:
+        return x
     return ("un", op, x)
 
 
@@ -182,6 +185,152 @@ def _pair_set(a: tuple[Any, ...], b: tuple[Any, ...]) -> tuple[tuple[Any, ...], 
 def _s64(v: int) -> int:
     u = v & _MASK64
     return u - (1 << 64) if (u & (1 << 63)) else u
+
+
+def _s32(v: int) -> int:
+    u = v & _MASK32
+    return u - (1 << 32) if (u & (1 << 31)) else u
+
+
+def _eval_mba_concrete(e: tuple[Any, ...], env: dict[tuple[Any, ...], int], mask: int) -> int | None:
+    if e in env:
+        return env[e] & mask
+    tag = e[0]
+    if tag == "const":
+        return e[1] & mask
+    if tag == "un":
+        v = _eval_mba_concrete(e[2], env, mask)
+        if v is None:
+            return None
+        if e[1] == "~":
+            return (~v) & mask
+        if e[1] == "-":
+            return (-v) & mask
+        return None
+    if tag == "bin":
+        l = _eval_mba_concrete(e[2], env, mask)
+        r = _eval_mba_concrete(e[3], env, mask)
+        if l is None or r is None:
+            return None
+        op = e[1]
+        if op == "+":
+            return (l + r) & mask
+        if op == "-":
+            return (l - r) & mask
+        if op == "*":
+            return (l * r) & mask
+        if op == "^":
+            return (l ^ r) & mask
+        if op == "&":
+            return (l & r) & mask
+        if op == "|":
+            return (l | r) & mask
+        if op == "<<" and e[3][0] == "const":
+            return (l << (r & 63)) & mask
+    return None
+
+
+def _collect_mba_atoms(e: tuple[Any, ...], atoms: list[tuple[Any, ...]], max_atoms: int = 3) -> bool:
+    tag = e[0]
+    if tag == "const":
+        return True
+    if tag == "un" and e[1] in {"~", "-"}:
+        return _collect_mba_atoms(e[2], atoms, max_atoms)
+    if tag == "bin" and e[1] in {"+", "-", "*", "^", "&", "|"}:
+        return _collect_mba_atoms(e[2], atoms, max_atoms) and _collect_mba_atoms(e[3], atoms, max_atoms)
+    if tag == "bin" and e[1] == "<<" and e[3][0] == "const":
+        return _collect_mba_atoms(e[2], atoms, max_atoms)
+    if e not in atoms:
+        if len(atoms) >= max_atoms:
+            return False
+        atoms.append(e)
+    return True
+
+
+_SIMBA_PROBES = (
+    (0x13579BDF2468ACE0, 0xFEDCBA9876543211, 0x5A5A3C3C96966969),
+    (0x9E3779B97F4A7C15, 0xBF58476D1CE4E5B9, 0x94D049BB133111EB),
+    (0x00000000FFFFFFFF, 0xFFFFFFFF00000000, 0x0F0F0F0F0F0F0F0F),
+    (0x7FFFFFFFFFFFFFFF, 0x8000000000000001, 0x0123456789ABCDEF),
+)
+
+
+def _try_simba_simplify(e: tuple[Any, ...], mba_cnt: list[int], *, bits: int = 64) -> tuple[Any, ...]:
+    """SiMBA-style truth-table linear-MBA recognizer over <= 3 atomic variables (verified on concrete probes)."""
+    if _expr_size(e, limit=25) < 5 or _expr_size(e, limit=65) > 64:
+        return e
+    atoms: list[tuple[Any, ...]] = []
+    if not _collect_mba_atoms(e, atoms, max_atoms=3) or not atoms:
+        return e
+    mask = _MASK32 if bits == 32 else _MASK64
+    k = len(atoms)
+    # Build concrete candidate table of simple expressions over atoms
+    cands: list[tuple[Any, ...]] = []
+    if k == 1:
+        a = atoms[0]
+        cands = [_const_e(0), a, ("un", "~", a), ("un", "-", a)]
+    elif k == 2:
+        a, b = atoms
+        cands = [
+            _const_e(0), a, b, ("un", "~", a), ("un", "~", b),
+            ("bin", "+", a, b), ("bin", "-", a, b), ("bin", "-", b, a),
+            ("bin", "^", a, b), ("bin", "&", a, b), ("bin", "|", a, b),
+            ("bin", "&", a, ("un", "~", b)), ("bin", "&", ("un", "~", a), b),
+            ("bin", "^", a, ("un", "~", b)),
+        ]
+    elif k == 3:
+        a, b, c = atoms
+        cands = [
+            _const_e(0), a, b, c,
+            ("bin", "+", a, b), ("bin", "+", a, c), ("bin", "+", b, c),
+            ("bin", "-", a, b), ("bin", "-", b, a), ("bin", "-", a, c), ("bin", "-", c, a), ("bin", "-", b, c), ("bin", "-", c, b),
+            ("bin", "^", a, b), ("bin", "^", a, c), ("bin", "^", b, c),
+            ("bin", "&", a, b), ("bin", "|", a, b),
+            ("bin", "+", ("bin", "+", a, b), c),
+            ("bin", "^", ("bin", "^", a, b), c),
+        ]
+
+    # Fast truth-table evaluation on {0,1}^k plus 4 full-width probes
+    test_envs: list[dict[tuple[Any, ...], int]] = []
+    for bits_i in range(1 << k):
+        test_envs.append({atoms[j]: (bits_i >> j) & 1 for j in range(k)})
+    for pr in _SIMBA_PROBES:
+        test_envs.append({atoms[j]: pr[j] & mask for j in range(k)})
+
+    target_vals: list[int] = []
+    for env in test_envs:
+        tv = _eval_mba_concrete(e, env, mask)
+        if tv is None:
+            return e
+        target_vals.append(tv)
+
+    cur_sz = _expr_size(e)
+    for cand in cands:
+        if _expr_size(cand) >= cur_sz:
+            continue
+        ok = True
+        for env, tv in zip(test_envs, target_vals):
+            cv = _eval_mba_concrete(cand, env, mask)
+            if cv != tv:
+                ok = False
+                break
+        if ok:
+            mba_cnt[0] += 1
+            return cand
+    # Also check constant-offset linear equivalence: e == cand + const
+    for cand in cands[:12]:
+        if _expr_size(cand) + 2 >= cur_sz:
+            continue
+        c0 = _eval_mba_concrete(cand, test_envs[0], mask)
+        if c0 is None:
+            continue
+        delta = (target_vals[0] - c0) & mask
+        if delta == 0:
+            continue
+        if all(((_eval_mba_concrete(cand, env, mask) or 0) + delta) & mask == tv for env, tv in zip(test_envs, target_vals)):
+            mba_cnt[0] += 1
+            return ("bin", "+", cand, _const_e(delta)) if cand != _const_e(0) else _const_e(delta)
+    return e
 
 
 def _bin_e(op: str, a: tuple[Any, ...], b: tuple[Any, ...], mba_cnt: list[int]) -> tuple[Any, ...]:
@@ -214,6 +363,18 @@ def _bin_e(op: str, a: tuple[Any, ...], b: tuple[Any, ...], mba_cnt: list[int]) 
             return _const_e((av & _MASK64) >> (bv & 63))
         if op == "asr":
             return _const_e(_s64(av) >> (bv & 63))
+        if op == "lsr32":
+            return _const_e((av & _MASK32) >> (bv & 31))
+        if op == "asr32":
+            return _const_e((_s32(av) >> (bv & 31)) & _MASK32)
+        if op == "sdiv32" and (bv & _MASK32) != 0:
+            sa, sb = _s32(av), _s32(bv)
+            if sa == -(1 << 31) and sb == -1:
+                return _const_e(sa & _MASK32)
+            q = abs(sa) // abs(sb)
+            return _const_e((-q if (sa < 0) ^ (sb < 0) else q) & _MASK32)
+        if op == "udiv32" and (bv & _MASK32) != 0:
+            return _const_e(((av & _MASK32) // (bv & _MASK32)) & _MASK32)
         if op == "ror":
             sh = bv & 63
             return _const_e(((av >> sh) | (av << (64 - sh))) & _MASK64) if sh else _const_e(av)
@@ -242,6 +403,23 @@ def _bin_e(op: str, a: tuple[Any, ...], b: tuple[Any, ...], mba_cnt: list[int]) 
             return a
         if a[0] == "bin" and a[1] == "+" and a[3][0] == "const" and b[0] == "const":
             return _bin_e("+", a[2], _const_e(a[3][1] + b[1]), mba_cnt)
+        # a + (~b + 1) -> a - b
+        for lhs, rhs in ((a, b), (b, a)):
+            if rhs[0] == "bin" and rhs[1] == "+" and rhs[3] == ("const", 1) and rhs[2][0] == "un" and rhs[2][1] == "~":
+                mba_cnt[0] += 1
+                return _bin_e("-", lhs, rhs[2][2], mba_cnt)
+            if rhs[0] == "un" and rhs[1] == "-":
+                mba_cnt[0] += 1
+                return _bin_e("-", lhs, rhs[2], mba_cnt)
+            # (x ^ y) + (x & y) -> x | y
+            if lhs[0] == "bin" and lhs[1] == "^" and rhs[0] == "bin" and rhs[1] == "&":
+                if _pair_set(lhs[2], lhs[3]) == _pair_set(rhs[2], rhs[3]):
+                    mba_cnt[0] += 1
+                    return _bin_e("|", lhs[2], lhs[3], mba_cnt)
+            # (x - r) + r -> x
+            if lhs[0] == "bin" and lhs[1] == "-" and lhs[3] == rhs:
+                mba_cnt[0] += 1
+                return lhs[2]
         # Linear MBA: (x ^ y) + 2*(x & y) -> x + y
         for lhs, rhs in ((a, b), (b, a)):
             inner = _match_twice(rhs)
@@ -261,6 +439,28 @@ def _bin_e(op: str, a: tuple[Any, ...], b: tuple[Any, ...], mba_cnt: list[int]) 
             return _un_e("-", b, mba_cnt)
         if a == b:
             return _const_e(0)
+        # OLLVM -sub: ((a + r) + b) - r -> a + b; (a + r) - r -> a
+        if a[0] == "bin" and a[1] == "+":
+            if a[2] == b:
+                mba_cnt[0] += 1
+                return a[3]
+            if a[3] == b:
+                mba_cnt[0] += 1
+                return a[2]
+            if a[2][0] == "bin" and a[2][1] == "+":
+                if a[2][2] == b:
+                    mba_cnt[0] += 1
+                    return _bin_e("+", a[2][3], a[3], mba_cnt)
+                if a[2][3] == b:
+                    mba_cnt[0] += 1
+                    return _bin_e("+", a[2][2], a[3], mba_cnt)
+            if a[3][0] == "bin" and a[3][1] == "+":
+                if a[3][2] == b:
+                    mba_cnt[0] += 1
+                    return _bin_e("+", a[2], a[3][3], mba_cnt)
+                if a[3][3] == b:
+                    mba_cnt[0] += 1
+                    return _bin_e("+", a[2], a[3][2], mba_cnt)
         # Linear MBA: (x | y) - (x & y) -> x ^ y
         if a[0] == "bin" and a[1] == "|" and b[0] == "bin" and b[1] == "&":
             if _pair_set(a[2], a[3]) == _pair_set(b[2], b[3]):
@@ -291,6 +491,15 @@ def _bin_e(op: str, a: tuple[Any, ...], b: tuple[Any, ...], mba_cnt: list[int]) 
             return _const_e(0)
         if a[0] == "bin" and a[1] == "^" and a[3][0] == "const" and b[0] == "const":
             return _bin_e("^", a[2], _const_e(a[3][1] ^ b[1]), mba_cnt)
+        # (x ^ y) ^ y -> x ; (x ^ y) ^ x -> y
+        for lhs, rhs in ((a, b), (b, a)):
+            if lhs[0] == "bin" and lhs[1] == "^":
+                if lhs[2] == rhs:
+                    mba_cnt[0] += 1
+                    return lhs[3]
+                if lhs[3] == rhs:
+                    mba_cnt[0] += 1
+                    return lhs[2]
     elif op == "&":
         if b == ("const", 0):
             return _const_e(0)
@@ -300,6 +509,15 @@ def _bin_e(op: str, a: tuple[Any, ...], b: tuple[Any, ...], mba_cnt: list[int]) 
             return a
         if a[0] == "bin" and a[1] == "&" and a[3][0] == "const" and b[0] == "const":
             return _bin_e("&", a[2], _const_e(a[3][1] & b[1]), mba_cnt)
+        # (a ^ ~b) & a -> a & b
+        for lhs, rhs in ((a, b), (b, a)):
+            if lhs[0] == "bin" and lhs[1] == "^":
+                if lhs[2] == rhs and lhs[3][0] == "un" and lhs[3][1] == "~":
+                    mba_cnt[0] += 1
+                    return _bin_e("&", rhs, lhs[3][2], mba_cnt)
+                if lhs[3] == rhs and lhs[2][0] == "un" and lhs[2][1] == "~":
+                    mba_cnt[0] += 1
+                    return _bin_e("&", rhs, lhs[2][2], mba_cnt)
     elif op == "|":
         if b == ("const", 0):
             return a
@@ -307,6 +525,19 @@ def _bin_e(op: str, a: tuple[Any, ...], b: tuple[Any, ...], mba_cnt: list[int]) 
             return a
         if a[0] == "bin" and a[1] == "|" and a[3][0] == "const" and b[0] == "const":
             return _bin_e("|", a[2], _const_e(a[3][1] | b[1]), mba_cnt)
+        # OLLVM -sub XOR: (~a & b) | (a & ~b) -> a ^ b
+        if a[0] == "bin" and a[1] == "&" and b[0] == "bin" and b[1] == "&":
+            def _split_not_and(node: tuple[Any, ...]) -> tuple[tuple[Any, ...], tuple[Any, ...]] | None:
+                if node[2][0] == "un" and node[2][1] == "~":
+                    return node[2][2], node[3]
+                if node[3][0] == "un" and node[3][1] == "~":
+                    return node[3][2], node[2]
+                return None
+            pa = _split_not_and(a)
+            pb = _split_not_and(b)
+            if pa is not None and pb is not None and pa[0] == pb[1] and pa[1] == pb[0]:
+                mba_cnt[0] += 1
+                return _bin_e("^", pa[0], pa[1], mba_cnt)
         # (x & y) | (x ^ y) -> x | y
         for lhs, rhs in ((a, b), (b, a)):
             if lhs[0] == "bin" and lhs[1] == "&" and rhs[0] == "bin" and rhs[1] == "^":
@@ -319,6 +550,8 @@ def _bin_e(op: str, a: tuple[Any, ...], b: tuple[Any, ...], mba_cnt: list[int]) 
         if b == ("const", 1):
             return a
     elif op in {"<<", ">>", "asr", "ror", "rol", "ror32", "rol32"}:
+        if op in {"ror32", "rol32"} and a[0] == "un" and a[1] == "uxtw":
+            a = a[2]
         if b == ("const", 0):
             return a
         if op == "ror" and b[0] == "un" and b[1] == "-":
@@ -338,7 +571,10 @@ def _bin_e(op: str, a: tuple[Any, ...], b: tuple[Any, ...], mba_cnt: list[int]) 
             mba_cnt[0] += 1
             return _bin_e("rol32", a[2], _const_e((a[3][1] + b[1]) & 31), mba_cnt)
 
-    return ("bin", op, a, b)
+    node = ("bin", op, a, b)
+    if op in {"+", "-", "^", "&", "|"}:
+        return _try_simba_simplify(node, mba_cnt)
+    return node
 
 
 def _fmt_expr(e: tuple[Any, ...], depth: int = 0) -> str:
@@ -360,6 +596,14 @@ def _fmt_expr(e: tuple[Any, ...], depth: int = 0) -> str:
     rs = _fmt_expr(r, depth + 1)
     if op in {"ror", "rol", "ror32", "rol32"}:
         return f"{op}({ls}, {rs})"
+    if op == "lsr32":
+        return f"((uint32_t)({ls}) >> {rs})"
+    if op == "asr32":
+        return f"((int32_t)({ls}) >> {rs})"
+    if op == "sdiv32":
+        return f"((int32_t)({ls}) / (int32_t)({rs}))"
+    if op == "udiv32":
+        return f"((uint32_t)({ls}) / (uint32_t)({rs}))"
     if op == "sdiv":
         return f"((int64_t)({ls}) / (int64_t)({rs}))"
     if op == "asr":
@@ -437,6 +681,7 @@ def lift_trace_slice(
     before_seq: int | None = None,
     max_scan: int = 16384,
     include_address_deps: bool = False,
+    track_simd: bool = False,
 ) -> dict[str, Any]:
     """Lift a backward trace slice into simplified SSA expressions with constant folding & linear-MBA reduction."""
     sliced = slice_trace_rows(
@@ -447,13 +692,45 @@ def lift_trace_slice(
         before_seq=before_seq,
         max_scan=max_scan,
         include_address_deps=include_address_deps,
+        track_simd=track_simd,
     )
     selected = sliced["selected"]
     reg_env: dict[str, tuple[Any, ...]] = {}
     mem_env: dict[str, tuple[Any, ...]] = {}
+    # Byte-granular interval table: (base_int, size_int, expr) for sub-width loads like str x0; ldrb w1, [sp, #1]
+    mem_stores: list[tuple[int, int, tuple[Any, ...]]] = []
     mba_cnt = [0]
     ir_steps: list[dict[str, Any]] = []
     temp_idx = 0
+    last_cmp_expr: str | None = None
+
+    def _lookup_mem_expr(addr_str: str, size_b: int) -> tuple[Any, ...] | None:
+        addr_i = _parse_int_addr(addr_str)
+        # Search most recent store covering [addr_i, addr_i + size_b)
+        for s_base, s_sz, s_expr in reversed(mem_stores):
+            if s_base <= addr_i and addr_i + size_b <= s_base + s_sz:
+                delta = addr_i - s_base
+                res = s_expr
+                if delta > 0:
+                    res = _bin_e(">>", res, _const_e(delta * 8), mba_cnt)
+                if size_b == 1:
+                    res = _un_e("uxtb", res, mba_cnt)
+                elif size_b == 2:
+                    res = _un_e("uxth", res, mba_cnt)
+                elif size_b == 4:
+                    res = _un_e("uxtw", res, mba_cnt)
+                return res
+            # Partial overlap invalidates older stores
+            if s_base < addr_i + size_b and addr_i < s_base + s_sz:
+                return None
+        return mem_env.get(addr_str)
+
+    def _w32_op(tok: str, val: tuple[Any, ...]) -> tuple[Any, ...]:
+        if not tok.strip().lower().startswith("w"):
+            return val
+        if val[0] == "const":
+            return _const_e(val[1] & _MASK32)
+        return val
 
     for row in selected:
         text = (row.get("text") or "").strip().lower()
@@ -479,6 +756,12 @@ def lift_trace_slice(
         if cur_buf:
             ops.append("".join(cur_buf).strip())
 
+        if mnem in {"cmp", "cmn", "tst"} and len(ops) >= 2:
+            c_lhs = _w32_op(ops[0], _parse_arm_operand(ops[0], reg_env))
+            c_rhs = _w32_op(ops[1], _parse_arm_operand(ops[1], reg_env))
+            last_cmp_expr = f"{_fmt_expr(c_lhs)} {mnem} {_fmt_expr(c_rhs)}"
+            continue
+
         if _STORE_RE.match(mnem):
             writes = [a for a in (row.get("mem") or ()) if a.get("op") in {"w", "rw"}]
             is_pair = mnem in {"stp", "stnp"}
@@ -487,10 +770,18 @@ def lift_trace_slice(
                 src_tok = src_ops[idx_w] if idx_w < len(src_ops) else (src_ops[0] if src_ops else "")
                 if not src_tok:
                     continue
-                val_e = _parse_arm_operand(src_tok, reg_env)
+                sz_w = int(w.get("size", 8) or 8)
+                val_e = _w32_op(src_tok, _parse_arm_operand(src_tok, reg_env))
+                if sz_w == 1:
+                    val_e = _un_e("uxtb", val_e, mba_cnt)
+                elif sz_w == 2:
+                    val_e = _un_e("uxth", val_e, mba_cnt)
+                elif sz_w == 4:
+                    val_e = _un_e("uxtw", val_e, mba_cnt)
                 mem_env[w["addr"]] = val_e
+                mem_stores.append((_parse_int_addr(w["addr"]), sz_w, val_e))
                 if len(ir_steps) < 64:
-                    ir_steps.append({"seq": row["seq"], "pc": row["addr"], "ir": f"mem{w.get('size', 8)*8}[{w['addr']}] = {_fmt_expr(val_e)}"})
+                    ir_steps.append({"seq": row["seq"], "pc": row["addr"], "ir": f"mem{sz_w*8}[{w['addr']}] = {_fmt_expr(val_e)}"})
             continue
 
         if _LOAD_RE.match(mnem):
@@ -504,10 +795,10 @@ def lift_trace_slice(
                 if not _CANON_REG_RE.match(dreg):
                     continue
                 acc = reads[idx_d] if idx_d < len(reads) else (reads[0] if reads else None)
-                if acc is not None and acc["addr"] in mem_env:
-                    expr = mem_env[acc["addr"]]
-                elif acc is not None:
-                    expr = _sym_e(f"mem{acc.get('size', 8)*8}[{acc['addr']}]")
+                if acc is not None:
+                    sz_r = int(acc.get("size", 8) or 8)
+                    found_m = _lookup_mem_expr(acc["addr"], sz_r)
+                    expr = found_m if found_m is not None else _sym_e(f"mem{sz_r*8}[{acc['addr']}]")
                 else:
                     expr = _sym_e(f"mem[{row['addr']}]")
                 reg_env[dreg] = expr
@@ -521,17 +812,19 @@ def lift_trace_slice(
         if not _CANON_REG_RE.match(dreg):
             continue
 
+        is_w_dst = ops[0].strip().lower().startswith("w")
         expr: tuple[Any, ...] | None = None
         if mnem in {"mov", "movz"} and len(ops) >= 2:
-            v = _parse_arm_operand(ops[1], reg_env)
+            v = _w32_op(ops[1], _parse_arm_operand(ops[1], reg_env))
             if len(ops) >= 3:
                 v = _apply_shift_mod(v, ops[2], mba_cnt)
-            expr = v
+            expr = _const_e(v[1] & _MASK32) if (is_w_dst and v[0] == "const") else v
         elif mnem == "movn" and len(ops) >= 2:
             v = _parse_arm_operand(ops[1], reg_env)
             if len(ops) >= 3:
                 v = _apply_shift_mod(v, ops[2], mba_cnt)
-            expr = _un_e("~", v, mba_cnt)
+            nv = _un_e("~", v, mba_cnt)
+            expr = _const_e(nv[1] & _MASK32) if (is_w_dst and nv[0] == "const") else nv
         elif mnem == "movk" and len(ops) >= 2:
             base_v = reg_env.get(dreg, _sym_e(dreg))
             imm_v = _parse_arm_operand(ops[1], reg_env)
@@ -549,20 +842,27 @@ def lift_trace_slice(
             shifted = _bin_e("<<", imm_v, _const_e(sh), mba_cnt)
             expr = _bin_e("|", cleared, shifted, mba_cnt)
         elif mnem == "mvn" and len(ops) >= 2:
-            v = _parse_arm_operand(ops[1], reg_env)
+            v = _w32_op(ops[1], _parse_arm_operand(ops[1], reg_env))
             if len(ops) >= 3:
                 v = _apply_shift_mod(v, ops[2], mba_cnt)
-            expr = _un_e("~", v, mba_cnt)
+            nv = _un_e("~", v, mba_cnt)
+            expr = _const_e(nv[1] & _MASK32) if (is_w_dst and nv[0] == "const") else nv
         elif mnem in {"neg", "negs"} and len(ops) >= 2:
-            expr = _un_e("-", _parse_arm_operand(ops[1], reg_env), mba_cnt)
+            v = _w32_op(ops[1], _parse_arm_operand(ops[1], reg_env))
+            nv = _un_e("-", v, mba_cnt)
+            expr = _const_e(nv[1] & _MASK32) if (is_w_dst and nv[0] == "const") else nv
         elif mnem in {"uxtb", "uxth", "uxtw"} and len(ops) >= 2:
             expr = _un_e(mnem, _parse_arm_operand(ops[1], reg_env), mba_cnt)
+        elif mnem in {"sxtb", "sxth", "sxtw"} and len(ops) >= 2:
+            sbits = {"sxtb": "sxt8", "sxth": "sxt16", "sxtw": "sxt32"}[mnem]
+            raw_s = _un_e(sbits, _parse_arm_operand(ops[1], reg_env), mba_cnt)
+            expr = _un_e("uxtw", raw_s, mba_cnt) if is_w_dst else raw_s
         elif mnem in {"rev", "rev32"} and len(ops) >= 2:
-            is32 = ops[0].startswith("w") or mnem == "rev32"
+            is32 = is_w_dst or mnem == "rev32"
             expr = _un_e("rev32" if is32 else "rev64", _parse_arm_operand(ops[1], reg_env), mba_cnt)
         elif mnem in {"add", "adds", "sub", "subs", "eor", "eon", "and", "ands", "orr", "orn", "bic", "bics", "mul", "udiv", "sdiv", "lsl", "lsr", "asr", "ror"} and len(ops) >= 3:
-            lhs = _parse_arm_operand(ops[1], reg_env)
-            rhs = _parse_arm_operand(ops[2], reg_env)
+            lhs = _w32_op(ops[1], _parse_arm_operand(ops[1], reg_env)) if is_w_dst else _parse_arm_operand(ops[1], reg_env)
+            rhs = _w32_op(ops[2], _parse_arm_operand(ops[2], reg_env)) if is_w_dst else _parse_arm_operand(ops[2], reg_env)
             if len(ops) >= 4:
                 rhs = _apply_shift_mod(rhs, ops[3], mba_cnt)
             if mnem in {"add", "adds"}:
@@ -584,32 +884,78 @@ def lift_trace_slice(
             elif mnem == "mul":
                 expr = _bin_e("*", lhs, rhs, mba_cnt)
             elif mnem == "udiv":
-                expr = _bin_e("/", lhs, rhs, mba_cnt)
+                expr = _bin_e("udiv32" if is_w_dst else "/", lhs, rhs, mba_cnt)
             elif mnem == "sdiv":
-                expr = _bin_e("sdiv", lhs, rhs, mba_cnt)
+                expr = _bin_e("sdiv32" if is_w_dst else "sdiv", lhs, rhs, mba_cnt)
             elif mnem == "lsl":
-                expr = _bin_e("<<", lhs, rhs, mba_cnt)
+                expr = _bin_e("<<", lhs, _bin_e("&", rhs, _const_e(31), mba_cnt) if is_w_dst else rhs, mba_cnt)
             elif mnem == "lsr":
-                expr = _bin_e(">>", lhs, rhs, mba_cnt)
+                expr = _bin_e("lsr32" if is_w_dst else ">>", lhs, rhs, mba_cnt)
             elif mnem == "asr":
-                expr = _bin_e("asr", lhs, rhs, mba_cnt)
+                expr = _bin_e("asr32" if is_w_dst else "asr", lhs, rhs, mba_cnt)
             elif mnem == "ror":
-                expr = _bin_e("ror32" if ops[0].strip().startswith("w") else "ror", lhs, rhs, mba_cnt)
+                expr = _bin_e("ror32" if is_w_dst else "ror", lhs, rhs, mba_cnt)
+            if expr is not None and is_w_dst and expr[0] == "const":
+                expr = _const_e(expr[1] & _MASK32)
         elif mnem in {"madd", "msub"} and len(ops) >= 4:
-            prod = _bin_e("*", _parse_arm_operand(ops[1], reg_env), _parse_arm_operand(ops[2], reg_env), mba_cnt)
-            acc = _parse_arm_operand(ops[3], reg_env)
+            prod = _bin_e("*", _w32_op(ops[1], _parse_arm_operand(ops[1], reg_env)), _w32_op(ops[2], _parse_arm_operand(ops[2], reg_env)), mba_cnt)
+            acc = _w32_op(ops[3], _parse_arm_operand(ops[3], reg_env))
             expr = _bin_e("+" if mnem == "madd" else "-", acc, prod, mba_cnt)
-        elif mnem == "ubfx" and len(ops) >= 4:
-            src = _parse_arm_operand(ops[1], reg_env)
+            if is_w_dst and expr[0] == "const":
+                expr = _const_e(expr[1] & _MASK32)
+        elif mnem in {"ubfx", "sbfx"} and len(ops) >= 4:
+            src = _w32_op(ops[1], _parse_arm_operand(ops[1], reg_env)) if is_w_dst else _parse_arm_operand(ops[1], reg_env)
             lsb = _parse_arm_operand(ops[2], reg_env)
             wid = _parse_arm_operand(ops[3], reg_env)
             if lsb[0] == "const" and wid[0] == "const" and 0 <= lsb[1] < 64 and 0 < wid[1] <= 64:
                 mask = (1 << wid[1]) - 1
-                expr = _bin_e("&", _bin_e(">>", src, lsb, mba_cnt), _const_e(mask), mba_cnt)
+                extracted = _bin_e("&", _bin_e(">>", src, lsb, mba_cnt), _const_e(mask), mba_cnt)
+                expr = _un_e(f"sxt{wid[1]}", extracted, mba_cnt) if mnem == "sbfx" else extracted
+                if is_w_dst:
+                    expr = _un_e("uxtw", expr, mba_cnt)
+        elif mnem == "bfi" and len(ops) >= 4:
+            dst_old = reg_env.get(dreg, _sym_e(dreg))
+            src = _parse_arm_operand(ops[1], reg_env)
+            lsb = _parse_arm_operand(ops[2], reg_env)
+            wid = _parse_arm_operand(ops[3], reg_env)
+            if lsb[0] == "const" and wid[0] == "const" and 0 <= lsb[1] < 64 and 0 < wid[1] <= 64:
+                field_mask = (1 << wid[1]) - 1
+                clear_mask = _MASK64 ^ ((field_mask << lsb[1]) & _MASK64)
+                ins_bits = _bin_e("<<", _bin_e("&", src, _const_e(field_mask), mba_cnt), lsb, mba_cnt)
+                expr = _bin_e("|", _bin_e("&", dst_old, _const_e(clear_mask), mba_cnt), ins_bits, mba_cnt)
+                if is_w_dst:
+                    expr = _un_e("uxtw", expr, mba_cnt)
+        elif mnem == "extr" and len(ops) >= 4:
+            hi_op = _parse_arm_operand(ops[1], reg_env)
+            lo_op = _parse_arm_operand(ops[2], reg_env)
+            sh = _parse_arm_operand(ops[3], reg_env)
+            if hi_op == lo_op:
+                expr = _bin_e("ror32" if is_w_dst else "ror", lo_op, sh, mba_cnt)
+            elif sh[0] == "const":
+                width_b = 32 if is_w_dst else 64
+                amt = sh[1] & (width_b - 1)
+                if amt == 0:
+                    expr = _un_e("uxtw", lo_op, mba_cnt) if is_w_dst else lo_op
+                else:
+                    lo_part = _bin_e("lsr32" if is_w_dst else ">>", lo_op, _const_e(amt), mba_cnt)
+                    hi_part = _bin_e("<<", hi_op, _const_e(width_b - amt), mba_cnt)
+                    expr = _bin_e("|", hi_part, lo_part, mba_cnt)
+                    if is_w_dst:
+                        expr = _un_e("uxtw", expr, mba_cnt)
+        elif mnem == "csel" and len(ops) >= 4:
+            t_val = _w32_op(ops[1], _parse_arm_operand(ops[1], reg_env))
+            f_val = _w32_op(ops[2], _parse_arm_operand(ops[2], reg_env))
+            cond_s = ops[3].strip()
+            cond_lbl = f"{last_cmp_expr} ? {cond_s}" if last_cmp_expr else cond_s
+            expr = _sym_e(f"({cond_lbl} ? {_fmt_expr(t_val)} : {_fmt_expr(f_val)})")
+        elif mnem == "cset" and len(ops) >= 2:
+            cond_s = ops[1].strip()
+            cond_lbl = f"{last_cmp_expr} ({cond_s})" if last_cmp_expr else cond_s
+            expr = _sym_e(f"(int)({cond_lbl})")
         if expr is None:
             temp_idx += 1
             expr = _sym_e(f"op_{temp_idx}({text})")
-        elif expr[0] == "const" and ops[0].strip().lower().startswith("w"):
+        elif expr[0] == "const" and is_w_dst:
             # AArch64 32-bit Wd destination writes always zero-extend to 64 bits.
             expr = _const_e(expr[1] & _MASK32)
 

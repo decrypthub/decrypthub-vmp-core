@@ -91,12 +91,12 @@ def _classify_handler_semantics(mnems: list[str]) -> tuple[str, list[str], str]:
     return "alu", top_m, op_hint
 
 
-def _disasm_handler_from_image(img: Any, md: Any, handler_va: int, slide: int, max_insns: int = 48) -> list[str]:
+def _disasm_handler_from_image(img: Any, md: Any, handler_va: int, slide: int, max_insns: int = 128) -> list[str]:
     file_va = handler_va - slide if (slide and handler_va >= slide) else handler_va
     chunk = img.read_va(file_va, max_insns * 4)
     if not chunk:
         # Try smaller read near end of section
-        for n in (64, 32, 16, 4):
+        for n in (256, 128, 64, 32, 16, 4):
             chunk = img.read_va(file_va, n)
             if chunk:
                 break
@@ -354,6 +354,20 @@ def _disasm_dispatcher_prelude(
                         continue
                     except ValueError:
                         pass
+                # Preserve symbolic rolling-key / XOR / affine bytecode decryption ops instead of dropping field!
+                if m in {"eor", "add", "adds", "sub", "subs", "ror", "lsl", "mul"} and len(ops) >= 3:
+                    op_sym_map = {"eor": "^", "add": "+", "adds": "+", "sub": "-", "subs": "-", "ror": "ror", "lsl": "<<", "mul": "*"}
+                    rhs_tok = ops[2].strip().lower()
+                    if rhs_tok.startswith("#"):
+                        try:
+                            rhs_node: tuple[Any, ...] = _const_e(int(rhs_tok[1:], 0))
+                        except ValueError:
+                            rhs_node = _sym_e(rhs_tok)
+                    else:
+                        rc = _canon_reg(rhs_tok)
+                        rhs_node = decoded_fields.get(rc, _sym_e(rc))
+                    decoded_fields[dst] = _bin_e(op_sym_map[m], src_node, rhs_node, [0])
+                    continue
             # If prelude overwrote `dst` with a non-field value (e.g. jump-table pointer), drop stale field binding
             if dst in decoded_fields:
                 decoded_fields.pop(dst, None)
@@ -769,7 +783,8 @@ def _lift_vm_handler_body(
             })
             pending_fallthrough_br = None
 
-    bounded_lines = disasm_lines[:40]
+    bounded_lines = disasm_lines[:128]
+    skipped_opaque = 0
     for ln_idx, ln in enumerate(bounded_lines):
         if ": " in ln:
             va_part, text_raw = ln.split(": ", 1)
@@ -834,9 +849,18 @@ def _lift_vm_handler_body(
                         inv_c = "ne" if mnem == "cbz" else "eq"
                         pending_fallthrough_br = (inv_c, cw, _eval_op(ops[0]), _const_e(0), b_tgt_va)
                         continue
+            # Opaque-predicate / internal-guard tolerance: if a forward internal branch stays within
+            # this handler (doesn't touch VPC and handler continues), keep lifting along the main path
+            # up to 4 internal branches instead of returning `liftedSemantics: None`!
+            if skipped_opaque < 4 and ln_idx + 1 < len(bounded_lines):
+                skipped_opaque += 1
+                continue
             break
 
         if mnem.startswith(("tbz", "tbnz")):
+            if skipped_opaque < 4 and ln_idx + 1 < len(bounded_lines):
+                skipped_opaque += 1
+                continue
             break
 
         if mnem in {"bl", "blr", "blraa", "blrab"}:

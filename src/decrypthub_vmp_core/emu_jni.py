@@ -189,9 +189,102 @@ class JniEnvMixin:
             text = obj if isinstance(obj, str) else str(obj)
             ptr = self.alloc_cstr(text)
             is_copy = int(uc.reg_read(A.UC_ARM64_REG_X2))
-            if is_copy:
+            if is_copy >= 0x10000:
                 uc.mem_write(is_copy, b"\x01")
             uc.reg_write(A.UC_ARM64_REG_X0, ptr)
+
+        def j_get_string_length() -> None:
+            obj = self._jni_objects.get(int(uc.reg_read(A.UC_ARM64_REG_X1)), "")
+            uc.reg_write(A.UC_ARM64_REG_X0, len(str(obj).encode("utf-16-le")) // 2)
+
+        def j_get_string_chars() -> None:
+            obj = self._jni_objects.get(int(uc.reg_read(A.UC_ARM64_REG_X1)), "")
+            raw = str(obj).encode("utf-16-le") + b"\x00\x00"
+            ptr = self.alloc_bytes(raw)
+            is_copy = int(uc.reg_read(A.UC_ARM64_REG_X2))
+            if is_copy >= 0x10000:
+                uc.mem_write(is_copy, b"\x01")
+            uc.reg_write(A.UC_ARM64_REG_X0, ptr)
+
+        def j_release_string_chars() -> None:
+            self.free(int(uc.reg_read(A.UC_ARM64_REG_X2)))
+
+        def j_new_global_ref() -> None:
+            uc.reg_write(A.UC_ARM64_REG_X0, int(uc.reg_read(A.UC_ARM64_REG_X1)))
+
+        def j_is_same_object() -> None:
+            a = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            b = int(uc.reg_read(A.UC_ARM64_REG_X2))
+            uc.reg_write(A.UC_ARM64_REG_X0, 1 if a == b else 0)
+
+        def j_get_object_array_element() -> None:
+            arr = self._jni_objects.get(int(uc.reg_read(A.UC_ARM64_REG_X1)))
+            idx = _s32(uc.reg_read(A.UC_ARM64_REG_X2))
+            if isinstance(arr, list) and 0 <= idx < len(arr):
+                v = arr[idx]
+                uc.reg_write(A.UC_ARM64_REG_X0, v if (isinstance(v, int) and v in self._jni_objects) else self.jni_register_object(v))
+            else:
+                uc.reg_write(A.UC_ARM64_REG_X0, 0)
+
+        def j_set_object_array_element() -> None:
+            arr = self._jni_objects.get(int(uc.reg_read(A.UC_ARM64_REG_X1)))
+            idx = _s32(uc.reg_read(A.UC_ARM64_REG_X2))
+            val = int(uc.reg_read(A.UC_ARM64_REG_X3))
+            if isinstance(arr, list) and 0 <= idx < len(arr):
+                arr[idx] = val
+
+        def j_register_natives() -> None:
+            cls_h = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            methods_ptr = int(uc.reg_read(A.UC_ARM64_REG_X2))
+            n_methods = _s32(uc.reg_read(A.UC_ARM64_REG_X3))
+            cls_name = str(self._jni_objects.get(cls_h, f"class_{cls_h:#x}"))
+            if not hasattr(self, "registered_natives"):
+                self.registered_natives = []
+            if methods_ptr >= 0x10000 and 0 < n_methods <= 1024:
+                for i in range(n_methods):
+                    try:
+                        name_p, sig_p, fn_p = struct.unpack("<QQQ", bytes(uc.mem_read(methods_ptr + i * 24, 24)))
+                    except Exception:
+                        break
+                    m_name = self.read_cstr(name_p, 256).decode("utf-8", "replace")
+                    m_sig = self.read_cstr(sig_p, 512).decode("utf-8", "replace")
+                    fva = fn_p - self.image_slide if (self.image_slide and fn_p >= self.image_slide) else fn_p
+                    rec = {"class": cls_name, "name": m_name, "sig": m_sig, "fnPtr": hex(fn_p), "fileVa": hex(fva)}
+                    self.registered_natives.append(rec)
+                    self._jni_calls.append({"op": "RegisterNatives", **rec})
+            uc.reg_write(A.UC_ARM64_REG_X0, 0)
+
+        def j_get_java_vm() -> None:
+            out_vm_ptr = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            if not getattr(self, "_java_vm_ptr", 0):
+                vm_tbl = self.malloc(8 * 8)
+                vm_obj = self.malloc(8)
+                uc.mem_write(vm_obj, struct.pack("<Q", vm_tbl))
+                def _vm_get_env() -> None:
+                    penv = int(uc.reg_read(A.UC_ARM64_REG_X1))
+                    if penv >= 0x10000:
+                        uc.mem_write(penv, struct.pack("<Q", self._jni_env_ptr))
+                    uc.reg_write(A.UC_ARM64_REG_X0, 0)
+                def _vm_attach() -> None:
+                    penv = int(uc.reg_read(A.UC_ARM64_REG_X1))
+                    if penv >= 0x10000:
+                        uc.mem_write(penv, struct.pack("<Q", self._jni_env_ptr))
+                    uc.reg_write(A.UC_ARM64_REG_X0, 0)
+                def _vm_ok() -> None:
+                    uc.reg_write(A.UC_ARM64_REG_X0, 0)
+                for slot_i, (nm, fn_s) in ((3, ("JavaVM::DestroyJavaVM", _vm_ok)), (4, ("JavaVM::AttachCurrentThread", _vm_attach)), (5, ("JavaVM::DetachCurrentThread", _vm_ok)), (6, ("JavaVM::GetEnv", _vm_get_env)), (7, ("JavaVM::AttachCurrentThreadAsDaemon", _vm_attach))):
+                    s_addr = self._register_stub(nm, fn_s)
+                    uc.mem_write(vm_tbl + slot_i * 8, struct.pack("<Q", s_addr))
+                self._java_vm_ptr = vm_obj
+            if out_vm_ptr >= 0x10000:
+                uc.mem_write(out_vm_ptr, struct.pack("<Q", self._java_vm_ptr))
+            uc.reg_write(A.UC_ARM64_REG_X0, 0)
+
+        def j_get_primitive_array_critical() -> None:
+            j_get_byte_array_elements()
+
+        def j_release_primitive_array_critical() -> None:
+            j_release_byte_array_elements()
 
         def j_release_string_utf_chars() -> None:
             self.free(int(uc.reg_read(A.UC_ARM64_REG_X2)))
@@ -278,13 +371,17 @@ class JniEnvMixin:
         _reg_jni(4, "GetVersion", j_get_version)
         _reg_jni(6, "FindClass", j_find_class)
         _reg_jni(16, "ExceptionClear", j_exception_clear)
+        _reg_jni(21, "NewGlobalRef", j_new_global_ref)
+        _reg_jni(22, "DeleteGlobalRef", j_delete_local_ref)
         _reg_jni(23, "DeleteLocalRef", j_delete_local_ref)
+        _reg_jni(24, "IsSameObject", j_is_same_object)
         _reg_jni(31, "GetObjectClass", j_get_object_class)
         _reg_jni(33, "GetMethodID", j_get_method_id(False))
         _reg_jni(34, "CallObjectMethod", _invoke_jni_method("CallObjectMethod"))
         _reg_jni(37, "CallBooleanMethod", _invoke_jni_method("CallBooleanMethod"))
         _reg_jni(49, "CallIntMethod", _invoke_jni_method("CallIntMethod"))
         _reg_jni(52, "CallLongMethod", _invoke_jni_method("CallLongMethod"))
+        _reg_jni(61, "CallVoidMethod", _invoke_jni_method("CallVoidMethod"))
         _reg_jni(94, "GetFieldID", j_get_field_id(False))
         _reg_jni(95, "GetObjectField", _read_jni_field("GetObjectField"))
         _reg_jni(100, "GetIntField", _read_jni_field("GetIntField"))
@@ -294,22 +391,32 @@ class JniEnvMixin:
         _reg_jni(117, "CallStaticBooleanMethod", _invoke_jni_method("CallStaticBooleanMethod"))
         _reg_jni(129, "CallStaticIntMethod", _invoke_jni_method("CallStaticIntMethod"))
         _reg_jni(132, "CallStaticLongMethod", _invoke_jni_method("CallStaticLongMethod"))
+        _reg_jni(141, "CallStaticVoidMethod", _invoke_jni_method("CallStaticVoidMethod"))
         _reg_jni(144, "GetStaticFieldID", j_get_field_id(True))
         _reg_jni(145, "GetStaticObjectField", _read_jni_field("GetStaticObjectField"))
         _reg_jni(150, "GetStaticIntField", _read_jni_field("GetStaticIntField"))
         _reg_jni(151, "GetStaticLongField", _read_jni_field("GetStaticLongField"))
+        _reg_jni(164, "GetStringLength", j_get_string_length)
+        _reg_jni(165, "GetStringChars", j_get_string_chars)
+        _reg_jni(166, "ReleaseStringChars", j_release_string_chars)
         _reg_jni(167, "NewStringUTF", j_new_string_utf)
         _reg_jni(168, "GetStringUTFLength", j_get_string_utf_length)
         _reg_jni(169, "GetStringUTFChars", j_get_string_utf_chars)
         _reg_jni(170, "ReleaseStringUTFChars", j_release_string_utf_chars)
         _reg_jni(171, "GetArrayLength", j_get_array_length)
+        _reg_jni(173, "GetObjectArrayElement", j_get_object_array_element)
+        _reg_jni(174, "SetObjectArrayElement", j_set_object_array_element)
         _reg_jni(176, "NewByteArray", j_new_byte_array)
         _reg_jni(184, "GetByteArrayElements", j_get_byte_array_elements)
         _reg_jni(192, "ReleaseByteArrayElements", j_release_byte_array_elements)
         _reg_jni(200, "GetByteArrayRegion", j_get_byte_array_region)
         _reg_jni(208, "SetByteArrayRegion", j_set_byte_array_region)
+        _reg_jni(215, "RegisterNatives", j_register_natives)
+        _reg_jni(219, "GetJavaVM", j_get_java_vm)
         _reg_jni(220, "GetStringRegion", j_get_string_region)
         _reg_jni(221, "GetStringUTFRegion", j_get_string_utf_region)
+        _reg_jni(222, "GetPrimitiveArrayCritical", j_get_primitive_array_critical)
+        _reg_jni(223, "ReleasePrimitiveArrayCritical", j_release_primitive_array_critical)
         _reg_jni(228, "ExceptionCheck", j_exception_check)
 
         self._jni_env_ptr = env_ptr
