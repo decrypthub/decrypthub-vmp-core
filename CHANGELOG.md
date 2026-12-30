@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.4.0] — 2026-12-30
+
+### Added
+- **Billion-scale VMP anti-explosion toolkit (`emu_workbench.py`, `stage_profiler.py`, `mcp_tools.py`)**:
+  - **C-layer I/O Watchpoint timeline locator (`locate_io_window()` + `vmp_emu_run(locate_io=True)`)**: Attaches address-range `UC_HOOK_MEM_READ`/`UC_HOOK_MEM_WRITE` (plus libc stub-level overlap notifications) and steps bare QEMU-JIT chunks with zero `UC_HOOK_CODE`/`UC_HOOK_BLOCK` overhead, pinpointing exact input/output windows across 100M–500M+ instructions without guessing `skip_insns`.
+  - **Sparse dirty-page Checkpoint / Resume (`capture_checkpoint()`, `restore_checkpoint()`, `resume_from_checkpoint()`, `checkpoint_seq`)**: Bare-metal QEMU-JIT fast-forward to `target_seq` + 4 KiB sparse dirty-page snapshot for sub-10 ms repeated window resumes across `full+record_mem`, `dispatcher`, `edge`, `heatmap`, and `probe_pipeline_stages(..., start_after_seq=...)`.
+  - **Constant-memory Execution Heatmap & Phase Segmentation (`trace_mode="heatmap"`)**: Bounded `(from_pc, to_pc) -> {hits, first_seq, last_seq}` edge table + time-bucket Jaccard similarity phase segmentation (`executionPhases`) with zero `traceRows` memory growth.
+  - **Online Loop Folding (`fold_loops=True`, `fold_loop_keep_iters=2` in `trace_mode="dispatcher"`)**: Streaming period-P cycle detector collapses 50K+ repeating VM loop iterations into genuine leading + exit-iteration rows while preserving exact Virtual CFG and `virtualPseudoC` lifting.
+- **Shared dual-package PyPI/mirror self-update & MCP version-skew helper (`pkg_updater.py`)**:
+  - Eliminates `decrypthub-vmp-core` sub-dependency lag across `pip`, `uv tool upgrade --reinstall-package`, and `pipx` + `pipx runpip`.
+  - Supports PyPI JSON API with automatic fallback to PEP 503/691 China mirrors (Tsinghua / Aliyun) and builds non-blocking structured `updateNotice` payloads for MCP `initialize` / `quick_triage`.
+- **100M-instruction NDK stress suite (`tests/test_vmp_core_0_4_0.py`, `tests/fixtures/commercial_vmp/billion_scale_vmp.c`)**:
+  - Verified against stripped Android NDK Clang ARM64 `-O2 RELR` binaries running ~100M multi-phase instructions and 300K-cycle VM loops.
+
+---
+
 ## [0.3.0] — 2026-12-30
 
 ### Added
@@ -78,6 +94,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Initial standalone extraction of the 18-module `decrypthub_vmp_core` package shared by AndroidDecryptHub (ADH) and IOSDecryptHub (IDH).
 - Unified ELF64/Mach-O 64 ARM64 loader, `x30` dispatcher analyzer, SQLite index cache, Unicorn ARM64 workbench (`UC_CPU_ARM64_MAX`), 232-slot `JNIEnv` mixin, POSIX/Bionic/Darwin `svc #0`/`svc #0x80` stubs, transient AES-128/256 capture prior to `free`/`memset`, `adh-tracedb/v6-compat` TraceDB exporter/merger, DAG-safe SSA lifter, Oracle parity verifier, 9 shared `vmp_*` MCP tools with platform schema isolation, and standalone `decrypthub-vmp-mcp` stdio server.
 
+[0.4.0]: https://github.com/decrypthub/decrypthub-vmp-core/releases/tag/v0.4.0
+[0.3.0]: https://github.com/decrypthub/decrypthub-vmp-core/releases/tag/v0.3.0
 [0.2.0]: https://github.com/decrypthub/decrypthub-vmp-core/releases/tag/v0.2.0
 [0.1.1]: https://github.com/decrypthub/decrypthub-vmp-core/releases/tag/v0.1.1
 [0.1.0]: https://github.com/decrypthub/decrypthub-vmp-core/releases/tag/v0.1.0

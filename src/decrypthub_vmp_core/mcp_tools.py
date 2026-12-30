@@ -202,15 +202,16 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
                     },
                     "tracer_pid": {"type": "integer", "minimum": 0, "description": "Simulated /proc/self/status TracerPid (default 0)"},
                     "fixed_time_sec": {"type": "integer", "description": "Deterministic unix timestamp for gettimeofday/clock_gettime"},
-                    "max_insns": {"type": "integer", "minimum": 1, "maximum": 100000000, "description": "Instruction budget (default 25000000, max 100000000)"},
-                    "record_trace": {"type": "boolean", "description": "Record ARM64 trace (default false; auto-enabled when trace_mode is 'edge' or 'dispatcher')"},
+                    "max_insns": {"type": "integer", "minimum": 1, "maximum": 500000000, "description": "Instruction budget (default 25000000, max 500000000)"},
+                    "record_trace": {"type": "boolean", "description": "Record ARM64 trace (default false; auto-enabled when trace_mode is 'edge', 'dispatcher', or 'heatmap')"},
                     "trace_mode": {
                         "type": "string",
-                        "enum": ["full", "edge", "dispatcher"],
+                        "enum": ["full", "edge", "dispatcher", "heatmap"],
                         "description": (
                             "Tracing strategy: 'full' (per-insn disasm + optional record_mem), "
                             "'edge' (10x-30x faster UC_HOOK_BLOCK non-sequential edges covering millions of ARM64 insns), "
-                            "or 'dispatcher' (targeted zero-overhead hooks at dispatcher_pcs capturing full x0..x30+sp+handlerPc per VM cycle)."
+                            "'dispatcher' (targeted zero-overhead hooks at dispatcher_pcs capturing full x0..x30+sp+handlerPc per VM cycle), "
+                            "or 'heatmap' (constant-memory edge counter + Jaccard phase segmentation scaling cleanly past 100M+ insns)."
                         ),
                     },
                     "dispatcher_pcs": {
@@ -220,6 +221,40 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
                         "description": "Optional dispatcher VA(s) for trace_mode='dispatcher' (auto-discovered from indirect `br` / `x30`-ret dispatchers when omitted!)",
                     },
                     "vpc_reg": {"type": "string", "description": "Optional explicit VPC register (e.g. 'x23') to capture live bytecode bytes on dispatch (auto-inferred when omitted)"},
+                    "fold_loops": {"type": "boolean", "description": "Online loop folding for trace_mode='dispatcher': collapses repeating identical VPC loop cycles to prefix + exit iteration (default false)"},
+                    "fold_loop_keep_iters": {"type": "integer", "minimum": 1, "maximum": 16, "description": "Leading iterations preserved before folding in fold_loops=true (default 2)"},
+                    "checkpoint_seq": {"type": "integer", "minimum": 0, "maximum": 500000000, "description": "Bare-metal QEMU-JIT fast-forward N instructions (zero trace hooks) before enabling tracing/hooks (default 0)"},
+                    "phase_bucket_insns": {"type": "integer", "minimum": 1000, "maximum": 100000000, "description": "Time-slice instruction bucket size for Jaccard phase segmentation in trace_mode='heatmap' (default 1000000)"},
+                    "locate_io": {"type": "boolean", "description": "Run C-layer bare-metal I/O Watchpoint timeline locator on input/output args (or watch_*_ranges) to pinpoint active window without blind skip_insns (default false)"},
+                    "chunk_insns": {"type": "integer", "minimum": 1000, "maximum": 50000000, "description": "Bare-metal chunk granularity for locate_io=true (default 1000000)"},
+                    "watch_input_ranges": {
+                        "type": "array",
+                        "maxItems": 16,
+                        "items": {
+                            "type": "object",
+                            "required": ["va", "size"],
+                            "properties": {
+                                "va": {"type": ["string", "integer"]},
+                                "size": {"type": "integer", "minimum": 1},
+                                "label": {"type": "string"},
+                            },
+                        },
+                        "description": "Optional explicit input read watchpoint ranges for locate_io=true (auto-populated from bytes/cstr args if omitted)",
+                    },
+                    "watch_output_ranges": {
+                        "type": "array",
+                        "maxItems": 16,
+                        "items": {
+                            "type": "object",
+                            "required": ["va", "size"],
+                            "properties": {
+                                "va": {"type": ["string", "integer"]},
+                                "size": {"type": "integer", "minimum": 1},
+                                "label": {"type": "string"},
+                            },
+                        },
+                        "description": "Optional explicit output write watchpoint ranges for locate_io=true (auto-populated from outbuf args if omitted)",
+                    },
                     "record_mem": {"type": "boolean", "description": "Include per-instruction memory reads/writes when trace_mode='full' and record_trace=true"},
                     "record_boundaries": {"type": "boolean", "description": "Record external libc/JNI/syscall boundaries (`xdec`-style ExternalBoundary log with outMemWrites)"},
                     "replay_boundaries": {
@@ -407,6 +442,8 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
                     "detect_modified_tables": {"type": "boolean", "description": "Scan static image and live heap for modified Base64 alphabets, modified AES S-Boxes/256B permutations, and modified MD5/SHA1/SHA256/SM3 IVs (default true)"},
                     "run_init_arrays": {"type": "boolean", "description": "Execute .init_array / __mod_init_func constructors before probing (default false)"},
                     "run_jni_onload": {"type": "boolean", "description": "Invoke exported JNI_OnLoad before probing (default false)"},
+                    "start_after_seq": {"type": "integer", "minimum": 0, "maximum": 500000000, "description": "Bare-metal fast-forward N instructions before enabling stage memory-write hooks (default 0)"},
+                    "max_insns": {"type": "integer", "minimum": 1, "maximum": 500000000, "description": "Per-run instruction budget for probing/stages (default 3000000)"},
                     "arg_template": {"type": "array", "maxItems": 16, "description": "Optional custom call ABI template using placeholders '$payload_ptr','$payload_len','$ts','$nonce','$device_id','$out_ptr' or normal typed args"},
                 },
             },
@@ -444,6 +481,8 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
 def _materialize_args(
     wb: Arm64EmuWorkbench,
     raw_args: list[Any] | None,
+    *,
+    inbufs_out: list[tuple[int, int, int]] | None = None,
 ) -> tuple[list[int], list[tuple[int, int, int]]]:
     """Convert typed MCP argument specs into emulator GPR values and track outbufs `(arg_idx, ptr, size)`."""
     vals: list[int] = []
@@ -457,9 +496,16 @@ def _materialize_args(
             kind = str(item.get("type") or "").lower()
             if kind == "bytes":
                 raw = bytes.fromhex(str(item.get("hex") or ""))
-                vals.append(wb.alloc_bytes(raw))
+                ptr = wb.alloc_bytes(raw)
+                vals.append(ptr)
+                if inbufs_out is not None and len(raw) > 0:
+                    inbufs_out.append((idx, ptr, len(raw)))
             elif kind == "cstr":
-                vals.append(wb.alloc_cstr(str(item.get("value") or "")))
+                s_val = str(item.get("value") or "")
+                ptr = wb.alloc_cstr(s_val)
+                vals.append(ptr)
+                if inbufs_out is not None and s_val:
+                    inbufs_out.append((idx, ptr, len(s_val.encode("utf-8"))))
             elif kind == "outbuf":
                 sz = max(1, min(int(item.get("size", 32)), 1048576))
                 ptr = wb.alloc_bytes(b"\x00" * sz)
@@ -645,7 +691,35 @@ def dispatch_vmp_tool(
             init_array_report = wb.run_init_arrays()
         if bool(args.get("run_jni_onload", False)):
             jni_onload_report = wb.run_jni_onload(jni_callbacks=args.get("jni_callbacks"))
-        call_vals, outbufs = _materialize_args(wb, args.get("args"))
+        inbufs: list[tuple[int, int, int]] = []
+        call_vals, outbufs = _materialize_args(wb, args.get("args"), inbufs_out=inbufs)
+        if bool(args.get("locate_io", False)):
+            w_in: list[Any] = list(args.get("watch_input_ranges") or [])
+            if not w_in:
+                w_in = [{"va": ptr, "size": sz, "label": f"arg[{idx}]"} for idx, ptr, sz in inbufs]
+            w_out: list[Any] = list(args.get("watch_output_ranges") or [])
+            if not w_out:
+                w_out = [{"va": ptr, "size": sz, "label": f"outbuf[{idx}]"} for idx, ptr, sz in outbufs]
+            loc_res = wb.locate_io_window(
+                args["symbol"],
+                call_vals,
+                input_ranges=w_in,
+                output_ranges=w_out,
+                chunk_insns=int(args.get("chunk_insns", 1_000_000)),
+                max_insns=int(args.get("max_insns", 200_000_000)),
+            )
+            if outbufs:
+                loc_res["outbufs"] = [
+                    {"argIndex": idx, "size": sz, "hex": bytes(wb.uc.mem_read(ptr, sz)).hex()}
+                    for idx, ptr, sz in outbufs
+                ]
+            if extra_bins_info:
+                loc_res["extraBinaries"] = extra_bins_info
+            if init_array_report is not None:
+                loc_res["initArrays"] = init_array_report
+            if jni_onload_report is not None:
+                loc_res["jniOnLoad"] = jni_onload_report
+            return {"ok": "error" not in loc_res, "mode": "locate_io", **loc_res}
         replay_spec = args.get("replay_boundaries")
         replay_list: list[dict[str, Any]] | None = None
         if replay_spec is True:
@@ -660,7 +734,7 @@ def dispatch_vmp_tool(
         want_trace = (
             bool(args.get("record_trace", False))
             or bool(args.get("trace_out"))
-            or trace_mode in {"edge", "dispatcher"}
+            or trace_mode in {"edge", "dispatcher", "heatmap"}
             or bool(args.get("export_tracedb_dir"))
         )
         res = wb.run_call(
@@ -672,6 +746,10 @@ def dispatch_vmp_tool(
             trace_mode=trace_mode,
             dispatcher_pcs=args.get("dispatcher_pcs"),
             vpc_reg=args.get("vpc_reg"),
+            fold_loops=bool(args.get("fold_loops", False)),
+            fold_loop_keep_iters=int(args.get("fold_loop_keep_iters", 2)),
+            checkpoint_seq=int(args.get("checkpoint_seq", 0)),
+            phase_bucket_insns=int(args.get("phase_bucket_insns", 1_000_000)),
             record_boundaries=bool(args.get("record_boundaries", False)),
             replay_boundaries=replay_list,
             scan_aes_schedules=bool(args.get("scan_aes_schedules", True)),
@@ -874,12 +952,15 @@ def dispatch_vmp_tool(
         dev = str(args.get("device_id") or "probe_dev")
         out_sz = int(args.get("out_size", 32))
         arg_tpl = args.get("arg_template")
+        probe_max_insns = int(args.get("max_insns", 3_000_000))
+        stage_start_seq = int(args.get("start_after_seq", 0))
         res = Arm64EmuWorkbench.probe_crypto_oracle(
             args["binary"],
             args["symbol"],
             payload,
             lambda wb, p: _templated_sign_call(wb, arg_tpl, p, ts, nonce, dev, out_sz),
             max_probe_bytes=int(args.get("max_probe_bytes", 16)),
+            max_insns=probe_max_insns,
         )
         if bool(args.get("probe_extra_args", True)):
             base_out = bytes.fromhex(res["baseOutputHex"])
@@ -936,7 +1017,8 @@ def dispatch_vmp_tool(
                         "nonce_xor_1": lambda w: _templated_sign_call(w, arg_tpl, payload, ts, nonce ^ 1, dev, out_sz),
                         "device_id_flip": lambda w: _templated_sign_call(w, arg_tpl, payload, ts, nonce, mut_dev_s, out_sz),
                     },
-                    max_insns=3_000_000,
+                    max_insns=probe_max_insns,
+                    start_after_seq=stage_start_seq,
                     include_modified_tables=want_tables,
                 )
                 res["pipelineStages"] = stage_rep["stages"]

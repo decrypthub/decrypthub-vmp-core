@@ -1,4 +1,4 @@
-# Python 公开 API 与 18 模块参考
+# Python 公开 API 与模块参考
 
 [English](../../en/reference/python-api.md) | **简体中文** · [中文文档索引](../README.md)
 
@@ -9,7 +9,7 @@
 ## 顶层公开导出清单（`decrypthub_vmp_core`）
 
 ### 版本元数据
-- `__version__: str` — 当前语义化版本号（须与 `pyproject.toml` 一致，当前为 `"0.3.0"`）。
+- `__version__: str` — 当前语义化版本号（须与 `pyproject.toml` 一致，当前为 `"0.4.0"`）。
 
 ### 静态二进制加载与 VMP 体检
 - `Segment`、`Section`、`LoadedImage` — 表示已解析 ELF64 / Mach-O 64 内存段、节、符号、导入表与重定位的数据类。
@@ -37,7 +37,7 @@
 - `Arm64EmuWorkbench` — 组合 `JniEnvMixin` + `PosixStubsMixin` 的 ARM64 Unicorn 仿真工作台：
   - 生命周期：`load_extra_image()`、`run_init_arrays()`、`run_jni_onload()`、`load_snapshot_bundle()`、`capture_clean_state()`、`restore_clean_state()`、`patch_bytes()`
   - 内存与 JNI：`malloc()`、`free()`、`alloc_bytes()`、`alloc_cstr()`、`read_cstr()`、`setup_jni_env()`、`setup_java_vm()`、`jni_register_object()`、`jni_get_object()`、`register_external_stub()`
-  - 执行与探测：`run_call()`、`trace_dispatch()`、`diff_calls()`、`probe_crypto_oracle()`
+  - 执行与探测：`run_call()`、`locate_io_window()`、`capture_checkpoint()`、`restore_checkpoint()`、`resume_from_checkpoint()`、`trace_dispatch()`、`diff_calls()`、`probe_crypto_oracle()`
 - `probe_pipeline_stages(workbench_or_binary, target, make_base_call, perturbations, ...)` — 零指令反汇编开销的差分 `UC_HOOK_MEM_WRITE` 数据流阶段定界器。
 - `detect_modified_crypto_tables(target, *, extra_buffers=None)` — 魔改 Base64 字母表、魔改 AES S-Box / 256 字节置换表与标准/魔改 MD5/SHA-1/SHA-256/SM3 IV 自动对比扫描器。
 - `deflatten_cff_function(workbench_or_binary, target, *, dispatcher_pc=None, out_dir=None, ...)` — 基于静态骨架 + 强制双分支微仿真的 OLLVM CFF 反平坦化引擎。
@@ -64,6 +64,14 @@
 - `vmp_tool_definitions(*, platform=None)` — 返回按平台隔离的 MCP 工具 Schema（`"android"`、`"ios"`、`"generic"` 或 `None`）。
 - `dispatch_vmp_tool(name, arguments, *, bridge=None)` — 分发执行单次 MCP 工具调用并返回可 JSON 序列化的字典。
 
+### 双包自更新与 MCP 版本偏差感知
+- `CORE_PACKAGE_NAME`、`DEFAULT_VERSION_SOURCES` — 核心包名与 PyPI + 国内镜像（清华 / 阿里云）探测源。
+- `parse_version_tuple()`、`compare_versions()`、`is_newer_version()`、`parse_latest_from_payload()` — SemVer 比较与 PyPI JSON / PEP 691 / PEP 503 解析器。
+- `fetch_latest_package_version(package, *, timeout=4.0, sources=None)` — PyPI JSON 优先、超时自动回退 PEP 503/691 镜像。
+- `detect_cli_install_method(cli_bin, *, env_var=None)` — 自动识别 `uv`、`pipx` 或 `pip` 安装方式。
+- `build_dual_upgrade_commands(method, main_package, ...)` 与 `run_dual_upgrade(...)` — 同步升级主 CLI 与 `decrypthub-vmp-core`（`uv --reinstall-package`、`pipx` + `pipx runpip`、`pip install --upgrade`）。
+- `check_dual_package_updates(...)` 与 `build_mcp_update_notice(...)` — 并发双包版本检查与零阻塞结构化 `updateNotice` 构造器（供 MCP `initialize` / `quick_triage` 透传）。
+
 ---
 
 ## 独立离线服务入口
@@ -74,7 +82,7 @@
 
 ---
 
-## 20 个子模块速查表
+## 21 个子模块速查表
 
 | 模块文件 | 主要职责 / 核心导出 |
 | --- | --- |
@@ -86,9 +94,10 @@
 | `emu_bundle.py` | `EmuBundle`、`BundleSegment`、`snapshot_bundle_via_reader` |
 | `emu_jni.py` | `JniEnvMixin`（232 槽 `JNIEnv*` 虚表 + `setup_java_vm`） |
 | `emu_stubs.py` | `PosixStubsMixin`（堆、`mmap`/`mprotect`、libc/C++/pthread/`dispatch_once`/`CCCrypt`/`CCHmac`/`dlopen`/`dlsym`、`svc #0`/`#0x80`、边界回放） |
-| `emu_workbench.py` | `Arm64EmuWorkbench`（`run_init_arrays`、`run_jni_onload`、`load_extra_image`） |
+| `emu_workbench.py` | `Arm64EmuWorkbench`（`locate_io_window`、`capture_checkpoint`/`resume_from_checkpoint`、`heatmap`、`fold_loops`、`run_init_arrays`、`run_jni_onload`、`load_extra_image`） |
 | `mcp_tools.py` | `LiveBridge`、`VMP_TOOL_NAMES`、`vmp_tool_definitions`、`dispatch_vmp_tool` |
 | `oracle_verifier.py` | `generate_test_vectors`、`load_python_candidate`、`make_subprocess_candidate`、`verify_oracle_parity` |
+| `pkg_updater.py` | ADH/IDH 共享双包 PyPI+镜像自更新与 MCP `updateNotice` 构造器 |
 | `ssa_expr.py` | `lift_trace_slice`、`factor_complex_expr_temps`、真·代数级 SiMBA 线性 MBA 化简 |
 | `stage_profiler.py` | `probe_pipeline_stages`、`detect_modified_crypto_tables` |
 | `stdio_server.py` | `handle_mcp_request`、`serve_stdio` |

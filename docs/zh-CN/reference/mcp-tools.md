@@ -92,11 +92,18 @@ PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引�
 | `args` | `array`（最多 16 项） | 否 | `[]` | 调用参数（`x0..x7` + AAPCS64 栈溢参数 `args[8:]`）。支持整数/十六进制或类型化对象：`{type:"bytes", hex}`、`{type:"cstr", value}`、`{type:"outbuf", size}`、`{type:"jni_env"}`、`{type:"jstring", value}`、`{type:"jbytearray", hex}`、`{type:"jobject", fields}`、`{type:"int", value}`。 |
 | `tracer_pid` | `integer`（`>=0`） | 否 | `0` | 模拟 `/proc/self/status` 中的 `TracerPid`。 |
 | `fixed_time_sec` | `integer` | 否 | `1798300000` | `gettimeofday`/`clock_gettime` 固定 Unix 时间戳。 |
-| `max_insns` | `integer`（`1..100000000`） | 否 | `25000000` | 最大执行指令预算。 |
-| `record_trace` | `boolean` | 否 | `false` | 是否录制轨迹（传入 `trace_out`、`export_tracedb_dir` 或 `trace_mode` 为 `"edge"`/`"dispatcher"` 时自动开启）。 |
-| `trace_mode` | `"full" \| "edge" \| "dispatcher"` | 否 | `"full"` | 轨迹采集策略。 |
+| `max_insns` | `integer`（`1..500000000`） | 否 | `25000000` | 最大执行指令预算。 |
+| `record_trace` | `boolean` | 否 | `false` | 是否录制轨迹（传入 `trace_out`、`export_tracedb_dir` 或 `trace_mode` 为 `"edge"`/`"dispatcher"`/`"heatmap"` 时自动开启）。 |
+| `trace_mode` | `"full" \| "edge" \| "dispatcher" \| "heatmap"` | 否 | `"full"` | 轨迹采集策略（`"heatmap"` 维持恒定内存有界边表并按 Jaccard 相似度自动分段）。 |
 | `dispatcher_pcs` | `array<string \| integer>`（最多 16 项） | 否 | 自动发现 | `trace_mode="dispatcher"` 的分发器 VA 列表（省略时自动发现）。 |
 | `vpc_reg` | `string` | 否 | 自动推断 | 可选显式 VPC 寄存器名（如 `"x23"`），用于在分发器处抓取实时字节码字节。 |
+| `fold_loops` | `boolean` | 否 | `false` | `trace_mode="dispatcher"` 在线循环折叠：将同构重复 VPC 循环自动压缩为前导轮次 + 退出轮次。 |
+| `fold_loop_keep_iters` | `integer`（`1..16`） | 否 | `2` | `fold_loops=true` 时折叠前保留的前导完整轮数。 |
+| `checkpoint_seq` | `integer`（`0..500000000`） | 否 | `0` | 开启追踪/Hook 前先零 Hook 裸跑快进 N 条指令（QEMU-JIT 极速跳过前置噪声）。 |
+| `phase_bucket_insns` | `integer`（`1000..100000000`） | 否 | `1000000` | `trace_mode="heatmap"` 的时间片分桶指令数（用于 Jaccard 阶段切分）。 |
+| `locate_io` | `boolean` | 否 | `false` | 运行 C 层裸跑 I/O Watchpoint 时间轴定位，免盲猜 `skip_insns` 直接输出 `recommendedWindow`。 |
+| `chunk_insns` | `integer`（`1000..50000000`） | 否 | `1000000` | `locate_io=true` 的裸跑分块精度。 |
+| `watch_input_ranges`、`watch_output_ranges` | `array<{va, size, label?}>` | 否 | 自动推导 | `locate_io=true` 的显式读写监控区间（省略时自动使用 `bytes`/`cstr`/`outbuf` 参数）。 |
 | `record_mem` | `boolean` | 否 | `false` | `trace_mode="full"` 下是否同时记录逐指令内存读写。 |
 | `record_boundaries` | `boolean` | 否 | `false` | 是否录制外部 libc/JNI/syscall 边界（含 `outMemWrites`）。 |
 | `replay_boundaries` | `boolean \| string` | 否 | `false` | 传 `true` 从 `bundle/boundaries.json` 回放，或传显式边界 JSON 文件路径。 |
@@ -206,6 +213,8 @@ PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引�
 | `detect_modified_tables` | `boolean` | 否 | `true` | 是否扫描静态镜像与活体堆内存，识别魔改 Base64 字母表、魔改 AES S-Box / 256B 置换表及魔改 MD5/SHA1/SHA256/SM3 IV（`cryptoTables`）。 |
 | `run_init_arrays` | `boolean` | 否 | `false` | 探测前是否执行 `.init_array` / `__mod_init_func` 构造函数。 |
 | `run_jni_onload` | `boolean` | 否 | `false` | 探测前是否执行导出的 `JNI_OnLoad`。 |
+| `start_after_seq` | `integer`（`0..500000000`） | 否 | `0` | 挂载阶段写监控前先零 Hook 裸跑快进 N 条指令。 |
+| `max_insns` | `integer`（`1..500000000`） | 否 | `3000000` | 单轮探测与阶段定界的指令预算。 |
 | `arg_template` | `array`（最多 16 项） | 否 | `null` | 自定义调用 ABI 模板，支持 `$payload_ptr`、`$payload_len`、`$ts`、`$nonce`、`$device_id`、`$out_ptr` 及类型化参数。 |
 
 ---

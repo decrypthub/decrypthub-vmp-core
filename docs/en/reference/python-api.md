@@ -1,4 +1,4 @@
-# Python Public API & 18-Module Reference
+# Python Public API & Module Reference
 
 **English** | [简体中文](../../zh-CN/reference/python-api.md) · [English Index](../README.md)
 
@@ -9,7 +9,7 @@ The top-level package `decrypthub_vmp_core` re-exports all stable public symbols
 ## Top-Level Public Exports (`decrypthub_vmp_core`)
 
 ### Metadata
-- `__version__: str` — Current semantic version string (must match `pyproject.toml`, currently `"0.3.0"`).
+- `__version__: str` — Current semantic version string (must match `pyproject.toml`, currently `"0.4.0"`).
 
 ### Static Binary Loading & VMP Triage
 - `Segment`, `Section`, `LoadedImage` — Dataclasses representing parsed ELF64 / Mach-O 64 memory segments, sections, symbols, imports, and relocations.
@@ -37,7 +37,7 @@ The top-level package `decrypthub_vmp_core` re-exports all stable public symbols
 - `Arm64EmuWorkbench` — Composed ARM64 Unicorn emulator (`JniEnvMixin` + `PosixStubsMixin`):
   - Lifecycle: `load_extra_image()`, `run_init_arrays()`, `run_jni_onload()`, `load_snapshot_bundle()`, `capture_clean_state()`, `restore_clean_state()`, `patch_bytes()`
   - Memory & JNI: `malloc()`, `free()`, `alloc_bytes()`, `alloc_cstr()`, `read_cstr()`, `setup_jni_env()`, `setup_java_vm()`, `jni_register_object()`, `jni_get_object()`, `register_external_stub()`
-  - Execution & probing: `run_call()`, `trace_dispatch()`, `diff_calls()`, `probe_crypto_oracle()`
+  - Execution & probing: `run_call()`, `locate_io_window()`, `capture_checkpoint()`, `restore_checkpoint()`, `resume_from_checkpoint()`, `trace_dispatch()`, `diff_calls()`, `probe_crypto_oracle()`
 - `probe_pipeline_stages(workbench_or_binary, target, make_base_call, perturbations, ...)` — Zero-disasm differential `UC_HOOK_MEM_WRITE` dataflow stage locator.
 - `detect_modified_crypto_tables(target, *, extra_buffers=None)` — Scanner for modified Base64 alphabets, modified AES S-Boxes / 256-byte permutations, and standard/modified MD5/SHA-1/SHA-256/SM3 IVs.
 - `deflatten_cff_function(workbench_or_binary, target, *, dispatcher_pc=None, out_dir=None, ...)` — Hybrid static + force-branch micro-emulation OLLVM CFF deflattener.
@@ -64,6 +64,14 @@ The top-level package `decrypthub_vmp_core` re-exports all stable public symbols
 - `vmp_tool_definitions(*, platform=None)` — Return platform-isolated MCP tool definitions (`"android"`, `"ios"`, `"generic"`, or `None`).
 - `dispatch_vmp_tool(name, arguments, *, bridge=None)` — Dispatch a single MCP tool call and return a JSON-serializable result dict.
 
+### Dual-Package Self-Updater & MCP Version-Skew Helper
+- `CORE_PACKAGE_NAME`, `DEFAULT_VERSION_SOURCES` — Core package identifier and PyPI + China mirror (Tsinghua / Aliyun) source list.
+- `parse_version_tuple()`, `compare_versions()`, `is_newer_version()`, `parse_latest_from_payload()` — SemVer comparison and PyPI JSON / PEP 691 / PEP 503 parser.
+- `fetch_latest_package_version(package, *, timeout=4.0, sources=None)` — Query PyPI JSON with automatic PEP 503/691 mirror fallback.
+- `detect_cli_install_method(cli_bin, *, env_var=None)` — Detect `uv`, `pipx`, or `pip` installation.
+- `build_dual_upgrade_commands(method, main_package, ...)` & `run_dual_upgrade(...)` — Upgrade both the host CLI and `decrypthub-vmp-core` together (`uv --reinstall-package`, `pipx` + `pipx runpip`, `pip install --upgrade`).
+- `check_dual_package_updates(...)` & `build_mcp_update_notice(...)` — Concurrent dual-package check and non-blocking structured `updateNotice` builder for MCP `initialize` / `quick_triage`.
+
 ---
 
 ## Standalone Entry Point
@@ -74,7 +82,7 @@ The top-level package `decrypthub_vmp_core` re-exports all stable public symbols
 
 ---
 
-## Submodule Quick Lookup (All 20 Files)
+## Submodule Quick Lookup (All 21 Files)
 
 | File | Primary Exports / Role |
 | --- | --- |
@@ -86,9 +94,10 @@ The top-level package `decrypthub_vmp_core` re-exports all stable public symbols
 | `emu_bundle.py` | `EmuBundle`, `BundleSegment`, `snapshot_bundle_via_reader` |
 | `emu_jni.py` | `JniEnvMixin` (232-slot `JNIEnv*` vtable + `setup_java_vm`) |
 | `emu_stubs.py` | `PosixStubsMixin` (heap, `mmap`/`mprotect`, libc/C++/pthread/`dispatch_once`/`CCCrypt`/`CCHmac`/`dlopen`/`dlsym`, `svc #0`/`#0x80`, boundary replay) |
-| `emu_workbench.py` | `Arm64EmuWorkbench` (`run_init_arrays`, `run_jni_onload`, `load_extra_image`) |
+| `emu_workbench.py` | `Arm64EmuWorkbench` (`locate_io_window`, `capture_checkpoint`/`resume_from_checkpoint`, `heatmap`, `fold_loops`, `run_init_arrays`, `run_jni_onload`, `load_extra_image`) |
 | `mcp_tools.py` | `LiveBridge`, `VMP_TOOL_NAMES`, `vmp_tool_definitions`, `dispatch_vmp_tool` |
 | `oracle_verifier.py` | `generate_test_vectors`, `load_python_candidate`, `make_subprocess_candidate`, `verify_oracle_parity` |
+| `pkg_updater.py` | Dual-package PyPI + mirror updater & MCP `updateNotice` builder shared by ADH/IDH CLIs |
 | `ssa_expr.py` | `lift_trace_slice`, `factor_complex_expr_temps`, true algebraic SiMBA linear-MBA simplifier |
 | `stage_profiler.py` | `probe_pipeline_stages`, `detect_modified_crypto_tables` |
 | `stdio_server.py` | `handle_mcp_request`, `serve_stdio` |

@@ -580,8 +580,37 @@ class PosixStubsMixin:
                 seq = self._active_seq_ref[0] if self._active_seq_ref else len(self._boundary_events)
             self._last_stub_ret_blob = None
             pre_dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            pre_src = int(uc.reg_read(A.UC_ARM64_REG_X1))
             pre_n = int(uc.reg_read(A.UC_ARM64_REG_X2))
             fn()
+            watch_cb = getattr(self, "_watch_hook_cb", None)
+            if watch_cb is not None:
+                w_lr = int(uc.reg_read(A.UC_ARM64_REG_LR))
+                if name in {"memcpy", "__memcpy_chk", "memmove", "__memmove_chk"} and pre_n > 0:
+                    w_sz = min(pre_n, 1048576)
+                    if pre_src >= 0x10000:
+                        watch_cb(False, pre_src, w_sz, w_lr)
+                    if pre_dst >= 0x10000:
+                        watch_cb(True, pre_dst, w_sz, w_lr)
+                elif name in {"memset", "__memset_chk"} and pre_dst >= 0x10000 and pre_n > 0:
+                    watch_cb(True, pre_dst, min(pre_n, 1048576), w_lr)
+                elif name in {"strcpy", "strncpy"}:
+                    w_sz = min(pre_n, 65536) if (name == "strncpy" and pre_n > 0) else 64
+                    if pre_src >= 0x10000:
+                        watch_cb(False, pre_src, w_sz, w_lr)
+                    if pre_dst >= 0x10000:
+                        watch_cb(True, pre_dst, w_sz, w_lr)
+                elif name in {"strlen", "strnlen", "strcmp", "strncmp", "memcmp"}:
+                    w_sz = min(pre_n, 65536) if (name in {"strnlen", "strncmp", "memcmp"} and pre_n > 0) else 64
+                    if pre_dst >= 0x10000:
+                        watch_cb(False, pre_dst, w_sz, w_lr)
+                    if name in {"strcmp", "strncmp", "memcmp"} and pre_src >= 0x10000:
+                        watch_cb(False, pre_src, w_sz, w_lr)
+                elif name in {"SHA256", "CC_SHA256", "MD5", "CC_MD5"}:
+                    if pre_dst >= 0x10000 and pre_src > 0:
+                        watch_cb(False, pre_dst, min(pre_src, 1048576), w_lr)
+                    if pre_n >= 0x10000:
+                        watch_cb(True, pre_n, 32 if "SHA" in name else 16, w_lr)
             # Emit lightweight stub_call marker into full traces so backward taint slicing never
             # silently walks past PLT -> stub memory writes (e.g. memcpy/memset/SHA256).
             active_tr = getattr(self, "_active_trace_rows", None)
