@@ -13,9 +13,14 @@
 
 ```powershell
 python -m pytest -p no:faulthandler -v
+python scripts/check_docs.py
 python -m build
 python -m twine check dist/decrypthub_vmp_core-*.whl dist/decrypthub_vmp_core-*.tar.gz
 ```
+
+## 文档规范
+
+对外公开文档采用双语 1:1 镜像结构（`README.md` + `docs/en/` 英文主文档，`README.zh-CN.md` + `docs/zh-CN/` 简体中文镜像，入口见 `docs/README.md`）。修改公开 API、MCP 工具 Schema、数据契约或发版流程时，须同步更新中英文文档并运行 `python scripts/check_docs.py` 校验对等性与内部链接。
 
 修改公共语义后，联调验证下游消费方：
 - `ADH/AndroidDecryptHub/cli`：`PYTHONPATH=src pytest -p no:faulthandler -q`（含 `test_cross_lang_trace_parity.py`）

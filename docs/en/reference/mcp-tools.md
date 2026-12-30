@@ -1,0 +1,230 @@
+# MCP Tools Reference (9 `vmp_*` Tools)
+
+**English** | [简体中文](../../zh-CN/reference/mcp-tools.md) · [English Index](../README.md)
+
+This reference documents all 9 shared MCP tools exported by `vmp_tool_definitions()` and executed by `dispatch_vmp_tool()` (and served standalone by `decrypthub-vmp-mcp`).
+
+All tool inputs enforce `"additionalProperties": false`. All responses are JSON objects containing `"ok": true | false`.
+
+---
+
+## Tool Index
+
+1. [`vmp_analyze_binary`](#1-vmp_analyze_binary)
+2. [`vmp_disasm`](#2-vmp_disasm)
+3. [`vmp_snapshot_for_emu`](#3-vmp_snapshot_for_emu)
+4. [`vmp_emu_run`](#4-vmp_emu_run)
+5. [`vmp_emu_dispatch`](#5-vmp_emu_dispatch)
+6. [`vmp_emu_diff`](#6-vmp_emu_diff)
+7. [`vmp_analyze_trace`](#7-vmp_analyze_trace)
+8. [`vmp_probe_crypto`](#8-vmp_probe_crypto)
+9. [`vmp_verify_oracle`](#9-vmp_verify_oracle)
+
+---
+
+## 1. `vmp_analyze_binary`
+
+High-speed PC-side ARM64 ELF/Mach-O VMP static analyzer with optional SQLite index cache.
+
+- **Annotations**: `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `path` | `string` | Yes | — | Local path to ELF (`.so`) or Mach-O binary on PC. |
+| `use_cache` | `boolean` | No | `true` | Persist/reuse `<binary>.dhidx.sqlite` index cache. |
+| `detail` | `boolean` | No | `false` | Include full per-block `x30` callsite disassembly (default returns compact summary). |
+| `cluster_interpreter` | `string \| integer` | No | `null` | Optional interpreter symbol or hex VA to cluster all `bl` callsites. |
+
+---
+
+## 2. `vmp_disasm`
+
+Static ARM64 ELF/Mach-O inspector and annotated disassembler. Automatically normalizes Unicorn runtime VAs (e.g., `0x100029464`) to file VAs.
+
+- **Annotations**: `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `path` | `string` | Yes | — | Local path to ELF (`.so`) or Mach-O binary. |
+| `mode` | `"disasm" \| "bytes" \| "symbols" \| "strings"` | No | `"disasm"` | Inspection mode. |
+| `target` | `string \| integer` | Conditional | — | Symbol name, file VA, or `0x100000000+` runtime VA (required for `disasm` and `bytes`). |
+| `count` | `integer` (`1..400`) | No | `80` | Instruction count for `mode="disasm"`. |
+| `size` | `integer` (`1..4096`) | No | `256` | Byte length for `mode="bytes"`. |
+| `filter` | `string` | No | `null` | Case-insensitive substring filter for `symbols` or `strings`. |
+| `limit` | `integer` (`1..500`) | No | `200` | Maximum items returned for `symbols` or `strings`. |
+
+---
+
+## 3. `vmp_snapshot_for_emu`
+
+Captures live target registers, stack, register-pointed heap windows, and extra ranges from a connected device into a portable `emu_bundle/` directory. Requires an online `LiveBridge.read_mem`.
+
+- **Annotations**: `readOnlyHint: false`, `destructiveHint: false`, `openWorldHint: true`
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `output_dir` | `string` | Yes | — | Local directory path to create the `emu_bundle/`. |
+| `regs` | `object` | Yes | — | Register map (`x0..x30`, `sp`, `pc`, `tpidr_el0`, `nzcv`, `q0..q31`) as hex strings or integers. |
+| `image_path` | `string` | No | `null` | Optional local pulled `.so` / Mach-O image path. |
+| `image_base` | `string \| integer` | No | `0x100000000` | Runtime base VA of the image. |
+| `stack_bytes` | `integer` (`4096..262144`) | No | `32768` | Stack window size in bytes. |
+| `pointer_window_bytes` | `integer` (`4096..65536`) | No | `4096` | Window size around each pointer-like `x0..x28` register. |
+| `extra_ranges` | `array<object>` (max 32) | No | `[]` | Extra memory ranges (`{va, size: 1..1048576, label?}`), e.g., anonymous `mmap` bytecode or LUTs. |
+| `session` *(Android only)* | `string` | No | `null` | Attached when `platform="android"` (ADH multi-session selector). |
+| `bundleId`, `processGeneration`, `pid` *(iOS only)* | `string` / `integer` | No | `null` | Attached when `platform="ios"` (IDH target selector; `pid >= 2` enables Mode-0 out-of-process reads). |
+
+---
+
+## 4. `vmp_emu_run`
+
+Executes an ARM64 function inside `Arm64EmuWorkbench` over a local binary and/or `emu_bundle/`.
+
+- **Annotations**: `readOnlyHint: false`, `destructiveHint: false`, `openWorldHint: false`
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `symbol` | `string \| integer` | Yes | — | Export symbol name, `RegisterNatives` method name, or hex VA to invoke. |
+| `binary` | `string` | Conditional | `null` | Local ELF/Mach-O path (at least one of `binary` or `bundle` is required). |
+| `extra_binaries` | `array<string>` (max 8) | No | `[]` | Companion `.so`/`.dylib` images mounted alongside the primary binary (re-binds matching GOT imports and `dlsym`). |
+| `bundle` | `string` | Conditional | `null` | Path to an `emu_bundle/` directory. |
+| `run_init_arrays` | `boolean` | No | `false` | Execute ELF `.init_array` / Mach-O `__mod_init_func` / `__init_offsets` constructors before calling `symbol`. |
+| `run_jni_onload` | `boolean` | No | `false` | Invoke exported `JNI_OnLoad(JavaVM*, NULL)` before calling `symbol` to populate `RegisterNatives` bindings. |
+| `args` | `array` (max 16) | No | `[]` | Call arguments (`x0..x7` + AAPCS64 stack spills `args[8:]`). Items may be ints/hex strings or typed specs: `{type:"bytes", hex}`, `{type:"cstr", value}`, `{type:"outbuf", size}`, `{type:"jni_env"}`, `{type:"jstring", value}`, `{type:"jbytearray", hex}`, `{type:"jobject", fields}`, `{type:"int", value}`. |
+| `tracer_pid` | `integer` (`>=0`) | No | `0` | Simulated `/proc/self/status` `TracerPid`. |
+| `fixed_time_sec` | `integer` | No | `1798300000` | Deterministic timestamp for `gettimeofday`/`clock_gettime`. |
+| `max_insns` | `integer` (`1..100000000`) | No | `25000000` | Instruction execution budget. |
+| `record_trace` | `boolean` | No | `false` | Record trace rows (auto-enabled by `trace_out`, `export_tracedb_dir`, or `trace_mode` in `{"edge", "dispatcher"}`). |
+| `trace_mode` | `"full" \| "edge" \| "dispatcher"` | No | `"full"` | Tracing strategy. |
+| `dispatcher_pcs` | `array<string \| integer>` (max 16) | No | Auto | Dispatcher VAs for `trace_mode="dispatcher"` (auto-discovered when omitted). |
+| `vpc_reg` | `string` | No | Auto | Explicit VPC register (e.g., `"x23"`) to capture live bytecode bytes on dispatch. |
+| `record_mem` | `boolean` | No | `false` | Include per-instruction memory accesses in `trace_mode="full"`. |
+| `record_boundaries` | `boolean` | No | `false` | Record external libc/JNI/syscall boundaries (`outMemWrites`). |
+| `replay_boundaries` | `boolean \| string` | No | `false` | Replay boundaries from `bundle/boundaries.json` (`true`) or an explicit JSON file path. |
+| `scan_aes_schedules` | `boolean` | No | `true` | Scan live heap/stack + pre-zeroize buffers for AES/SM4/ChaCha20 key schedules. |
+| `max_trace_rows` | `integer` (`1..2000000`) | No | `262144` | Maximum recorded trace rows. |
+| `skip_insns` | `integer` (`>=0`) | No | `0` | Skip initial N instructions before recording rows. |
+| `trace_out` | `string` | No | `null` | Local JSONL output path for recorded trace rows. |
+| `export_tracedb_dir` | `string` | No | `null` | Directly export an `adh-tracedb/v6-compat` TraceDB directory. |
+| `lazy_live_fetch` | `boolean` | No | `false` | Fetch unmapped 4 KiB pages on-demand from `LiveBridge.read_mem`. |
+| `jni_callbacks` | `object` | No | `null` | Map of `"Class.method"` / `"Class.field"` / `"method"` to constant return values. |
+| `external_stubs` | `object` | No | `null` | Map of external symbol names to stub specs (`{return, returnCstr, returnBytesHex, outMemWrites, builtin}`). |
+| `patch_hex` | `{target, hex}` | No | `null` | Optional byte patch applied before execution (invalidates Unicorn TB cache). |
+| `hook_pcs` | `array<object>` (max 8) | No | `[]` | Exact-PC breakpoints (`{pc, label?, max_hits?, regs?, deref?: [{reg, size?, offset?}]}`). Fires **before** `pc` executes. |
+| Platform selectors | — | No | `null` | `session` (Android) or `bundleId` / `processGeneration` / `pid` (iOS) for `lazy_live_fetch`. |
+
+---
+
+## 5. `vmp_emu_dispatch`
+
+Dispatcher analysis and OLLVM Control-Flow Flattening (CFF) deflattening inside Unicorn. Supports `mode="dispatch"` (trace a VMP indirect dispatcher at `dispatch_pc`, collect handler frequencies, and optionally probe opcodes `0..probe_range-1`) and `mode="deflatten"` (hybrid static + force-branch micro-emulation OLLVM CFF deflattener with opaque-predicate collapsing and optional IDA Pro script export).
+
+- **Annotations**: `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `mode` | `"dispatch" \| "deflatten"` | No | `"dispatch"` | Analysis mode: VMP dispatcher probing (`"dispatch"`) or OLLVM CFF deflattening (`"deflatten"`). |
+| `binary` | `string` | Yes | — | Local ELF/Mach-O binary path. |
+| `symbol` | `string \| integer` | Yes | — | Entry symbol name or hex VA. |
+| `dispatch_pc` | `string \| integer` | Conditional | Auto | Dispatcher VA (required for `mode="dispatch"`; optional override for `mode="deflatten"`). |
+| `bundle` | `string` | No | `null` | Optional `emu_bundle/` directory (`mode="dispatch"`). |
+| `opcode_inject_pc` | `string \| integer` | No | Auto | Pre-lookup VA where `opcode_reg` is mutated during probing (auto-backtracked when omitted). |
+| `args` | `array` (max 16) | No | `[]` | Typed call arguments (`mode="dispatch"`). |
+| `opcode_reg` | `string` | No | Auto | Register holding opcode/state index at `dispatch_pc`. |
+| `target_reg` | `string` | No | Auto | Branch target register at `dispatch_pc`. |
+| `probe_opcodes` | `boolean` | No | `false` | Snapshot at first hit and actively probe opcodes `0..probe_range-1`. |
+| `probe_range` | `integer` (`1..256`) | No | `256` | Number of opcode values to probe. |
+| `max_insns` | `integer` (`1..20000000`) | No | `20000000` | Instruction budget (`mode="dispatch"`). |
+| `max_func_bytes` | `integer` (`256..262144`) | No | `65536` | Max byte span statically carved (`mode="deflatten"`). |
+| `max_blocks` | `integer` (`4..2048`) | No | `512` | Max static basic blocks to carve (`mode="deflatten"`). |
+| `max_explored_states` | `integer` (`4..512`) | No | `128` | Max BFS micro-emulation state hops (`mode="deflatten"`). |
+| `out_dir` | `string` | No | `null` | Optional directory to emit `apply_deflatten_ida.py` and `deflatten_report.json` (`mode="deflatten"`). |
+
+---
+
+## 6. `vmp_emu_diff`
+
+Runs differential Unicorn execution on two inputs (`args_a` vs. `args_b`), reporting first PC divergence, first memory access divergence, and byte-level output comparison.
+
+- **Annotations**: `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `binary` | `string` | Yes | — | Local ELF/Mach-O binary path. |
+| `symbol` | `string \| integer` | Yes | — | Target symbol or hex VA. |
+| `args_a` | `array` (max 16) | Yes | — | First argument vector. |
+| `args_b` | `array` (max 16) | Yes | — | Second argument vector. |
+| `out_arg_index` | `integer` (`0..15`) | No | Auto | Index of `{type:"outbuf"}` arg to compare. |
+| `max_insns` | `integer` (`1..10000000`) | No | `2000000` | Instruction budget per run. |
+
+---
+
+## 7. `vmp_analyze_trace`
+
+Million-scale offline trace analyzer supporting seven specialized modes.
+
+- **Annotations**: `readOnlyHint: false`, `destructiveHint: false`, `openWorldHint: false`
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `path` | `string` | Yes | — | Path to JSONL trace file (or primary TraceDB dir when `mode="merge_tracedb"`). |
+| `mode` | `"vmp" \| "profile" \| "lift" \| "export_tracedb" \| "merge_tracedb" \| "slice" \| "diff"` | No | `"vmp"` | Analysis mode. |
+| `other_path` | `string` | Conditional | `null` | Second trace file (required for `diff`) or additional TraceDB dir (`merge_tracedb`). |
+| `other_paths` | `array<string>` | No | `[]` | Additional TraceDB directories for `merge_tracedb`. |
+| `binary` | `string` | No | `null` | Optional ELF/Mach-O binary for handler disassembly in `mode="profile"`. |
+| `image_base` | `string \| integer` | No | `0` | Optional runtime image base slide for `mode="profile"`. |
+| `max_handlers` | `integer` (`1..256`) | No | `64` | Maximum handlers included in `mode="profile"` ISA table. |
+| `max_pseudo_lines` | `integer` (`16..2000`) | No | `160` | Maximum returned lines of `virtualPseudoC` in `mode="profile"`. |
+| `out_dir` | `string` | Conditional | `null` | Output directory (required for `export_tracedb` and `merge_tracedb`). |
+| `module_base`, `module_end` | `string \| integer` | No | `0` | Module bounds for TraceDB rebasing and external-call classification. |
+| `register`, `mem_addr`, `mem_size` | `string` / `integer` | Conditional | — | Backward taint target for `slice` and `lift` (`mem_size: 1..64`, default `8`). |
+| `before_seq` | `integer` (`>=0`) | No | `null` | Slice/lift cutoff sequence number. |
+| `max_scan` | `integer` (`1..2000000`) | No | Mode-dependent | Max trace rows scanned (`2000000` for `vmp`/`profile`/`export_tracedb`, `16384` for `slice`/`lift`/`diff`). |
+| `max_preview` | `integer` (`8..256`) | No | `64` | Max entries in `vmStream` for `mode="vmp"`. |
+| `include_address_deps` | `boolean` | No | `false` | Include address-calculation dependencies in `slice`/`lift`. |
+| `track_simd` | `boolean` | No | `false` | Track ARMv8 NEON/crypto `v0..v31`/`q0..q31` taint in `slice`/`lift`. |
+
+---
+
+## 8. `vmp_probe_crypto`
+
+Differential black-box/white-box cryptographic probe inside Unicorn.
+
+- **Annotations**: `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `binary` | `string` | Yes | — | Local ELF/Mach-O binary path. |
+| `symbol` | `string \| integer` | Yes | — | Target symbol or hex VA. |
+| `payload_hex` | `string` | Yes | — | Base payload bytes encoded as hex. |
+| `ts` | `integer` | No | `1798300000` | Timestamp argument. |
+| `nonce` | `integer` | No | `0x11223344` | Nonce argument. |
+| `device_id` | `string` | No | `"probe_dev"` | Device ID string argument. |
+| `out_size` | `integer` (`1..1024`) | No | `32` | Output buffer size in bytes. |
+| `max_probe_bytes` | `integer` (`1..64`) | No | `16` | Number of payload bytes flipped individually. |
+| `probe_extra_args` | `boolean` | No | `true` | Perturb `ts` (+1), `nonce` (^1), `device_id`, and `tracer_pid` (0 vs. 4242) to detect silent anti-tamper. |
+| `probe_stages` | `boolean` | No | `true` | Run zero-disasm differential dataflow stage locator to segment plaintext assembly, crypto core, and encoding stages (`pipelineStages`). |
+| `detect_modified_tables` | `boolean` | No | `true` | Scan static image and live heap for modified Base64 alphabets, modified AES S-Boxes / 256B permutations, and modified MD5/SHA-1/SHA-256/SM3 IVs (`cryptoTables`). |
+| `run_init_arrays` | `boolean` | No | `false` | Execute `.init_array` / `__mod_init_func` constructors before probing. |
+| `run_jni_onload` | `boolean` | No | `false` | Invoke exported `JNI_OnLoad` before probing. |
+| `arg_template` | `array` (max 16) | No | `null` | Custom ABI template using `$payload_ptr`, `$payload_len`, `$ts`, `$nonce`, `$device_id`, `$out_ptr` or typed args. |
+
+---
+
+## 9. `vmp_verify_oracle`
+
+Stage-4 closed-loop N-vector parity verifier comparing a candidate Python implementation byte-for-byte against the local Unicorn ARM64 oracle (and optionally a live-device secondary oracle).
+
+- **Annotations**: `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `binary` | `string` | Yes | — | Local ELF/Mach-O target binary. |
+| `symbol` | `string \| integer` | Yes | — | Target function symbol or hex VA. |
+| `candidate_script` | `string` | Yes | — | Local path to candidate `.py` file. |
+| `candidate_func` | `string` | Yes | — | Callable name `(payload: bytes, ts: int, nonce: int, device_id: str) -> bytes \| hex`. |
+| `out_size` | `integer` (`1..1024`) | No | `32` | Expected output length in bytes. |
+| `count` | `integer` (`1..500`) | No | `100` | Number of randomized test vectors. |
+| `seed` | `integer` | No | `20261227` | Deterministic PRNG seed. |
+| `arg_template` | `array` (max 16) | No | `null` | Custom call ABI template. |
+| `preserve_state` | `boolean` | No | `false` | Skip resetting writable image segments/heap between vectors. |
+| `use_live_oracle` | `boolean` | No | `false` | Also compare against `LiveBridge.live_oracle` when wired. |

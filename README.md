@@ -1,49 +1,180 @@
 # decrypthub-vmp-core
 
-DecryptHub 生态共用的 PC 侧 ARM64 VMP 静态体检、Unicorn 混合仿真、轨迹分析/符号提升与 Oracle 验真核心库（由 [AndroidDecryptHub](https://github.com/decrypthub/AndroidDecryptHub) 与 [IOSDecryptHub](https://github.com/decrypthub/IOSDecryptHub) 共同依赖，单一真源）。
+<p align="center">
+  <strong>Shared PC-Side ARM64 VMP Static Analysis, Unicorn Hybrid Emulation, Symbolic Devirtualization &amp; Oracle Verification Core</strong>
+</p>
 
-## 核心能力与模块结构（18 个模块）
+<p align="center">
+  <a href="./README.md"><strong>English</strong></a> ·
+  <a href="./README.zh-CN.md">简体中文</a> ·
+  <a href="./docs/README.md">Documentation Portal</a>
+</p>
 
-- **静态体检与反汇编**：
-  - `binary_loader.py`：ELF64 / Mach-O 64 统一加载，支持 ELF64 `SHT_RELR`/`DT_RELR`、Android `APS2`、`R_AARCH64_IRELATIVE` 与无节表（`e_shnum=0`）`PT_DYNAMIC` 完整符号/重定位解析，Mach-O `LC_DYLD_CHAINED_FIXUPS`（含 `arm64e` 现代 `ptr_fmt=9/12` 与 PAC 剥离）、`LC_DYLD_INFO_ONLY`（iOS 12–14）与 `__PAGEZERO` 跳过、Linux/Darwin ARM64 syscall 表；
-  - `binary_vmp.py`：`x30` 内联跳表（含 `sxtw`/`ldrsw` 及 copied-LR 识别）/ 多态 `br x16/x17` 分发器 / 白盒与动态堆 LUT / SM4·SM3·ChaCha20·MD5 常量与 ARMv8.2 Crypto 扫描 + SQLite 原子索引缓存；
-  - `aes_scanner.py`：AES-128/192/256、SM4 32 轮与 ChaCha20 状态矩阵扫描（支持对齐与非对齐栈帧扫）。
-- **混合仿真与快照**：
-  - `emu_bundle.py`：`emu_bundle/` 便携快照、重叠段差集映射、完整 `NZCV`/`Q0..Q31`/`TPIDRRO_EL0` 恢复与 Lazy Live-Fetch；
-  - `emu_workbench.py`：Unicorn ARM64 工作台（`UC_CPU_ARM64_MAX`、逐段映射、`hook_pcs` 零开销断点、带自动回溯的 `trace_dispatch` Opcode 探测、`capture_clean_state`/`restore_clean_state` 复用、崩溃完整诊断）；
-  - `emu_jni.py`：232 槽 `JNIEnv` 桩（含 `GlobalRef`、`RegisterNatives`、`GetJavaVM`、`GetPrimitiveArrayCritical`）与确定性输入/输出边界回放；
-  - `emu_stubs.py`：libc / RWX `mmap`+`mprotect`（带 TB 缓存失效）/ C++ `__cxa_guard_*`+`new`/`delete` / `pthread` / Linux `svc #0` / Darwin `svc #0x80` / Darwin 栈变参 ABI / 瞬态 `free()` & `memset()` 前 AES·SM4·ChaCha20 密钥捕获与 4 KiB 页安全 `read_cstr()`。
-- **轨迹分析与符号提升**：
-  - `trace_io.py`、`trace_analysis.py`、`trace_slicer.py`、`tracedb.py`（`adh-tracedb/v6-compat` 兼容 `TraceDB`、多访存/NEON 128-bit `valHex`、`stub_call` 污点屏障、分叉后差异写追踪与 IDA/Ghidra XREF 脚本）；
-  - `vm_handler_lifter.py`、`vm_devirt.py`、`ssa_expr.py`：Register-VM（`VRF`）、Stack-VM（`VSP`）与 Direct-Threaded 变长字节码 VM 多分发器合并、含不透明谓词的 Handler 语义提升、32 位 `wN` 精确零扩展、OLLVM `-sub` 线性 MBA 化简、CSE 临时变量分解与伪 C 生成。
-- **验真与 MCP 接口**：
-  - `oracle_verifier.py`：候选实现 N 向量逐字节 `parityRate` 验真；
-  - `mcp_tools.py`：9 项 `vmp_*` 工具定义与分发、`LiveBridge` 平台回调抽象与 `vmp_tool_definitions(platform="android" | "ios" | None)` 隔离；
-  - `stdio_server.py`：独立离线 stdio MCP 服务（`decrypthub-vmp-mcp`）。
+<p align="center">
+  <a href="https://github.com/decrypthub/decrypthub-vmp-core/actions/workflows/ci.yml"><img src="https://github.com/decrypthub/decrypthub-vmp-core/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://pypi.org/project/decrypthub-vmp-core/"><img src="https://img.shields.io/pypi/v/decrypthub-vmp-core.svg" alt="PyPI Version"></a>
+  <a href="https://pypi.org/project/decrypthub-vmp-core/"><img src="https://img.shields.io/pypi/pyversions/decrypthub-vmp-core.svg" alt="Python Versions"></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
+</p>
 
-## 9 项 MCP 工具
+---
 
-`vmp_analyze_binary` · `vmp_disasm` · `vmp_snapshot_for_emu` · `vmp_emu_run` · `vmp_emu_dispatch` · `vmp_emu_diff` · `vmp_analyze_trace` · `vmp_probe_crypto` · `vmp_verify_oracle`
+`decrypthub-vmp-core` is the platform-agnostic, single-source-of-truth Python engine powering PC-side ARM64 VMP and OLLVM reverse engineering across the DecryptHub ecosystem — shared by both [AndroidDecryptHub (ADH)](https://github.com/decrypthub/AndroidDecryptHub) and [IOSDecryptHub (IDH)](https://github.com/decrypthub/IOSDecryptHub), and usable standalone as a Python library or an offline stdio MCP server (`decrypthub-vmp-mcp`).
 
-## 安装与开发
+## Why `decrypthub-vmp-core`
+
+- **Single source of truth across Android & iOS**: Unified ELF64 and Mach-O 64-bit ARM64/ARM64e loader, Unicorn emulation workbench, trace profiler, and MCP dispatcher — zero duplicated analysis code between ADH and IDH.
+- **Strict platform isolation**: Zero imports from `adh` or `idh`. Online device memory reads and live oracles are injected via `LiveBridge`; host-specific MCP schema fields (`session` vs. `bundleId`/`processGeneration`/`pid`) are cleanly scoped through `vmp_tool_definitions(platform=...)`.
+- **End-to-end 4-stage closed loop**: Moves seamlessly from static binary triage → hybrid Unicorn emulation & differential probing → million-scale trace folding, VMP devirtualization & SSA/MBA lifting → N-vector byte-for-byte Oracle parity verification.
+- **Cross-language Golden Contract**: Exports `adh-tracedb/v6-compat` TraceDB directories (with ready-to-run IDA Pro and Ghidra XREF scripts) verified against ADH's TypeScript engine.
+
+## Architecture at a Glance
+
+```mermaid
+flowchart LR
+    subgraph Hosts["MCP Hosts & Consumers"]
+        ADH["AndroidDecryptHub (adh mcp)"]
+        IDH["IOSDecryptHub (idh mcp)"]
+        STDIO["Standalone MCP (decrypthub-vmp-mcp)"]
+        PY["Python SDK"]
+    end
+
+    subgraph Core["decrypthub_vmp_core (20 Modules)"]
+        direction TB
+        S1["Stage 1 · Static Triage\nbinary_loader · binary_vmp · aes_scanner"]
+        S2["Stage 2 · Hybrid Emulation\nemu_bundle · emu_workbench · emu_jni · emu_stubs\nstage_profiler · cff_deflatten"]
+        S3["Stage 3 · Trace & Devirtualization\ntrace_io · trace_analysis · trace_slicer · tracedb\nvm_handler_lifter · vm_devirt · ssa_expr"]
+        S4["Stage 4 · Verification & MCP\noracle_verifier · mcp_tools · stdio_server"]
+        S1 --> S2 --> S3 --> S4
+    end
+
+    Hosts -->|LiveBridge / Python API| Core
+```
+
+## Capabilities Matrix
+
+| Stage | Modules | Key Capabilities |
+| --- | --- | --- |
+| **1. Static Triage & Disassembly** | `binary_loader`, `binary_vmp`, `aes_scanner` | ELF64 (`SHT_RELR`/`DT_RELR`, Android `APS2`, `R_AARCH64_IRELATIVE`, stripped `PT_DYNAMIC`), Mach-O 64 (`LC_DYLD_CHAINED_FIXUPS`, `arm64e` PAC stripping, `LC_DYLD_INFO_ONLY`, `__cfstring`), `x30` inline jump-tables & `br x16/x17` dispatchers, white-box LUT & crypto constant/schedule scanning (AES-128/192/256, SM4, ChaCha20), SQLite index cache |
+| **2. Hybrid Emulation & Snapshots** | `emu_bundle`, `emu_workbench`, `emu_jni`, `emu_stubs`, `stage_profiler`, `cff_deflatten` | Portable `emu_bundle/` v1 snapshots, `.init_array`/`__mod_init_func`/`__init_offsets`/`JNI_OnLoad` bootstrapping, companion binary mounting, Unicorn `UC_CPU_ARM64_MAX`, Lazy Live-Fetch, 232-slot `JNIEnv` stubs, `dispatch_once`/`CCCrypt`/`CCHmac`/`dlopen`/`dlsym`, zero-disasm dataflow stage locator, modified Base64/S-Box/IV differ, micro-emulation OLLVM CFF deflattening |
+| **3. Trace Analysis & Devirtualization** | `trace_io`, `trace_analysis`, `trace_slicer`, `tracedb`, `vm_handler_lifter`, `vm_devirt`, `ssa_expr` | `full` / `edge` / `dispatcher` tracing, Register-VM (`VRF`) / Stack-VM (`VSP`) / Direct-Threaded variable-length & encrypted rolling-key VM profiling, Virtual CFG & Pseudo-C decompilation, 32-bit `wN` SSA lifting, true algebraic SiMBA linear-MBA simplification (up to 4 vars mod $2^{64}$), memory+SIMD backward taint slicing, `adh-tracedb/v6-compat` TraceDB + IDA/Ghidra scripts |
+| **4. Oracle Verification & MCP** | `oracle_verifier`, `mcp_tools`, `stdio_server` | Deterministic N-vector byte-for-byte `parityRate` verification (local Unicorn + optional live-device secondary oracle), 9 shared `vmp_*` MCP tools (zero-breakage contract across ADH/IDH), platform-isolated schemas, offline stdio MCP server |
+
+## Quick Start
+
+### 1. Install
+
+Requires **Python 3.10+**.
 
 ```bash
-# 从 PyPI 安装
 pip install decrypthub-vmp-core
+```
 
-# 本地开发可编辑安装（供同机 ADH / IDH CLI 联调）
+For local editable development (e.g., co-developing alongside ADH or IDH CLI):
+
+```bash
+git clone https://github.com/decrypthub/decrypthub-vmp-core.git
+cd decrypthub-vmp-core
 python -m pip install -e ".[dev]"
+```
 
-# 运行完整测试（Windows 下推荐加 -p no:faulthandler 避免 Unicorn QEMU SEH 噪声）
-python -m pytest -p no:faulthandler -v
+### 2. Use as a Standalone Offline MCP Server
 
-# 构建并校验分发包
-python -m build && python -m twine check dist/decrypthub_vmp_core-*.whl dist/decrypthub_vmp_core-*.tar.gz
+Start the JSON-RPC stdio MCP server directly:
 
-# 启动独立离线 MCP 服务器
+```bash
 decrypthub-vmp-mcp
 ```
 
-## 许可证
+Configure in Claude Desktop, Claude Code, Cursor, or any MCP-compatible client:
 
-MIT（见 `LICENSE`）。
+```json
+{
+  "mcpServers": {
+    "decrypthub-vmp": {
+      "command": "decrypthub-vmp-mcp"
+    }
+  }
+}
+```
+
+### 3. Use via Python SDK
+
+```python
+from decrypthub_vmp_core import (
+    Arm64EmuWorkbench,
+    analyze_binary_vmp,
+    profile_vm_architecture,
+)
+
+# 1. Static VMP & crypto triage (with SQLite index cache)
+report = analyze_binary_vmp("libtarget.so", use_cache=True)
+print("x30 dispatchers:", len(report["x30Dispatchers"]))
+
+# 2. Emulate an ARM64 target function & record dispatcher cycles
+wb = Arm64EmuWorkbench("libtarget.so")
+in_ptr = wb.alloc_bytes(b"hello-world")
+out_ptr = wb.alloc_bytes(b"\x00" * 32)
+res = wb.run_call("sign_vmp", [in_ptr, 11, out_ptr], trace_mode="dispatcher")
+print("completed:", res["completed"], "aes keys:", len(res["aesKeySchedules"]))
+
+# 3. Profile VM architecture & lift virtual CFG / Pseudo-C
+profile = profile_vm_architecture(res["traceRows"], binary_path="libtarget.so")
+print(profile.get("virtualPseudoC", ""))
+```
+
+## MCP Tools Overview (9 Tools)
+
+| Tool | Stage | Purpose |
+| --- | --- | --- |
+| `vmp_analyze_binary` | Static | Fast ELF/Mach-O VMP static triage (sections, symbols, `x30`/`br` dispatchers, syscalls, crypto, white-box LUTs, SQLite cache) |
+| `vmp_disasm` | Static | Annotated ARM64 inspection (`disasm`, `bytes`, `symbols`, `strings`) with automatic runtime-to-file VA normalization |
+| `vmp_snapshot_for_emu` | Hybrid | Capture live device registers, stack, pointer windows, and extra ranges into a portable `emu_bundle/` (requires online `LiveBridge`) |
+| `vmp_emu_run` | Emulation | Emulate an ARM64 function in Unicorn with `.init_array`/`JNI_OnLoad` bootstrapping, companion binaries, libc/JNI/CommonCrypto/syscall stubs, `hook_pcs`, Lazy Live-Fetch, boundary replay, trace & TraceDB export |
+| `vmp_emu_dispatch` | Emulation & Deobfuscation | `mode="dispatch"` traces VMP dispatchers & probes opcodes `0..255`; `mode="deflatten"` performs force-branch micro-emulation OLLVM CFF deflattening & IDA script export |
+| `vmp_emu_diff` | Emulation | Differential Unicorn execution on two inputs (`args_a` vs. `args_b`) to pinpoint first PC, memory, and output divergence |
+| `vmp_analyze_trace` | Trace & Devirt | Million-scale trace analyzer (`vmp`, `profile`, `lift`, `export_tracedb`, `merge_tracedb`, `slice`, `diff`) |
+| `vmp_probe_crypto` | Crypto & Stages | Avalanche/dependency matrix probe, zero-disasm dataflow stage locator, modified Base64/S-Box/IV differ, live key-schedule scan, and silent anti-tamper (`TracerPid`) detection |
+| `vmp_verify_oracle` | Verification | Byte-for-byte N-vector parity verification of a candidate Python implementation against Unicorn (and optional live-device oracle) |
+
+See the complete schema and parameter reference in [docs/en/reference/mcp-tools.md](./docs/en/reference/mcp-tools.md).
+
+## Documentation
+
+Full bilingual documentation is organized under [`docs/`](./docs/README.md) with a strict 1:1 English and Simplified Chinese mirror:
+
+| Category | English (`docs/en/`) | 简体中文 (`docs/zh-CN/`) |
+| --- | --- | --- |
+| **Portal** | [English Index](./docs/en/README.md) | [中文文档索引](./docs/zh-CN/README.md) |
+| **Getting Started** | [Quickstart](./docs/en/getting-started/quickstart.md) | [快速上手](./docs/zh-CN/getting-started/quickstart.md) |
+| **Architecture** | [System Overview & 18-Module Map](./docs/en/architecture/overview.md) · [Data Contracts](./docs/en/architecture/data-contracts.md) | [系统架构与 18 模块地图](./docs/zh-CN/architecture/overview.md) · [数据与跨语言契约](./docs/zh-CN/architecture/data-contracts.md) |
+| **User Guides** | [Static Analysis & Emulation](./docs/en/guides/static-and-emulation.md) · [Trace & Devirtualization](./docs/en/guides/trace-and-devirt.md) · [Host Integration & Oracle](./docs/en/guides/host-integration.md) | [静态分析与混合仿真](./docs/zh-CN/guides/static-and-emulation.md) · [轨迹分析与反虚拟化](./docs/zh-CN/guides/trace-and-devirt.md) · [宿主集成与 Oracle 验真](./docs/zh-CN/guides/host-integration.md) |
+| **Reference** | [MCP Tools Reference](./docs/en/reference/mcp-tools.md) · [Python API Reference](./docs/en/reference/python-api.md) | [MCP 工具完整参考](./docs/zh-CN/reference/mcp-tools.md) · [Python API 参考](./docs/zh-CN/reference/python-api.md) |
+| **Development** | [Testing, Parity & Releases](./docs/en/development/release-and-testing.md) | [测试、对拍与发版指南](./docs/zh-CN/development/release-and-testing.md) |
+| **Governance** | [CHANGELOG.md](./CHANGELOG.md) · [CONTRIBUTING.md](./CONTRIBUTING.md) · [SECURITY.md](./SECURITY.md) | [CHANGELOG.md](./CHANGELOG.md) · [CONTRIBUTING.md](./CONTRIBUTING.md) · [SECURITY.md](./SECURITY.md) |
+
+## Testing & Verification
+
+```bash
+# Run the full test suite (use -p no:faulthandler on Windows to silence Unicorn QEMU SEH noise)
+python -m pytest -p no:faulthandler -v
+
+# Verify documentation mirror parity and internal links
+python scripts/check_docs.py
+
+# Build and validate sdist/wheel distributions
+python -m build
+python -m twine check dist/decrypthub_vmp_core-*.whl dist/decrypthub_vmp_core-*.tar.gz
+```
+
+## DecryptHub Ecosystem
+
+- [DecryptHub Community](https://decrypthub.cn) · [GitHub Organization](https://github.com/decrypthub)
+- [AndroidDecryptHub (ADH)](https://github.com/decrypthub/AndroidDecryptHub) — Android runtime analysis & Agent-first MCP platform
+- [IOSDecryptHub (IDH)](https://github.com/decrypthub/IOSDecryptHub) — iOS jailbreak runtime analysis & MCP platform
+- [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub) — Browser forensics & reverse-engineering MCP/CLI
+- [DecryptHub CLI (`dh`)](https://github.com/decrypthub/dh) — Official community CLI and AI Skill manager
+
+## License
+
+Released under the [MIT License](./LICENSE).

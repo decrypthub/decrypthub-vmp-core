@@ -34,7 +34,7 @@ def test_tool_definitions_platform_isolation() -> None:
     ios = {t["name"]: t for t in vmp_tool_definitions(platform="ios")}
 
     assert set(generic) == set(VMP_TOOL_NAMES)
-    assert len(generic) == 9
+    assert len(generic) == len(VMP_TOOL_NAMES)
 
     g_props = generic["vmp_snapshot_for_emu"]["inputSchema"]["properties"]
     assert "session" not in g_props
@@ -192,7 +192,7 @@ def test_stdio_server_and_snapshot_bridge(tmp_path: Path) -> None:
     init = handle_mcp_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
     assert init is not None and init["result"]["serverInfo"]["version"] == __version__
     listed = handle_mcp_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
-    assert listed is not None and len(listed["result"]["tools"]) == 9
+    assert listed is not None and len(listed["result"]["tools"]) == len(VMP_TOOL_NAMES)
 
     with pytest.raises(RuntimeError, match="online live device bridge"):
         dispatch_vmp_tool("vmp_snapshot_for_emu", {"output_dir": str(tmp_path / "x"), "regs": {}}, bridge=None)

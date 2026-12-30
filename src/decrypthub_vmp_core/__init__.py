@@ -24,6 +24,7 @@ from .aes_scanner import (
     scan_buffer_crypto_schedules,
     scan_buffer_sm4_schedules,
 )
+from .cff_deflatten import deflatten_cff_function
 from .emu_bundle import BundleSegment, EmuBundle, snapshot_bundle_via_reader
 from .emu_workbench import Arm64EmuWorkbench
 from .mcp_tools import (
@@ -38,6 +39,7 @@ from .oracle_verifier import (
     make_subprocess_candidate,
     verify_oracle_parity,
 )
+from .stage_profiler import detect_modified_crypto_tables, probe_pipeline_stages
 from .trace_analysis import (
     analyze_vmp_rows,
     diff_trace_rows,
@@ -52,7 +54,7 @@ from .trace_analysis import (
     slice_trace_rows,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "__version__",
@@ -68,6 +70,8 @@ __all__ = [
     "analyze_binary_vmp",
     "analyze_vmp_rows",
     "cluster_interpreter_calls",
+    "deflatten_cff_function",
+    "detect_modified_crypto_tables",
     "detect_x30_dispatchers",
     "diff_trace_rows",
     "dispatch_vmp_tool",
@@ -83,6 +87,7 @@ __all__ = [
     "make_subprocess_candidate",
     "merge_tracedbs",
     "normalize_trace_row",
+    "probe_pipeline_stages",
     "profile_vm_architecture",
     "scan_buffer_aes128_schedules",
     "scan_buffer_aes192_schedules",

@@ -248,89 +248,185 @@ def _collect_mba_atoms(e: tuple[Any, ...], atoms: list[tuple[Any, ...]], max_ato
 
 
 _SIMBA_PROBES = (
-    (0x13579BDF2468ACE0, 0xFEDCBA9876543211, 0x5A5A3C3C96966969),
-    (0x9E3779B97F4A7C15, 0xBF58476D1CE4E5B9, 0x94D049BB133111EB),
-    (0x00000000FFFFFFFF, 0xFFFFFFFF00000000, 0x0F0F0F0F0F0F0F0F),
-    (0x7FFFFFFFFFFFFFFF, 0x8000000000000001, 0x0123456789ABCDEF),
+    (0x13579BDF2468ACE0, 0xFEDCBA9876543211, 0x5A5A3C3C96966969, 0x243F6A8885A308D3),
+    (0x9E3779B97F4A7C15, 0xBF58476D1CE4E5B9, 0x94D049BB133111EB, 0xD1310BA698DFB5AC),
+    (0x00000000FFFFFFFF, 0xFFFFFFFF00000000, 0x0F0F0F0F0F0F0F0F, 0xF0F0F0F00F0F0F0F),
+    (0x7FFFFFFFFFFFFFFF, 0x8000000000000001, 0x0123456789ABCDEF, 0xCAFEBABEDEADBEEF),
 )
 
 
+def _signed_mod(v: int, mask: int) -> int:
+    u = v & mask
+    half = (mask + 1) >> 1
+    return u - (mask + 1) if u >= half else u
+
+
+def _scale_term(coeff: int, expr: tuple[Any, ...]) -> tuple[Any, ...]:
+    if coeff == 1:
+        return expr
+    if coeff == -1:
+        return ("un", "-", expr)
+    return ("bin", "*", expr, _const_e(coeff))
+
+
+def _conj_expr(mask_bits: int, atoms: list[tuple[Any, ...]]) -> tuple[Any, ...]:
+    chosen = [atoms[j] for j in range(len(atoms)) if (mask_bits >> j) & 1]
+    acc = chosen[0]
+    for nxt in chosen[1:]:
+        acc = ("bin", "&", acc, nxt)
+    return acc
+
+
+def _build_simba_candidate(coeffs: list[int], atoms: list[tuple[Any, ...]], mask: int) -> tuple[Any, ...] | None:
+    """Reconstruct a compact bitwise+arithmetic AST from Möbius-inverted linear-MBA basis coefficients."""
+    k = len(atoms)
+    c = [_signed_mod(v, mask) for v in coeffs]
+    const_term = c[0]
+    c[0] = 0
+
+    terms: list[tuple[int, tuple[Any, ...]]] = []
+
+    # 1. Exact 3-var XOR folding: a^b^c = a + b + c - 2(ab + ac + bc) + 4(abc)
+    if k >= 3:
+        for i in range(k):
+            for j in range(i + 1, k):
+                for l_idx in range(j + 1, k):
+                    m3 = (1 << i) | (1 << j) | (1 << l_idx)
+                    c3 = c[m3]
+                    if c3 != 0 and (c3 % 4) == 0:
+                        q = c3 // 4
+                        m_ij = (1 << i) | (1 << j)
+                        m_il = (1 << i) | (1 << l_idx)
+                        m_jl = (1 << j) | (1 << l_idx)
+                        if (
+                            c[m_ij] == -2 * q
+                            and c[m_il] == -2 * q
+                            and c[m_jl] == -2 * q
+                            and c[1 << i] == q
+                            and c[1 << j] == q
+                            and c[1 << l_idx] == q
+                        ):
+                            c[m3] = c[m_ij] = c[m_il] = c[m_jl] = 0
+                            c[1 << i] = c[1 << j] = c[1 << l_idx] = 0
+                            terms.append((q, ("bin", "^", ("bin", "^", atoms[i], atoms[j]), atoms[l_idx])))
+
+    # 2. Pairwise bitwise identities:
+    #    q*(a ^ b)   = q*a + q*b - 2q*(a & b)
+    #    q*(a | b)   = q*a + q*b -  q*(a & b)
+    #    q*(a & ~b)  = q*a       -  q*(a & b)
+    for i in range(k):
+        for j in range(i + 1, k):
+            m_ij = (1 << i) | (1 << j)
+            cij = c[m_ij]
+            if cij == 0:
+                continue
+            ci = c[1 << i]
+            cj = c[1 << j]
+            if (cij % 2) == 0:
+                q = -cij // 2
+                if ci == q and cj == q:
+                    c[m_ij] = 0
+                    c[1 << i] = 0
+                    c[1 << j] = 0
+                    terms.append((q, ("bin", "^", atoms[i], atoms[j])))
+                    continue
+            q = -cij
+            if ci == q and cj == q:
+                c[m_ij] = 0
+                c[1 << i] = 0
+                c[1 << j] = 0
+                terms.append((q, ("bin", "|", atoms[i], atoms[j])))
+            elif ci == q and cj == 0:
+                c[m_ij] = 0
+                c[1 << i] = 0
+                terms.append((q, ("bin", "&", atoms[i], ("un", "~", atoms[j]))))
+            elif cj == q and ci == 0:
+                c[m_ij] = 0
+                c[1 << j] = 0
+                terms.append((q, ("bin", "&", ("un", "~", atoms[i]), atoms[j])))
+
+    # 3. Remaining single-variable and conjunction terms (recognize ~a = -1 - a)
+    for m in range(1, 1 << k):
+        cm = c[m]
+        if cm == 0:
+            continue
+        expr_m = _conj_expr(m, atoms)
+        if cm == -1 and const_term == -1 and m.bit_count() == 1:
+            const_term = 0
+            terms.append((1, ("un", "~", expr_m)))
+        else:
+            terms.append((cm, expr_m))
+
+    # Reject overly dense linear combinations (not a genuine simplification)
+    if len(terms) > 5:
+        return None
+    if not terms:
+        return _const_e(const_term & mask)
+
+    # Order positive terms first so `a - b` formats cleanly instead of `(-b) + a`
+    pos_terms = [(coef, ex) for coef, ex in terms if coef > 0]
+    neg_terms = [(-coef, ex) for coef, ex in terms if coef < 0]
+
+    acc: tuple[Any, ...] | None = None
+    for coef, ex in pos_terms:
+        piece = _scale_term(coef, ex)
+        acc = piece if acc is None else ("bin", "+", acc, piece)
+    for coef, ex in neg_terms:
+        piece = _scale_term(coef, ex)
+        acc = ("un", "-", piece) if acc is None else ("bin", "-", acc, piece)
+
+    assert acc is not None
+    if const_term != 0:
+        if const_term > 0:
+            acc = ("bin", "+", acc, _const_e(const_term))
+        else:
+            acc = ("bin", "-", acc, _const_e(-const_term))
+    return acc
+
+
 def _try_simba_simplify(e: tuple[Any, ...], mba_cnt: list[int], *, bits: int = 64) -> tuple[Any, ...]:
-    """SiMBA-style truth-table linear-MBA recognizer over <= 3 atomic variables (verified on concrete probes)."""
-    if _expr_size(e, limit=25) < 5 or _expr_size(e, limit=65) > 64:
+    """True algebraic SiMBA linear-MBA simplifier via Boolean-lattice Möbius inversion
+    over <= 4 atomic variables modulo 2^bits, verified on full-width concrete probes."""
+    if _expr_size(e, limit=5) < 5 or _expr_size(e, limit=129) > 128:
         return e
     atoms: list[tuple[Any, ...]] = []
-    if not _collect_mba_atoms(e, atoms, max_atoms=3) or not atoms:
+    if not _collect_mba_atoms(e, atoms, max_atoms=4) or not atoms:
         return e
     mask = _MASK32 if bits == 32 else _MASK64
     k = len(atoms)
-    # Build concrete candidate table of simple expressions over atoms
-    cands: list[tuple[Any, ...]] = []
-    if k == 1:
-        a = atoms[0]
-        cands = [_const_e(0), a, ("un", "~", a), ("un", "-", a)]
-    elif k == 2:
-        a, b = atoms
-        cands = [
-            _const_e(0), a, b, ("un", "~", a), ("un", "~", b),
-            ("bin", "+", a, b), ("bin", "-", a, b), ("bin", "-", b, a),
-            ("bin", "^", a, b), ("bin", "&", a, b), ("bin", "|", a, b),
-            ("bin", "&", a, ("un", "~", b)), ("bin", "&", ("un", "~", a), b),
-            ("bin", "^", a, ("un", "~", b)),
-        ]
-    elif k == 3:
-        a, b, c = atoms
-        cands = [
-            _const_e(0), a, b, c,
-            ("bin", "+", a, b), ("bin", "+", a, c), ("bin", "+", b, c),
-            ("bin", "-", a, b), ("bin", "-", b, a), ("bin", "-", a, c), ("bin", "-", c, a), ("bin", "-", b, c), ("bin", "-", c, b),
-            ("bin", "^", a, b), ("bin", "^", a, c), ("bin", "^", b, c),
-            ("bin", "&", a, b), ("bin", "|", a, b),
-            ("bin", "+", ("bin", "+", a, b), c),
-            ("bin", "^", ("bin", "^", a, b), c),
-        ]
+    cur_sz = _expr_size(e)
 
-    # Fast truth-table evaluation on {0,1}^k plus 4 full-width probes
-    test_envs: list[dict[tuple[Any, ...], int]] = []
-    for bits_i in range(1 << k):
-        test_envs.append({atoms[j]: (bits_i >> j) & 1 for j in range(k)})
-    for pr in _SIMBA_PROBES:
-        test_envs.append({atoms[j]: pr[j] & mask for j in range(k)})
-
-    target_vals: list[int] = []
-    for env in test_envs:
+    # Step 1: Evaluate on all 2^k Boolean lattice points {0, 1}^k
+    f_vals: list[int] = []
+    for m in range(1 << k):
+        env = {atoms[j]: (m >> j) & 1 for j in range(k)}
         tv = _eval_mba_concrete(e, env, mask)
         if tv is None:
             return e
-        target_vals.append(tv)
+        f_vals.append(tv)
 
-    cur_sz = _expr_size(e)
-    for cand in cands:
-        if _expr_size(cand) >= cur_sz:
-            continue
-        ok = True
-        for env, tv in zip(test_envs, target_vals):
-            cv = _eval_mba_concrete(cand, env, mask)
-            if cv != tv:
-                ok = False
-                break
-        if ok:
-            mba_cnt[0] += 1
-            return cand
-    # Also check constant-offset linear equivalence: e == cand + const
-    for cand in cands[:12]:
-        if _expr_size(cand) + 2 >= cur_sz:
-            continue
-        c0 = _eval_mba_concrete(cand, test_envs[0], mask)
-        if c0 is None:
-            continue
-        delta = (target_vals[0] - c0) & mask
-        if delta == 0:
-            continue
-        if all(((_eval_mba_concrete(cand, env, mask) or 0) + delta) & mask == tv for env, tv in zip(test_envs, target_vals)):
-            mba_cnt[0] += 1
-            return ("bin", "+", cand, _const_e(delta)) if cand != _const_e(0) else _const_e(delta)
-    return e
+    # Step 2: Fast Möbius inversion over Z / 2^bits Z to recover exact conjunction basis coefficients
+    coeffs = list(f_vals)
+    for bit in range(k):
+        step = 1 << bit
+        for m in range(1 << k):
+            if m & step:
+                coeffs[m] = (coeffs[m] - coeffs[m ^ step]) & mask
+
+    cand = _build_simba_candidate(coeffs, atoms, mask)
+    if cand is None or _expr_size(cand) >= cur_sz:
+        return e
+
+    # Step 3: Verify exact equivalence on full-width 64-bit / 32-bit concrete probes
+    for pr in _SIMBA_PROBES:
+        env = {atoms[j]: pr[j] & mask for j in range(k)}
+        ev_orig = _eval_mba_concrete(e, env, mask)
+        ev_cand = _eval_mba_concrete(cand, env, mask)
+        if ev_orig is None or ev_cand is None or ev_orig != ev_cand:
+            return e
+
+    mba_cnt[0] += 1
+    return cand
 
 
 def _bin_e(op: str, a: tuple[Any, ...], b: tuple[Any, ...], mba_cnt: list[int]) -> tuple[Any, ...]:
