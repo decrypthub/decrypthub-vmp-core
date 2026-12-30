@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac as _hmac
 import re
 import struct
 import zlib
@@ -17,6 +18,10 @@ except ImportError:  # pragma: no cover
     _XREGS = []
 
 from .aes_scanner import (
+    _AES_RCON,
+    _AES_SBOX,
+    _rotword,
+    _subword,
     scan_buffer_aes128_schedules,
     scan_buffer_aes256_schedules,
     scan_buffer_crypto_schedules,
@@ -46,6 +51,137 @@ def _align_down(v: int, a: int = _PAGE) -> int:
 
 def _align_up(v: int, a: int = _PAGE) -> int:
     return (v + a - 1) & ~(a - 1)
+
+
+_AES_INV_SBOX = bytes(
+    next(i for i in range(256) if _AES_SBOX[i] == v) for v in range(256)
+)
+
+
+def _xtime(a: int) -> int:
+    return ((a << 1) ^ 0x1B) & 0xFF if (a & 0x80) else ((a << 1) & 0xFF)
+
+
+def _gmul(a: int, b: int) -> int:
+    p = 0
+    for _ in range(8):
+        if b & 1:
+            p ^= a
+        a = _xtime(a)
+        b >>= 1
+    return p
+
+
+def _aes_expand_key(key: bytes) -> list[bytes]:
+    nk = len(key) // 4
+    nr = {4: 10, 6: 12, 8: 14}.get(nk)
+    if nr is None:
+        raise ValueError(f"Unsupported AES key length: {len(key)}")
+    w = list(struct.unpack(f">{nk}I", key))
+    total = 4 * (nr + 1)
+    for i in range(nk, total):
+        temp = w[i - 1]
+        if i % nk == 0:
+            temp = _subword(_rotword(temp)) ^ _AES_RCON[i // nk - 1]
+        elif nk > 6 and i % nk == 4:
+            temp = _subword(temp)
+        w.append((w[i - nk] ^ temp) & 0xFFFFFFFF)
+    return [struct.pack(">4I", *w[r * 4:r * 4 + 4]) for r in range(nr + 1)]
+
+
+def _aes_encrypt_block(block: bytes, rks: list[bytes]) -> bytes:
+    s = bytearray(b ^ k for b, k in zip(block, rks[0]))
+    nr = len(rks) - 1
+    for r in range(1, nr + 1):
+        for i in range(16):
+            s[i] = _AES_SBOX[s[i]]
+        # ShiftRows (column-major state)
+        s[1], s[5], s[9], s[13] = s[5], s[9], s[13], s[1]
+        s[2], s[6], s[10], s[14] = s[10], s[14], s[2], s[6]
+        s[3], s[7], s[11], s[15] = s[15], s[3], s[7], s[11]
+        if r < nr:
+            for c in range(0, 16, 4):
+                a0, a1, a2, a3 = s[c], s[c + 1], s[c + 2], s[c + 3]
+                t = a0 ^ a1 ^ a2 ^ a3
+                s[c] ^= t ^ _xtime(a0 ^ a1)
+                s[c + 1] ^= t ^ _xtime(a1 ^ a2)
+                s[c + 2] ^= t ^ _xtime(a2 ^ a3)
+                s[c + 3] ^= t ^ _xtime(a3 ^ a0)
+        rk = rks[r]
+        for i in range(16):
+            s[i] ^= rk[i]
+    return bytes(s)
+
+
+def _aes_decrypt_block(block: bytes, rks: list[bytes]) -> bytes:
+    nr = len(rks) - 1
+    s = bytearray(b ^ k for b, k in zip(block, rks[nr]))
+    for r in range(nr - 1, -1, -1):
+        # InvShiftRows
+        s[1], s[5], s[9], s[13] = s[13], s[1], s[5], s[9]
+        s[2], s[6], s[10], s[14] = s[10], s[14], s[2], s[6]
+        s[3], s[7], s[11], s[15] = s[7], s[11], s[15], s[3]
+        for i in range(16):
+            s[i] = _AES_INV_SBOX[s[i]]
+        rk = rks[r]
+        for i in range(16):
+            s[i] ^= rk[i]
+        if r > 0:
+            for c in range(0, 16, 4):
+                a0, a1, a2, a3 = s[c], s[c + 1], s[c + 2], s[c + 3]
+                s[c] = _gmul(a0, 14) ^ _gmul(a1, 11) ^ _gmul(a2, 13) ^ _gmul(a3, 9)
+                s[c + 1] = _gmul(a0, 9) ^ _gmul(a1, 14) ^ _gmul(a2, 11) ^ _gmul(a3, 13)
+                s[c + 2] = _gmul(a0, 13) ^ _gmul(a1, 9) ^ _gmul(a2, 14) ^ _gmul(a3, 11)
+                s[c + 3] = _gmul(a0, 11) ^ _gmul(a1, 13) ^ _gmul(a2, 9) ^ _gmul(a3, 14)
+    return bytes(s)
+
+
+def _aes_crypt_pure(
+    data: bytes,
+    key: bytes,
+    iv: bytes,
+    *,
+    decrypt: bool,
+    ecb: bool,
+    pkcs7: bool,
+) -> bytes | None:
+    rks = _aes_expand_key(key)
+    iv_b = (iv[:16] if iv else b"\x00" * 16).ljust(16, b"\x00")
+    if not decrypt:
+        if pkcs7:
+            pad = 16 - (len(data) % 16)
+            buf = data + bytes([pad]) * pad
+        else:
+            if len(data) % 16 != 0:
+                return None
+            buf = data
+        out = bytearray()
+        prev = iv_b
+        for i in range(0, len(buf), 16):
+            blk = buf[i:i + 16]
+            if not ecb:
+                blk = bytes(a ^ b for a, b in zip(blk, prev))
+            enc = _aes_encrypt_block(blk, rks)
+            out.extend(enc)
+            prev = enc
+        return bytes(out)
+    if len(data) % 16 != 0 or (pkcs7 and len(data) == 0):
+        return None
+    out = bytearray()
+    prev = iv_b
+    for i in range(0, len(data), 16):
+        blk = data[i:i + 16]
+        dec = _aes_decrypt_block(blk, rks)
+        if not ecb:
+            dec = bytes(a ^ b for a, b in zip(dec, prev))
+        out.extend(dec)
+        prev = blk
+    if pkcs7:
+        pad = out[-1]
+        if pad < 1 or pad > 16 or any(b != pad for b in out[-pad:]):
+            return None
+        return bytes(out[:-pad])
+    return bytes(out)
 
 
 class PosixStubsMixin:
@@ -363,6 +499,20 @@ class PosixStubsMixin:
             return True
         self._replay_stats["missed"] += 1
         return False
+
+    def _scan_ephemeral_aes(self, addr: int, size: int, source: str) -> None:
+        try:
+            raw = bytes(self.uc.mem_read(addr, min(int(size), 65536)))
+            for h in scan_buffer_crypto_schedules(raw, addr, scan_unaligned=True):
+                if h["keyHex"] not in self._seen_keys:
+                    self._seen_keys.add(h["keyHex"])
+                    self.aes_schedules_captured.append({
+                        **h,
+                        "region": self._classify_addr_region(int(h["addr"], 16)),
+                        "source": source,
+                    })
+        except (UcError, ValueError):
+            pass
 
     def _snapshot_ephemeral(self, addr: int, size: int, kind: str) -> None:
         """Preserve decrypted-then-unmapped/freed heap buffers (e.g. L3 anonymous mmap VM bytecode)."""
@@ -1119,6 +1269,217 @@ class PosixStubsMixin:
             })
             uc.reg_write(A.UC_ARM64_REG_X0, 0)
 
+        def s_dispatch_once() -> None:
+            pred = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            blk = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            if pred >= 0x10000 and pred not in self._pthread_once_done and blk >= 0x10000:
+                self._pthread_once_done.add(pred)
+                try:
+                    invoke_fn = struct.unpack("<Q", bytes(uc.mem_read(blk + 16, 8)))[0]
+                    uc.mem_write(pred, struct.pack("<q", -1))
+                    if invoke_fn >= 0x10000:
+                        saved_lr = uc.reg_read(A.UC_ARM64_REG_LR)
+                        saved_x0 = uc.reg_read(A.UC_ARM64_REG_X0)
+                        uc.reg_write(A.UC_ARM64_REG_X0, blk)
+                        uc.reg_write(A.UC_ARM64_REG_LR, _SENTINEL)
+                        uc.emu_start(invoke_fn, _SENTINEL, count=2_000_000)
+                        uc.reg_write(A.UC_ARM64_REG_X0, saved_x0)
+                        uc.reg_write(A.UC_ARM64_REG_LR, saved_lr)
+                except Exception:
+                    pass
+            uc.reg_write(A.UC_ARM64_REG_X0, 0)
+
+        def s_dispatch_once_f() -> None:
+            pred = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            ctx = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            fn_va = int(uc.reg_read(A.UC_ARM64_REG_X2))
+            if pred >= 0x10000 and pred not in self._pthread_once_done and fn_va >= 0x10000:
+                self._pthread_once_done.add(pred)
+                try:
+                    uc.mem_write(pred, struct.pack("<q", -1))
+                    saved_lr = uc.reg_read(A.UC_ARM64_REG_LR)
+                    uc.reg_write(A.UC_ARM64_REG_X0, ctx)
+                    uc.reg_write(A.UC_ARM64_REG_LR, _SENTINEL)
+                    uc.emu_start(fn_va, _SENTINEL, count=2_000_000)
+                    uc.reg_write(A.UC_ARM64_REG_LR, saved_lr)
+                except Exception:
+                    pass
+            uc.reg_write(A.UC_ARM64_REG_X0, 0)
+
+        def _make_hash_stub(algo_name: str, digest_sz: int) -> Callable[[], None]:
+            def _fn() -> None:
+                src = int(uc.reg_read(A.UC_ARM64_REG_X0))
+                n = int(uc.reg_read(A.UC_ARM64_REG_X1))
+                md_ptr = int(uc.reg_read(A.UC_ARM64_REG_X2))
+                data = bytes(uc.mem_read(src, n)) if (src >= 0x10000 and n > 0) else b""
+                digest = hashlib.new(algo_name, data).digest()
+                if md_ptr < 0x10000:
+                    md_ptr = self.malloc(digest_sz)
+                uc.mem_write(md_ptr, digest)
+                uc.reg_write(A.UC_ARM64_REG_X0, md_ptr)
+            return _fn
+
+        def s_cchmac() -> None:
+            alg = int(uc.reg_read(A.UC_ARM64_REG_X0)) & 0xFFFFFFFF
+            key_p = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            key_len = int(uc.reg_read(A.UC_ARM64_REG_X2))
+            data_p = int(uc.reg_read(A.UC_ARM64_REG_X3))
+            data_len = int(uc.reg_read(A.UC_ARM64_REG_X4))
+            out_p = int(uc.reg_read(A.UC_ARM64_REG_X5))
+            alg_map = {0: "sha1", 1: "md5", 2: "sha256", 3: "sha384", 4: "sha512", 5: "sha224"}
+            hname = alg_map.get(alg, "sha256")
+            k_bytes = bytes(uc.mem_read(key_p, min(key_len, 4096))) if (key_p >= 0x10000 and key_len > 0) else b""
+            d_bytes = bytes(uc.mem_read(data_p, min(data_len, 1048576))) if (data_p >= 0x10000 and data_len > 0) else b""
+            mac = _hmac.new(k_bytes, d_bytes, hname).digest()
+            if out_p >= 0x10000:
+                uc.mem_write(out_p, mac)
+            self.stub_calls.append({"name": "CCHmac", "algo": hname, "keyHex": k_bytes.hex(), "dataLen": len(d_bytes)})
+            uc.reg_write(A.UC_ARM64_REG_X0, 0)
+
+        def s_openssl_hmac() -> None:
+            evp = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            key_p = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            key_len = _s32(uc.reg_read(A.UC_ARM64_REG_X2))
+            data_p = int(uc.reg_read(A.UC_ARM64_REG_X3))
+            data_len = int(uc.reg_read(A.UC_ARM64_REG_X4))
+            md_p = int(uc.reg_read(A.UC_ARM64_REG_X5))
+            md_len_p = int(uc.reg_read(A.UC_ARM64_REG_X6))
+            hname = {0x501: "sha1", 0x502: "md5", 0x503: "sha256", 0x504: "sha512"}.get(evp, "sha256")
+            k_bytes = bytes(uc.mem_read(key_p, min(max(0, key_len), 4096))) if (key_p >= 0x10000 and key_len > 0) else b""
+            d_bytes = bytes(uc.mem_read(data_p, min(data_len, 1048576))) if (data_p >= 0x10000 and data_len > 0) else b""
+            mac = _hmac.new(k_bytes, d_bytes, hname).digest()
+            if md_p < 0x10000:
+                md_p = self.malloc(len(mac))
+            uc.mem_write(md_p, mac)
+            if md_len_p >= 0x10000:
+                uc.mem_write(md_len_p, struct.pack("<I", len(mac)))
+            self.stub_calls.append({"name": "HMAC", "algo": hname, "keyHex": k_bytes.hex(), "dataLen": len(d_bytes)})
+            uc.reg_write(A.UC_ARM64_REG_X0, md_p)
+
+        def s_cccrypt() -> None:
+            op = int(uc.reg_read(A.UC_ARM64_REG_X0)) & 0xFFFFFFFF
+            alg = int(uc.reg_read(A.UC_ARM64_REG_X1)) & 0xFFFFFFFF
+            opts = int(uc.reg_read(A.UC_ARM64_REG_X2)) & 0xFFFFFFFF
+            key_p = int(uc.reg_read(A.UC_ARM64_REG_X3))
+            key_len = int(uc.reg_read(A.UC_ARM64_REG_X4))
+            iv_p = int(uc.reg_read(A.UC_ARM64_REG_X5))
+            in_p = int(uc.reg_read(A.UC_ARM64_REG_X6))
+            in_len = int(uc.reg_read(A.UC_ARM64_REG_X7))
+            sp_now = int(uc.reg_read(A.UC_ARM64_REG_SP))
+            try:
+                out_p, out_avail, out_moved_p = struct.unpack("<QQQ", bytes(uc.mem_read(sp_now, 24)))
+            except Exception:
+                uc.reg_write(A.UC_ARM64_REG_X0, (-4300) & 0xFFFFFFFF)
+                return
+            if alg != 0 or key_len not in (16, 24, 32) or key_p < 0x10000:
+                uc.reg_write(A.UC_ARM64_REG_X0, (-4300) & 0xFFFFFFFF)  # kCCParamError
+                return
+            k_bytes = bytes(uc.mem_read(key_p, key_len))
+            iv_bytes = bytes(uc.mem_read(iv_p, 16)) if iv_p >= 0x10000 else (b"\x00" * 16)
+            d_bytes = bytes(uc.mem_read(in_p, min(in_len, 1048576))) if (in_p >= 0x10000 and in_len > 0) else b""
+            res_b = _aes_crypt_pure(
+                d_bytes,
+                k_bytes,
+                iv_bytes,
+                decrypt=(op == 1),
+                ecb=bool(opts & 2),
+                pkcs7=bool(opts & 1),
+            )
+            if res_b is None:
+                uc.reg_write(A.UC_ARM64_REG_X0, (-4304) & 0xFFFFFFFF)  # kCCDecodeError
+                return
+            if out_moved_p >= 0x10000:
+                uc.mem_write(out_moved_p, struct.pack("<Q", len(res_b)))
+            if len(res_b) > out_avail or out_p < 0x10000:
+                uc.reg_write(A.UC_ARM64_REG_X0, (-4301) & 0xFFFFFFFF)  # kCCBufferTooSmall
+                return
+            uc.mem_write(out_p, res_b)
+            # Record key directly so key extraction never misses CommonCrypto calls
+            if k_bytes.hex() not in self._seen_keys:
+                self._seen_keys.add(k_bytes.hex())
+                self.aes_schedules_captured.append({
+                    "algo": "AES",
+                    "keyBits": key_len * 8,
+                    "keyHex": k_bytes.hex(),
+                    "ivHex": iv_bytes.hex(),
+                    "addr": hex(key_p),
+                    "region": self._classify_addr_region(key_p),
+                    "source": "CCCrypt-stub",
+                })
+            self.stub_calls.append({
+                "name": "CCCrypt",
+                "op": "decrypt" if op == 1 else "encrypt",
+                "mode": "ECB" if (opts & 2) else "CBC",
+                "pkcs7": bool(opts & 1),
+                "keyHex": k_bytes.hex(),
+                "ivHex": iv_bytes.hex(),
+                "inLen": len(d_bytes),
+                "outLen": len(res_b),
+            })
+            uc.reg_write(A.UC_ARM64_REG_X0, 0)
+
+        def s_sec_random_copy_bytes() -> None:
+            cnt = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            dst = int(uc.reg_read(A.UC_ARM64_REG_X2))
+            if dst >= 0x10000 and 0 < cnt <= 65536:
+                uc.mem_write(dst, bytes((i * 37 + 11) & 0xFF for i in range(cnt)))
+            uc.reg_write(A.UC_ARM64_REG_X0, 0)
+
+        def s_bzero() -> None:
+            dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            n = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            if dst >= 0x10000 and 0 < n <= 4 * 1024 * 1024:
+                if n >= 64:
+                    self._scan_ephemeral_aes(dst, n, "pre-bzero")
+                self._snapshot_ephemeral(dst, n, "pre-bzero")
+                self._zero_mem_chunked(dst, n)
+            uc.reg_write(A.UC_ARM64_REG_X0, 0)
+
+        def s_memset_s() -> None:
+            dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            dstmax = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            val = int(uc.reg_read(A.UC_ARM64_REG_X2)) & 0xFF
+            n = min(int(uc.reg_read(A.UC_ARM64_REG_X3)), dstmax)
+            if dst >= 0x10000 and 0 < n <= 4 * 1024 * 1024:
+                if val == 0 and n >= 64:
+                    self._scan_ephemeral_aes(dst, n, "pre-memset_s")
+                    self._snapshot_ephemeral(dst, n, "pre-memset_s")
+                uc.mem_write(dst, bytes([val]) * n)
+            uc.reg_write(A.UC_ARM64_REG_X0, 0)
+
+        def s_strnlen() -> None:
+            p = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            maxlen = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            uc.reg_write(A.UC_ARM64_REG_X0, len(self.read_cstr(p, max_len=maxlen)))
+
+        def s_strlcpy() -> None:
+            dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            src = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            sz = int(uc.reg_read(A.UC_ARM64_REG_X2))
+            s = self.read_cstr(src)
+            if dst >= 0x10000 and sz > 0:
+                cp = s[:sz - 1]
+                uc.mem_write(dst, cp + b"\x00")
+            uc.reg_write(A.UC_ARM64_REG_X0, len(s))
+
+        def s_dlopen() -> None:
+            path_p = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            pname = self.read_cstr(path_p, 256).decode("utf-8", "replace") if path_p >= 0x10000 else "<self>"
+            self.stub_calls.append({"name": "dlopen", "path": pname})
+            uc.reg_write(A.UC_ARM64_REG_X0, 0xD100_0001)
+
+        def s_dlsym() -> None:
+            sym_p = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            sname = self.read_cstr(sym_p, 256).decode("utf-8", "replace") if sym_p >= 0x10000 else ""
+            addr = 0
+            if sname:
+                try:
+                    addr = self.resolve_symbol(sname)
+                except KeyError:
+                    addr = self._get_or_create_stub(sname)
+            self.stub_calls.append({"name": "dlsym", "symbol": sname, "resolved": hex(addr)})
+            uc.reg_write(A.UC_ARM64_REG_X0, addr)
+
         for name, fn in [
             ("malloc", s_malloc),
             ("calloc", s_calloc),
@@ -1157,8 +1518,30 @@ class PosixStubsMixin:
             ("RAND_bytes", s_rand_bytes),
             ("SHA256", s_sha256),
             ("CC_SHA256", s_sha256),
+            ("SHA1", _make_hash_stub("sha1", 20)),
+            ("CC_SHA1", _make_hash_stub("sha1", 20)),
+            ("SHA512", _make_hash_stub("sha512", 64)),
+            ("CC_SHA512", _make_hash_stub("sha512", 64)),
             ("MD5", s_md5),
             ("CC_MD5", s_md5),
+            ("CCHmac", s_cchmac),
+            ("HMAC", s_openssl_hmac),
+            ("EVP_sha1", lambda: uc.reg_write(A.UC_ARM64_REG_X0, 0x501)),
+            ("EVP_md5", lambda: uc.reg_write(A.UC_ARM64_REG_X0, 0x502)),
+            ("EVP_sha256", lambda: uc.reg_write(A.UC_ARM64_REG_X0, 0x503)),
+            ("EVP_sha512", lambda: uc.reg_write(A.UC_ARM64_REG_X0, 0x504)),
+            ("CCCrypt", s_cccrypt),
+            ("SecRandomCopyBytes", s_sec_random_copy_bytes),
+            ("bzero", s_bzero),
+            ("explicit_bzero", s_bzero),
+            ("memset_s", s_memset_s),
+            ("strnlen", s_strnlen),
+            ("strlcpy", s_strlcpy),
+            ("dlopen", s_dlopen),
+            ("dlsym", s_dlsym),
+            ("dlclose", lambda: uc.reg_write(A.UC_ARM64_REG_X0, 0)),
+            ("dispatch_once", s_dispatch_once),
+            ("dispatch_once_f", s_dispatch_once_f),
             ("crc32", s_crc32),
             ("adler32", s_adler32),
             ("compress2", s_compress2),

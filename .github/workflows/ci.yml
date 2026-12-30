@@ -43,6 +43,8 @@ jobs:
           assert v == pkg.__version__, f"{v} != {pkg.__version__}"
           print("VERSION_OK:", v)
           PY
+      - name: Verify documentation parity and links
+        run: python scripts/check_docs.py
       - name: Run unit and audit regression tests
         run: python -m pytest -p no:faulthandler -v
       - name: Build sdist/wheel and validate distribution metadata

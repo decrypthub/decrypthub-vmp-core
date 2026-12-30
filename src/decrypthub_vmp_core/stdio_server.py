@@ -38,9 +38,10 @@ def handle_mcp_request(msg: Any) -> dict[str, Any] | None:
                     "Workflow: (1) vmp_analyze_binary to triage symbols, x30 dispatchers, br xN VMs, syscalls, "
                     "white-box LUTs; (2) vmp_disasm (modes: disasm/bytes/symbols/strings) to read ARM64 code, "
                     "relocated .data.rel.ro jump tables, and strings; (3) PREFER fast iterative dynamic probes "
-                    "with vmp_emu_run (hook_pcs breakpoints + pointer deref to dump decrypted VM bytecode, "
-                    "intermediate hashes, and host-bridge calls), vmp_emu_dispatch (opcode->handler map + "
-                    "handlerDisasm), vmp_emu_diff, and vmp_probe_crypto over long mental execution of assembly; "
+                    "with vmp_emu_run (run_init_arrays/run_jni_onload + hook_pcs breakpoints + pointer deref to dump "
+                    "decrypted VM bytecode, intermediate hashes, and host-bridge calls), vmp_emu_dispatch (mode='dispatch' for "
+                    "opcode->handler map + handlerDisasm, or mode='deflatten' for OLLVM CFF micro-emulation CFG recovery), "
+                    "vmp_emu_diff, and vmp_probe_crypto (pipelineStages + modified Base64/S-Box/IV tables) over long mental execution of assembly; "
                     "(4) vmp_analyze_trace (vmp/slice/diff) to fold traces; "
                     "(5) write candidate Python script and verify 100% parity with vmp_verify_oracle."
                 ),

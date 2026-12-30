@@ -32,7 +32,7 @@ from decrypthub_vmp_core.vm_handler_lifter import _disasm_dispatcher_prelude, _l
 
 
 def test_version_and_ios_pid_and_16_args_schema() -> None:
-    assert __version__ == "0.2.0"
+    assert tuple(int(p) for p in __version__.split(".")[:2]) >= (0, 2)
     ios = {t["name"]: t for t in vmp_tool_definitions(platform="ios")}
     assert "pid" in ios["vmp_snapshot_for_emu"]["inputSchema"]["properties"]
     assert "pid" in ios["vmp_emu_run"]["inputSchema"]["properties"]

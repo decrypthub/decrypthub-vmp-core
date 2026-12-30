@@ -1,0 +1,83 @@
+# Changelog
+
+All notable changes to `decrypthub-vmp-core` are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+---
+
+## [0.3.0] — 2026-12-30
+
+### Added
+- **Zero-full-trace dataflow stage locator & modified crypto table differ (`stage_profiler.py`)**:
+  - `probe_pipeline_stages()`: Lightweight differential `UC_HOOK_MEM_WRITE` clustering (zero instruction disassembly overhead) segments obfuscated functions into chronological intermediate stages (e.g., assembled plaintext → hash/cipher core → custom encoding) with exact writer file VAs, affected input labels, entropy, and printable previews.
+  - `detect_modified_crypto_tables()`: Scans static binary sections and live emulator memory for modified Base64 alphabets, modified AES S-Boxes / custom 256-byte permutations, and standard/partially-modified MD5, SHA-1, SHA-256, and SM3 IVs.
+  - Wired into `vmp_probe_crypto` (`probe_stages`, `detect_modified_tables`, `run_init_arrays`, `run_jni_onload`).
+- **Hybrid micro-emulation OLLVM CFF deflattener (`cff_deflatten.py` + `vmp_emu_dispatch(mode="deflatten")`)**:
+  - `deflatten_cff_function()` combines static dispatcher/switch-spine carving with Unicorn force-branch micro-emulation over ARM64 `csel`/`csinc`/`csinv`/`csneg` and conditional branches (`b.<cond>`, `cbz`/`cbnz`, `tbz`/`tbnz`), collapses opaque predicates (BCF), outputs clean real-block CFGs and linearized disassembly, and optionally generates `apply_deflatten_ida.py`.
+  - Exposed via `vmp_emu_dispatch(mode="deflatten")` so the shared 9-tool MCP surface remains 100% drop-in compatible with existing ADH and IDH releases.
+- **Offline initialization bootstrap & companion binaries (`binary_loader.py`, `emu_jni.py`, `emu_stubs.py`, `emu_workbench.py`)**:
+  - Reconciles ELF `.init_array` entries against `RELA`/`APS2`/`RELR` relocations and parses modern iOS 16+ Mach-O `__init_offsets` (`S_INIT_FUNC_OFFSETS = 0x16`).
+  - Added `Arm64EmuWorkbench.run_init_arrays()`, `run_jni_onload()` (capturing `RegisterNatives` bindings and allowing `resolve_symbol()` by registered Java method name), `load_extra_image()` (re-binding matching main GOT imports), and `setup_java_vm()`.
+  - Added high-frequency offline stubs: `dispatch_once` / `dispatch_once_f`, pure-Python `CCCrypt` (AES-128/192/256 ECB/CBC + PKCS7 with automatic key logging), `CCHmac` / OpenSSL `HMAC` (`EVP_sha1`/`md5`/`sha256`/`sha512`), `CC_SHA1`/`SHA1`, `CC_SHA512`/`SHA512`, `SecRandomCopyBytes`, `bzero`/`explicit_bzero`/`memset_s` (with pre-zeroize transient key capture), `strnlen`, `strlcpy`, and `dlopen`/`dlsym`/`dlclose`.
+  - Added `run_init_arrays`, `run_jni_onload`, and `extra_binaries` parameters to `vmp_emu_run`.
+- **True algebraic SiMBA & encrypted/variable-length bytecode devirtualization (`ssa_expr.py`, `vm_devirt.py`)**:
+  - Replaced hardcoded candidate enumeration in `_try_simba_simplify()` with true Boolean-lattice Möbius inversion over up to 4 atomic variables modulo $2^{64}$ / $2^{32}$, simplifying arbitrary-coefficient linear MBA expressions (e.g., `3*(a^b) + 6*(a&b) - 3*a -> 3*b`, `5*(a|b) - 5*(a&b) -> 5*(a^b)`) with full-width concrete probe verification.
+  - Upgraded `vm_devirt.py` to iterate exact per-block `vpcs` (fixing variable-length and negative-stride Virtual Pseudo-C) and to render encrypted/rolling-key bytecode VMs directly from decrypted dispatch registers (`regs_v` + `field_to_reg`) instead of raw encrypted bytes.
+- **Enterprise bilingual documentation & CI verification**:
+  - Full 1:1 English (`README.md`, `docs/en/`) and Simplified Chinese (`README.zh-CN.md`, `docs/zh-CN/`) documentation architecture with automated CI verification (`scripts/check_docs.py`), `CONTRIBUTING.md`, `SECURITY.md`, and GitHub Issue/PR templates.
+- **Commercial-grade real-compiler hardening & E2E verification (`tests/test_commercial_vmp_e2e.py`)**:
+  - Verified against real Android NDK (Clang 17 & Clang 19 `-O2 -Wl,--pack-dyn-relocs=android+relr` stripped ARM64) fixtures plus `libadhvmp_bench_stripped.so`.
+  - Hardened `cff_deflatten.py` for static & dynamic ARM64 jump-table CFF (`adr/ldrb/add/br xN`), LICM-hoisted prologue `csel`s, pre-header switch entries, libc-stub unmapped pointer auto-promotion, and algebraic BCF parity pruning across both Clang-17 (`madd`) and Clang-19 (`mvn + mul`).
+  - Hardened `vm_handler_lifter.py`, `vm_devirt.py`, `trace_analysis.py`, and `emu_workbench.py` for stack-allocated VRF (`mov xK, sp`), rolling-key overfitting guards & decrypted composite prelude substitution (`expr_to_reg`), pipelined direct-threaded variable-length Stack-VMs (`add`/`ldurb` prefetch + narrow 32-bit `vsp` loads + indirect `DUP` + non-truncated variable-length operand bytes), `cset`, `ubfiz`, `adrp`/`adr`, `movk`, `bl` return clobbering, indirect `csel`-to-VPC branches, and static `tbz` BCF dead-block skipping.
+
+---
+
+## [0.2.0] — 2026-12-30
+
+### Added
+- **Mach-O & ELF loader upgrades (`binary_loader.py`)**:
+  - Support for `arm64e` userland `LC_DYLD_CHAINED_FIXUPS` pointer formats `ptr_fmt=9` and `ptr_fmt=12` with PAC bit stripping (`strip_arm64_pac`).
+  - Support for legacy iOS 12–14 `LC_DYLD_INFO_ONLY` rebase/bind streams and `__PAGEZERO` skipping.
+  - Full `PT_DYNAMIC` symbol and relocation parsing for stripped ELF64 binaries (`e_shnum=0`) plus `R_AARCH64_IRELATIVE` handling.
+- **Static & dynamic VMP detection (`binary_vmp.py`, `trace_analysis.py`)**:
+  - Copied-LR `x30` inline jump-table detection (including `sxtw`/`ldrsw`), polymorphic `br x16/x17` dispatcher detection, ARMv8.2 crypto instruction page scanning (`pmull`, `sm4e`, etc.), and runtime-decrypted dynamic heap LUT classification (`dynamic-rw`).
+- **Emulation & stub runtime (`emu_workbench.py`, `emu_stubs.py`, `emu_jni.py`, `emu_bundle.py`)**:
+  - Active opcode probing (`trace_dispatch(..., probe_opcodes=True)`) with automatic injection-site backtracking prior to jump-table lookup.
+  - RWX `mmap` + `mprotect` support with translation-block (TB) cache invalidation on `patch_bytes` and `mprotect`.
+  - C++ runtime stubs (`__cxa_guard_acquire`, `__cxa_guard_release`, `new`/`delete`), expanded `snprintf` formatting, and `TPIDRRO_EL0` initialization.
+  - Overlapping segment difference mapping and full `NZCV` / `Q0..Q31` restoration in `EmuBundle`.
+  - Expanded 232-slot `JNIEnv` stubs (`GlobalRef`, `RegisterNatives`, `GetJavaVM`, `GetPrimitiveArrayCritical`).
+  - Full crash diagnostics (`crashDiagnostics`) preserved alongside partial traces on `UcError`.
+- **Trace slicing, SSA lifting & devirtualization (`trace_slicer.py`, `ssa_expr.py`, `vm_devirt.py`, `vm_handler_lifter.py`)**:
+  - Multi-register NEON `ld1`/`sha256su0`/`usra` taint tracking (`track_simd=True`), `stub_call` taint barriers, and post-PC-divergence memory write tracking in `diff_trace_rows`.
+  - Exact 32-bit `wN` zero-extension semantics before shifts in `lift_trace_slice`, OLLVM `-sub` linear-MBA algebraic simplification, and CSE temporary-variable factoring (`factor_complex_expr_temps`).
+  - Direct-Threaded multi-dispatcher merging (`threaded-multi-dispatcher`), variable-length bytecode Virtual CFG reconstruction without shattering straight-line blocks, and handler lifting through internal opaque predicates.
+- **Expanded cryptographic scanners (`aes_scanner.py`)**:
+  - Added AES-192, SM4 32-round key schedule, and ChaCha20 state matrix scanners, plus unaligned stack/heap scanning (`scan_unaligned=True`) and unified `scan_buffer_crypto_schedules`.
+- **MCP schema enhancements (`mcp_tools.py`)**:
+  - Added `pid` support for iOS Mode-0 out-of-process memory reads on `vmp_snapshot_for_emu` and `vmp_emu_run`.
+  - Expanded `args` capacity up to 16 arguments (AAPCS64 `x0..x7` + stack spills) and added custom `arg_template` support to `vmp_probe_crypto` and `vmp_verify_oracle`.
+  - Honest `ok: false` reporting when all live snapshot memory ranges fail to read.
+- **CI/CD & Packaging**:
+  - Cross-OS GitHub Actions CI matrix (Ubuntu Python 3.10/3.12/3.13 + Windows Python 3.12), automated tag-aligned Release/PyPI workflow, LF `.gitattributes`, and PEP 639 license metadata.
+
+---
+
+## [0.1.1] — 2026-12-30
+
+### Fixed
+- **Android NDK 25–29 packed relocations (`binary_loader.py`, `emu_workbench.py`)**: Added `decode_elf64_relr` (`SHT_RELR` / `DT_RELR`) and `decode_android_rela_aps2` (`SHT_ANDROID_RELA` / `APS2`) with `PT_DYNAMIC` fallback for stripped binaries, eliminating `UC_ERR_FETCH_UNMAPPED` on `.data.rel.ro` jump tables.
+- **Page-safe `read_cstr` (`emu_stubs.py`)**: Changed string reads to chunk along 4 KiB page boundaries so strings near segment tails never cross into unmapped holes (`UC_ERR_READ_UNMAPPED`).
+
+---
+
+## [0.1.0] — 2026-12-29
+
+### Added
+- Initial standalone extraction of the 18-module `decrypthub_vmp_core` package shared by AndroidDecryptHub (ADH) and IOSDecryptHub (IDH).
+- Unified ELF64/Mach-O 64 ARM64 loader, `x30` dispatcher analyzer, SQLite index cache, Unicorn ARM64 workbench (`UC_CPU_ARM64_MAX`), 232-slot `JNIEnv` mixin, POSIX/Bionic/Darwin `svc #0`/`svc #0x80` stubs, transient AES-128/256 capture prior to `free`/`memset`, `adh-tracedb/v6-compat` TraceDB exporter/merger, DAG-safe SSA lifter, Oracle parity verifier, 9 shared `vmp_*` MCP tools with platform schema isolation, and standalone `decrypthub-vmp-mcp` stdio server.
+
+[0.2.0]: https://github.com/decrypthub/decrypthub-vmp-core/releases/tag/v0.2.0
+[0.1.1]: https://github.com/decrypthub/decrypthub-vmp-core/releases/tag/v0.1.1
+[0.1.0]: https://github.com/decrypthub/decrypthub-vmp-core/releases/tag/v0.1.0

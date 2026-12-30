@@ -554,7 +554,7 @@ def profile_vm_architecture(
     dispatchers: dict[str, dict[str, Any]] = {}
     compact_edges: dict[str, dict[str, Any]] = {}
     # Store per-dispatcher event tuples (seq, handlerPc, regs[:29], vpcAddr_int|None, vpcBytesHex|None, vpcPreDelta)
-    disp_events_by_pc: dict[str, list[tuple[int, str, list[int] | None, int | None, str | None, int]]] = {}
+    disp_events_by_pc: dict[str, list[tuple[int, int, str, list[int] | None, int | None, str | None, int]]] = {}
     # For full traces, capture executed instruction mnemonics per handler
     dyn_handler_mnems: dict[str, list[str]] = {}
     dyn_handler_disasm: dict[str, list[str]] = {}
@@ -600,7 +600,8 @@ def profile_vm_architecture(
             return
         bucket = disp_events_by_pc.setdefault(src, [])
         if len(bucket) < 4096:
-            bucket.append((int(row_obj.get("seq", total_rows)), dst, regs_parsed, vpc_addr_i, vpc_bytes, vpc_pre))
+            d_ord = int(row_obj["dispatchIndex"]) if isinstance(row_obj.get("dispatchIndex"), int) else total_rows
+            bucket.append((d_ord, int(row_obj.get("seq", total_rows)), dst, regs_parsed, vpc_addr_i, vpc_bytes, vpc_pre))
 
     for r in _iter_rows(rows_or_path, max_rows=max_rows):
         total_rows += 1
@@ -771,14 +772,14 @@ def profile_vm_architecture(
             threaded_dispatcher_pcs = [d["pc"] for d in group_disps]
             merged_targets: dict[str, int] = {}
             merged_seqs: list[tuple[int, str]] = []
-            merged_raw_events: list[tuple[int, str, list[int] | None, int | None, str | None, int]] = []
+            merged_raw_events: list[tuple[int, int, str, list[int] | None, int | None, str | None, int]] = []
             for d in group_disps:
                 for t_pc, t_cnt in d["_targets"].items():
                     merged_targets[t_pc] = merged_targets.get(t_pc, 0) + t_cnt
                 merged_seqs.extend(d["_seqs"])
                 merged_raw_events.extend(disp_events_by_pc.get(d["pc"]) or ())
             merged_seqs.sort(key=lambda kv: kv[0])
-            merged_raw_events.sort(key=lambda ev: ev[0])
+            merged_raw_events.sort(key=lambda ev: (ev[0], ev[1]))
             primary = {
                 **primary,
                 "kind": "threaded-multi-dispatcher",
@@ -794,9 +795,9 @@ def profile_vm_architecture(
     else:
         primary_events_with_seq = []
 
-    # Strip leading `seq` into the 5-tuple expected by downstream CFG/format helpers
+    # Strip leading `(ord, seq)` into the 5-tuple expected by downstream CFG/format helpers
     primary_events = [
-        (ev[1], ev[2], ev[3], ev[4], ev[5])
+        (ev[2], ev[3], ev[4], ev[5], ev[6])
         for ev in primary_events_with_seq
     ] if primary_events_with_seq else None
 
@@ -1000,14 +1001,28 @@ def profile_vm_architecture(
             top_vpc_reg,
         )
 
+        # In pipelined variable-length direct-threaded VMs (e.g. Stack-VMs where each handler advances
+        # VPC by its own instruction length and prefetches the next 1-byte opcode), the primary `br`
+        # prelude belongs to ONE handler (with its own operand length) rather than a shared fixed prelude.
+        # Use the dominant observed `vpcPreDelta` across events as the handler-entry VPC offset instead!
+        effective_handler_vpc_delta = prelude_vpc_delta
+        effective_decoded_fields = prelude_decoded_fields
+        if virtual_cfg and virtual_cfg.get("variableLength") and primary.get("kind") == "threaded-multi-dispatcher":
+            pre_d_counts = Counter(ev[4] for ev in (primary_events or ()) if ev[4] > 0)
+            if pre_d_counts:
+                effective_handler_vpc_delta = pre_d_counts.most_common(1)[0][0]
+            else:
+                effective_handler_vpc_delta = 0
+            effective_decoded_fields = {}
+
         for h_idx, (h_pc, hits, disasm_lines, mnems) in enumerate(raw_handler_disasms):
             sem_kind, dom_mnems, op_hint = _classify_handler_semantics(mnems)
             dyn_info = handler_reg_deltas.get(h_pc) or {}
             lifted = _lift_vm_handler_body(
                 disasm_lines,
                 vpc_reg=top_vpc_reg,
-                vpc_delta=prelude_vpc_delta,
-                decoded_fields=prelude_decoded_fields,
+                vpc_delta=effective_handler_vpc_delta,
+                decoded_fields=effective_decoded_fields,
                 vm_ctx_regs=vm_ctx_reg_set,
                 stride_bytes=top_vpc_stride or 16,
                 vrf_base_reg=detected_vrf_reg,
@@ -1075,6 +1090,7 @@ def profile_vm_architecture(
             detected_vrf_shift=detected_vrf_shift,
             detected_vsp_reg=detected_vsp_reg,
             detected_vsp_elem_bytes=detected_vsp_elem_bytes,
+            vm_ctx_regs=vm_ctx_reg_set,
         )
 
         # Compact run-length macro-stream preview

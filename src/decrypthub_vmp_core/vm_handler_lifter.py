@@ -519,14 +519,77 @@ def _infer_lifted_op_hint(effects: list[dict[str, Any]], is_backedge: bool) -> t
     return None, None
 
 
+def _is_always_even_expr(e: tuple[Any, ...], depth: int = 0) -> bool:
+    """Return True if an integer AST expression is provably always even (bit 0 == 0).
+
+    Detects classic OLLVM Bogus Control Flow (BCF) invariants such as `x * (x + 1)`,
+    `x * (x - 1)`, `x + x * x` (`madd w, x, x, x`), `x << k (k >= 1)`, and `2 * y`.
+    """
+    if depth > 6 or not e:
+        return False
+    tag = e[0]
+    if tag == "const":
+        return (int(e[1]) & 1) == 0
+    if tag == "bin":
+        op, l, r = e[1], e[2], e[3]
+        if op == "<<":
+            return r[0] == "const" and int(r[1]) >= 1
+        if op == "&":
+            return _is_always_even_expr(l, depth + 1) or _is_always_even_expr(r, depth + 1)
+        if op in {"+", "-", "^"}:
+            if _is_always_even_expr(l, depth + 1) and _is_always_even_expr(r, depth + 1):
+                return True
+            if l == r:
+                return True
+            # x + (x * x) or (x * x) + x  ===  x * (x + 1)  (always even!)
+            if op in {"+", "-"}:
+                if r[0] == "bin" and r[1] == "*" and r[2] == l and r[3] == l:
+                    return True
+                if l[0] == "bin" and l[1] == "*" and l[2] == r and l[3] == r:
+                    return True
+        if op == "*":
+            if _is_always_even_expr(l, depth + 1) or _is_always_even_expr(r, depth + 1):
+                return True
+            # x * (x +- odd), x * (~x), x * (x ^ odd)
+            for a, b in ((l, r), (r, l)):
+                if b[0] == "un" and b[1] == "~" and b[2] == a:
+                    return True
+                if b[0] == "bin" and b[1] in {"+", "-", "^"}:
+                    if (b[2] == a and b[3][0] == "const" and (int(b[3][1]) & 1) == 1) or (
+                        b[1] in {"+", "^"} and b[3] == a and b[2][0] == "const" and (int(b[2][1]) & 1) == 1
+                    ):
+                        return True
+    return False
+
+
 def _vm_expr_subst_from_regs(
     e: tuple[Any, ...],
     regs_v: list[int],
     field_to_reg: dict[tuple[int, int, int, int | None], int],
     mba_cnt: list[int],
+    *,
+    subst_operand_regs: bool = False,
+    protected_regs: set[str] | None = None,
+    expr_to_reg: dict[tuple[Any, ...], int] | None = None,
 ) -> tuple[Any, ...]:
+    if expr_to_reg and e in expr_to_reg:
+        ri_ex = expr_to_reg[e]
+        if 0 <= ri_ex < len(regs_v):
+            return _const_e(regs_v[ri_ex])
     tag = e[0]
-    if tag in {"const", "sym", "vstack"}:
+    if tag in {"const", "vstack"}:
+        return e
+    if tag == "sym":
+        name = str(e[1])
+        if (
+            subst_operand_regs
+            and name.startswith("x")
+            and name[1:].isdigit()
+            and (protected_regs is None or name not in protected_regs)
+        ):
+            ri = int(name[1:])
+            if 0 <= ri < len(regs_v) and regs_v[ri] <= 0xFFFF:
+                return _const_e(regs_v[ri])
         return e
     if tag == "field":
         w, off, lsb, mask = e[1], e[2], e[3], e[4]
@@ -542,16 +605,16 @@ def _vm_expr_subst_from_regs(
             return _const_e((regs_v[ri_word] >> lsb) & eff_mask)
         return e
     if tag == "vr":
-        return ("vr", _vm_expr_subst_from_regs(e[1], regs_v, field_to_reg, mba_cnt))
+        return ("vr", _vm_expr_subst_from_regs(e[1], regs_v, field_to_reg, mba_cnt, subst_operand_regs=subst_operand_regs, protected_regs=protected_regs, expr_to_reg=expr_to_reg))
     if tag == "mem":
-        return ("mem", e[1], _vm_expr_subst_from_regs(e[2], regs_v, field_to_reg, mba_cnt))
+        return ("mem", e[1], _vm_expr_subst_from_regs(e[2], regs_v, field_to_reg, mba_cnt, subst_operand_regs=subst_operand_regs, protected_regs=protected_regs, expr_to_reg=expr_to_reg))
     if tag == "un":
-        return _un_e(e[1], _vm_expr_subst_from_regs(e[2], regs_v, field_to_reg, mba_cnt), mba_cnt)
+        return _un_e(e[1], _vm_expr_subst_from_regs(e[2], regs_v, field_to_reg, mba_cnt, subst_operand_regs=subst_operand_regs, protected_regs=protected_regs, expr_to_reg=expr_to_reg), mba_cnt)
     if tag == "bin":
         return _bin_e(
             e[1],
-            _vm_expr_subst_from_regs(e[2], regs_v, field_to_reg, mba_cnt),
-            _vm_expr_subst_from_regs(e[3], regs_v, field_to_reg, mba_cnt),
+            _vm_expr_subst_from_regs(e[2], regs_v, field_to_reg, mba_cnt, subst_operand_regs=subst_operand_regs, protected_regs=protected_regs, expr_to_reg=expr_to_reg),
+            _vm_expr_subst_from_regs(e[3], regs_v, field_to_reg, mba_cnt, subst_operand_regs=subst_operand_regs, protected_regs=protected_regs, expr_to_reg=expr_to_reg),
             mba_cnt,
         )
     return e
@@ -566,15 +629,26 @@ def _render_lifted_effect(
     branch_target_bid: str | None = None,
     decompose_temps: list[int] | None = None,
     temp_c_type: str = "uint64_t",
+    subst_operand_regs: bool = False,
+    protected_regs: set[str] | None = None,
+    expr_to_reg: dict[tuple[Any, ...], int] | None = None,
 ) -> str:
     mba_cnt = [0]
-    concrete = raw_w is not None or (regs_v is not None and bool(field_to_reg))
+    concrete = raw_w is not None or (regs_v is not None and (bool(field_to_reg) or subst_operand_regs or bool(expr_to_reg)))
 
     def _ev(node: tuple[Any, ...]) -> tuple[Any, ...]:
         if raw_w is not None:
             return _vm_expr_subst(node, raw_w, mba_cnt)
-        if regs_v is not None and field_to_reg:
-            return _vm_expr_subst_from_regs(node, regs_v, field_to_reg, mba_cnt)
+        if regs_v is not None and (field_to_reg or subst_operand_regs or expr_to_reg):
+            return _vm_expr_subst_from_regs(
+                node,
+                regs_v,
+                field_to_reg or {},
+                mba_cnt,
+                subst_operand_regs=subst_operand_regs,
+                protected_regs=protected_regs,
+                expr_to_reg=expr_to_reg,
+            )
         return node
 
     def _fmt_with_temps(val_node: tuple[Any, ...]) -> tuple[str, str]:
@@ -635,19 +709,45 @@ def _detect_vm_storage_layout(
     reg_votes: Counter[str] = Counter()
     shift_by_reg: dict[str, Counter[int]] = {}
     for lines in handler_disasms:
-        for ln in lines[:40]:
+        sp_aliases: set[str] = set()
+        shifted_idx: dict[str, int] = {}
+        for ln in lines[:48]:
             text = ln.split(": ", 1)[1].strip().lower() if ": " in ln else ln.strip().lower()
             if not text:
                 continue
             parts = text.split(None, 1)
             mnem = parts[0]
-            if not (_LOAD_RE.match(mnem) or _STORE_RE.match(mnem)) or mnem in {"ldp", "ldnp", "stp", "stnp"}:
-                continue
             ops = _split_arm_ops(parts[1]) if len(parts) > 1 else []
+            if mnem == "mov" and len(ops) == 2 and ops[1].strip() == "sp":
+                sp_aliases.add(_canon_reg(ops[0]))
+                continue
+            if mnem == "add" and len(ops) == 3 and ops[1].strip() == "sp" and ops[2].strip() in {"#0", "#0x0"}:
+                sp_aliases.add(_canon_reg(ops[0]))
+                continue
+            if mnem in {"lsl", "ubfiz"} and len(ops) >= 3 and ops[2].startswith("#"):
+                try:
+                    sh_v = int(ops[2][1:], 0)
+                    if sh_v in {2, 3}:
+                        shifted_idx[_canon_reg(ops[0])] = sh_v
+                except ValueError:
+                    pass
+            if not (_LOAD_RE.match(mnem) or _STORE_RE.match(mnem)) or mnem in {"ldp", "ldnp", "stp", "stnp"}:
+                if ops:
+                    dst_r = _canon_reg(ops[0])
+                    sp_aliases.discard(dst_r)
+                    if mnem not in {"lsl", "ubfiz"}:
+                        shifted_idx.pop(dst_r, None)
+                continue
             base, idx_r, shift, _imm, _wb = _parse_mem_bracket(ops, 1)
-            if base and base != "sp" and base != vpc_c and idx_r is not None and shift in {2, 3}:
-                reg_votes[base] += 1
-                shift_by_reg.setdefault(base, Counter())[shift] += 1
+            eff_base = "sp" if (base in sp_aliases) else base
+            eff_shift = shift if shift in {2, 3} else shifted_idx.get(idx_r or "", 0)
+            if eff_base and (eff_base != "sp" or base in sp_aliases) and eff_base != vpc_c and idx_r is not None and eff_shift in {2, 3}:
+                reg_votes[eff_base] += 1
+                shift_by_reg.setdefault(eff_base, Counter())[eff_shift] += 1
+            if _LOAD_RE.match(mnem) and ops:
+                dst_r = _canon_reg(ops[0])
+                sp_aliases.discard(dst_r)
+                shifted_idx.pop(dst_r, None)
     best_vrf = reg_votes.most_common(1)[0][0] if reg_votes else None
     best_shift = shift_by_reg[best_vrf].most_common(1)[0][0] if best_vrf else 3
 
@@ -741,17 +841,32 @@ def _lift_vm_handler_body(
     mba_cnt = [0]
     effects: list[dict[str, Any]] = []
     vrf_votes: Counter[str] = Counter()
+    vrf_alias_regs: set[str] = set()
     last_cmp: tuple[tuple[Any, ...], tuple[Any, ...], int] | None = None
     pending_fallthrough_br: tuple[str, int, tuple[Any, ...], tuple[Any, ...], int] | None = None
+    pending_csel_br: dict[str, tuple[str, int, tuple[Any, ...], tuple[Any, ...]]] = {}
     reg_env_dirty_x0 = False
 
-    def _is_vrf_indexed(base: str | None, idx_r: str | None, shift: int) -> bool:
-        if not base or base == "sp" or base == vpc_c or idx_r is None or shift not in {2, 3}:
+    def _is_vrf_base(base: str | None) -> bool:
+        if not base or base == vpc_c:
             return False
-        return base == vrf_c if vrf_c is not None else True
+        if vrf_c is not None:
+            return base == vrf_c or base in vrf_alias_regs
+        return base != "sp"
+
+    def _extract_vrf_indexed(base: str | None, idx_r: str | None, shift: int) -> tuple[Any, ...] | None:
+        if not _is_vrf_base(base) or idx_r is None:
+            return None
+        if shift in {2, 3}:
+            return _eval_op(idx_r)
+        if shift == 0 and vrf_c is not None:
+            idx_e = _eval_op(idx_r)
+            if idx_e[0] == "bin" and idx_e[1] == "<<" and idx_e[3] == ("const", vrf_shift):
+                return idx_e[2]
+        return None
 
     def _is_vrf_fixed(base: str | None, idx_r: str | None, imm_off: int, w_bytes: int) -> bool:
-        if vrf_c is None or base != vrf_c or idx_r is not None:
+        if vrf_c is None or not _is_vrf_base(base) or idx_r is not None:
             return False
         return w_bytes == vrf_elem_bytes and 0 <= imm_off < 64 * vrf_elem_bytes and (imm_off % vrf_elem_bytes) == 0
 
@@ -785,6 +900,7 @@ def _lift_vm_handler_body(
 
     bounded_lines = disasm_lines[:128]
     skipped_opaque = 0
+    skip_until_va = -1
     for ln_idx, ln in enumerate(bounded_lines):
         if ": " in ln:
             va_part, text_raw = ln.split(": ", 1)
@@ -798,6 +914,9 @@ def _lift_vm_handler_body(
             text = ln.strip().lower()
         if not text:
             continue
+        if skip_until_va >= 0 and cur_va >= 0 and cur_va < skip_until_va:
+            continue
+        skip_until_va = -1
         if pending_fallthrough_br is not None and cur_va >= 0 and cur_va >= pending_fallthrough_br[4]:
             _flush_pending_br()
             break
@@ -858,6 +977,21 @@ def _lift_vm_handler_body(
             break
 
         if mnem.startswith(("tbz", "tbnz")):
+            # Statically prove classic OLLVM BCF parity opaque predicates (e.g. `tbz (x*(x+1)), #0, .Lreal`)
+            if len(ops) >= 3 and ops[1].strip() in {"#0", "#0x0"}:
+                bit_expr = _eval_op(ops[0])
+                if _is_always_even_expr(bit_expr):
+                    if mnem == "tbz":
+                        try:
+                            t_va = int(ops[2].strip().lstrip("#"), 0)
+                            if cur_va >= 0 and t_va > cur_va:
+                                skip_until_va = t_va
+                                continue
+                        except ValueError:
+                            pass
+                    else:
+                        # `tbnz even_expr, #0, tgt` is provably never taken
+                        continue
             if skipped_opaque < 4 and ln_idx + 1 < len(bounded_lines):
                 skipped_opaque += 1
                 continue
@@ -868,9 +1002,13 @@ def _lift_vm_handler_body(
             call_args: list[tuple[Any, ...]] = []
             if "x0" in reg_env:
                 call_args.append(reg_env["x0"])
-            if "x1" in reg_env and reg_env["x1"][0] in {"field", "vr", "const", "bin", "mem"}:
+            if "x1" in reg_env and reg_env["x1"][0] in {"field", "vr", "const", "bin", "mem", "sym"}:
                 call_args.append(reg_env["x1"])
+            if "x2" in reg_env and reg_env["x2"][0] in {"field", "vr", "const", "bin", "mem"}:
+                call_args.append(reg_env["x2"])
             effects.append({"kind": "host_call", "target": tgt_raw, "args": call_args})
+            reg_env["x0"] = _sym_e(f"call_{tgt_raw}_ret")
+            vrf_alias_regs.discard("x0")
             continue
 
         if mnem == "cmp" and len(ops) >= 2:
@@ -888,6 +1026,7 @@ def _lift_vm_handler_body(
             t_e = _eval_op(ops[1])
             f_e = _eval_op(ops[2])
             cond = ops[3].strip().lower()
+            vrf_alias_regs.discard(dst)
             if vpc_c and dst == vpc_c and last_cmp is not None:
                 is_f_fallthrough = _canon_reg(ops[2]) == vpc_c
                 eff_cond = cond if is_f_fallthrough else _INVERT_COND.get(cond, cond)
@@ -899,6 +1038,22 @@ def _lift_vm_handler_body(
                     "rhs": last_cmp[1],
                     "targetExpr": t_e if is_f_fallthrough else f_e,
                 })
+            elif last_cmp is not None and _CANON_REG_RE.match(dst):
+                # Track conditional delta register (e.g. `csel w8, wzr, w8, eq; add x26, x26, w8, sxtw #2`)
+                is_t_zero = (t_e == _const_e(0))
+                eff_cond = _INVERT_COND.get(cond, cond) if is_t_zero else cond
+                pending_csel_br[dst] = (eff_cond, last_cmp[2], last_cmp[0], last_cmp[1])
+            continue
+
+        if mnem == "cset" and len(ops) >= 2 and last_cmp is not None:
+            dst = _canon_reg(ops[0])
+            cond = ops[1].strip().lower()
+            c_op = _COND_TO_C.get(cond)
+            if c_op and _CANON_REG_RE.match(dst):
+                vrf_alias_regs.discard(dst)
+                reg_env[dst] = ("bin", c_op, last_cmp[0], last_cmp[1])
+                if dst == "x0":
+                    reg_env_dirty_x0 = True
             continue
 
         if mnem in {"ldp", "ldnp"} and len(ops) >= 3 and vsp_c:
@@ -959,7 +1114,7 @@ def _lift_vm_handler_body(
                         fld_e = _un_e("sxt32", fld_e, mba_cnt)
                     reg_env[dst] = fld_e
                     continue
-            if base == vsp_c and idx_r is None and w_bytes == vsp_elem_bytes:
+            if base == vsp_c and idx_r is None and w_bytes in {4, 8} and w_bytes <= vsp_elem_bytes:
                 eff_vsp_off = vsp_delta + imm_off
                 if wb_d:
                     vsp_delta += wb_d
@@ -969,16 +1124,19 @@ def _lift_vm_handler_body(
                     if dst == "x0":
                         reg_env_dirty_x0 = True
                     continue
-            if _is_vrf_indexed(base, idx_r, shift):
-                assert base is not None and idx_r is not None
-                vrf_votes[base] += 1
-                reg_env[dst] = ("vr", _eval_op(idx_r))
+            vrf_idx_e = _extract_vrf_indexed(base, idx_r, shift)
+            if vrf_idx_e is not None:
+                assert base is not None
+                vrf_votes["sp" if base in vrf_alias_regs else base] += 1
+                vrf_alias_regs.discard(dst)
+                reg_env[dst] = ("vr", vrf_idx_e)
                 if dst == "x0":
                     reg_env_dirty_x0 = True
                 continue
             if _is_vrf_fixed(base, idx_r, imm_off, w_bytes):
                 assert base is not None
-                vrf_votes[base] += 1
+                vrf_votes["sp" if base in vrf_alias_regs else base] += 1
+                vrf_alias_regs.discard(dst)
                 reg_env[dst] = ("vr", _const_e(imm_off // vrf_elem_bytes))
                 if dst == "x0":
                     reg_env_dirty_x0 = True
@@ -992,6 +1150,7 @@ def _lift_vm_handler_body(
                     addr_e = _bin_e("+", addr_e, idx_e, mba_cnt)
                 elif imm_off:
                     addr_e = _bin_e("+", addr_e, _const_e(imm_off), mba_cnt)
+                vrf_alias_regs.discard(dst)
                 reg_env[dst] = ("mem", w_bytes * 8, addr_e)
                 if dst == "x0":
                     reg_env_dirty_x0 = True
@@ -1001,7 +1160,7 @@ def _lift_vm_handler_body(
             val_e = _eval_op(ops[0])
             base, idx_r, shift, imm_off, wb_s = _parse_mem_bracket(ops, 1)
             w_bytes = _load_store_width_bytes(mnem, ops[0])
-            if base == vsp_c and idx_r is None and w_bytes == vsp_elem_bytes:
+            if base == vsp_c and idx_r is None and w_bytes in {4, 8} and w_bytes <= vsp_elem_bytes:
                 eff_vsp_off = vsp_delta + imm_off
                 if wb_s:
                     vsp_delta += wb_s
@@ -1009,14 +1168,15 @@ def _lift_vm_handler_body(
                 if (eff_vsp_off % vsp_elem_bytes) == 0:
                     effects.append({"kind": "vstack_store", "slotOff": eff_vsp_off // vsp_elem_bytes, "valExpr": val_e})
                     continue
-            if _is_vrf_indexed(base, idx_r, shift):
-                assert base is not None and idx_r is not None
-                vrf_votes[base] += 1
-                effects.append({"kind": "vr_store", "dstIdx": _eval_op(idx_r), "valExpr": val_e})
+            vrf_idx_s = _extract_vrf_indexed(base, idx_r, shift)
+            if vrf_idx_s is not None:
+                assert base is not None
+                vrf_votes["sp" if base in vrf_alias_regs else base] += 1
+                effects.append({"kind": "vr_store", "dstIdx": vrf_idx_s, "valExpr": val_e})
                 continue
             if _is_vrf_fixed(base, idx_r, imm_off, w_bytes):
                 assert base is not None
-                vrf_votes[base] += 1
+                vrf_votes["sp" if base in vrf_alias_regs else base] += 1
                 effects.append({"kind": "vr_store", "dstIdx": _const_e(imm_off // vrf_elem_bytes), "valExpr": val_e})
                 continue
             if base is not None and base != "sp":
@@ -1045,6 +1205,15 @@ def _lift_vm_handler_body(
             except ValueError:
                 pass
         is_w_dst = ops[0].strip().startswith("w")
+        # Track stack-allocated VRF aliases (`mov x10, sp` / `add x10, sp, #0`)
+        if vrf_c == "sp" and (
+            (mnem == "mov" and len(ops) == 2 and ops[1].strip() == "sp")
+            or (mnem == "add" and len(ops) == 3 and ops[1].strip() == "sp" and ops[2].strip() in {"#0", "#0x0"})
+        ):
+            vrf_alias_regs.add(dst)
+            reg_env[dst] = _sym_e("vr")
+            continue
+        vrf_alias_regs.discard(dst)
 
         expr: tuple[Any, ...] | None = None
         if mnem in {"mov", "movz"} and len(ops) >= 2:
@@ -1052,6 +1221,24 @@ def _lift_vm_handler_body(
             if len(ops) >= 3:
                 v = _apply_shift_mod(v, ops[2], mba_cnt)
             expr = v
+        elif mnem == "movk" and len(ops) >= 2 and ops[1].startswith("#"):
+            try:
+                imm_v = int(ops[1][1:], 0) & 0xFFFF
+                sh_v = 0
+                if len(ops) >= 3 and "lsl" in ops[2]:
+                    sh_v = int(ops[2].split("#", 1)[1], 0)
+                prev_e = reg_env.get(dst)
+                if prev_e and prev_e[0] == "const":
+                    expr = _const_e((int(prev_e[1]) & ~(0xFFFF << sh_v)) | (imm_v << sh_v))
+                else:
+                    expr = _const_e(imm_v << sh_v)
+            except ValueError:
+                pass
+        elif mnem in {"adrp", "adr"} and len(ops) >= 2 and ops[1].startswith("#"):
+            try:
+                expr = _const_e(int(ops[1][1:], 0))
+            except ValueError:
+                pass
         elif mnem == "mvn" and len(ops) >= 2:
             expr = _un_e("~", _eval_op(ops[1]), mba_cnt)
         elif mnem in {"neg", "negs"} and len(ops) >= 2:
@@ -1076,6 +1263,14 @@ def _lift_vm_handler_body(
                     else:
                         bf_e = _bin_e("&", _bin_e(">>", src_e, lsb_e, mba_cnt), _const_e((1 << b_wid) - 1), mba_cnt)
                     expr = _un_e(f"sxt{b_wid}", bf_e, mba_cnt) if mnem == "sbfx" else bf_e
+        elif mnem == "ubfiz" and len(ops) >= 4:
+            src_e = _eval_op(ops[1])
+            lsb_e = _eval_op(ops[2])
+            wid_e = _eval_op(ops[3])
+            if lsb_e[0] == "const" and wid_e[0] == "const":
+                b_lsb, b_wid = int(lsb_e[1]), int(wid_e[1])
+                masked = src_e if b_wid >= 32 else _bin_e("&", src_e, _const_e((1 << b_wid) - 1), mba_cnt)
+                expr = _bin_e("<<", masked, lsb_e, mba_cnt) if b_lsb > 0 else masked
         elif mnem == "extr" and len(ops) >= 4 and _canon_reg(ops[1]) == _canon_reg(ops[2]):
             expr = _bin_e("ror32" if is_w_dst else "ror", _eval_op(ops[1]), _eval_op(ops[3]), mba_cnt)
         elif mnem in {"rev", "rev32"} and len(ops) >= 2:
@@ -1085,6 +1280,23 @@ def _lift_vm_handler_body(
             rhs = _eval_op(ops[2])
             if len(ops) >= 4:
                 rhs = _apply_shift_mod(rhs, ops[3], mba_cnt)
+            # Propagate conditional branch info if `csel`-derived register feeds a `vpc` update!
+            if vpc_c and mnem in {"add", "adds", "sub", "subs"}:
+                c1_r = _canon_reg(ops[1])
+                c2_r = _canon_reg(ops[2])
+                csel_info = pending_csel_br.get(c1_r) or pending_csel_br.get(c2_r)
+                if csel_info is not None:
+                    if dst == vpc_c:
+                        effects.append({
+                            "kind": "cond_branch",
+                            "cond": csel_info[0],
+                            "cmpWidth": csel_info[1],
+                            "lhs": csel_info[2],
+                            "rhs": csel_info[3],
+                            "targetExpr": _bin_e("+" if mnem.startswith("add") else "-", lhs, rhs, mba_cnt),
+                        })
+                    else:
+                        pending_csel_br[dst] = csel_info
             # Cleanly fold register-index / bitfield masks & shifts directly onto bytecode `field` nodes
             if mnem in {"and", "ands"} and lhs[0] == "field" and rhs[0] == "const":
                 expr = _fold_field_bitop(lhs, "and", int(rhs[1]))
@@ -1125,9 +1337,15 @@ def _lift_vm_handler_body(
             acc = _eval_op(ops[3])
             expr = _bin_e("+" if mnem == "madd" else "-", acc, prod, mba_cnt)
         if expr is not None:
-            if _expr_size(expr, limit=49) > 48:
+            if _expr_size(expr, limit=113) > 112:
                 expr = _sym_e(f"tmp_{dst}_{len(effects)}")
             reg_env[dst] = expr
+            # Track indirect VSP updates (e.g. Clang DUP: `add x13, x8, #8; str x12, [x8]; mov x8, x13`)
+            if vsp_c and dst == vsp_c:
+                if expr == ("sym", "VSP"):
+                    vsp_delta = 0
+                elif expr[0] == "bin" and expr[1] in {"+", "-"} and expr[2] == ("sym", "VSP") and expr[3][0] == "const":
+                    vsp_delta = int(expr[3][1]) if expr[1] == "+" else -int(expr[3][1])
             if dst == "x0" and expr[0] != "const":
                 reg_env_dirty_x0 = True
 

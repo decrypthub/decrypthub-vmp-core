@@ -35,6 +35,43 @@ class JniEnvMixin:
     def jni_get_object(self, handle: int) -> Any:
         return self._jni_objects.get(handle)
 
+    def setup_java_vm(self) -> int:
+        """Allocate a reusable ARM64 `JavaVM*` (`JNIInvokeInterface`) wired to this workbench's `JNIEnv*`."""
+        self.setup_jni_env()
+        if getattr(self, "_java_vm_ptr", 0):
+            return self._java_vm_ptr
+        uc = self.uc
+        vm_tbl = self.malloc(8 * 8)
+        vm_obj = self.malloc(8)
+        uc.mem_write(vm_obj, struct.pack("<Q", vm_tbl))
+
+        def _vm_get_env() -> None:
+            penv = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            if penv >= 0x10000:
+                uc.mem_write(penv, struct.pack("<Q", self._jni_env_ptr))
+            uc.reg_write(A.UC_ARM64_REG_X0, 0)
+
+        def _vm_attach() -> None:
+            penv = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            if penv >= 0x10000:
+                uc.mem_write(penv, struct.pack("<Q", self._jni_env_ptr))
+            uc.reg_write(A.UC_ARM64_REG_X0, 0)
+
+        def _vm_ok() -> None:
+            uc.reg_write(A.UC_ARM64_REG_X0, 0)
+
+        for slot_i, (nm, fn_s) in (
+            (3, ("JavaVM::DestroyJavaVM", _vm_ok)),
+            (4, ("JavaVM::AttachCurrentThread", _vm_attach)),
+            (5, ("JavaVM::DetachCurrentThread", _vm_ok)),
+            (6, ("JavaVM::GetEnv", _vm_get_env)),
+            (7, ("JavaVM::AttachCurrentThreadAsDaemon", _vm_attach)),
+        ):
+            s_addr = self._register_stub(nm, fn_s)
+            uc.mem_write(vm_tbl + slot_i * 8, struct.pack("<Q", s_addr))
+        self._java_vm_ptr = vm_obj
+        return self._java_vm_ptr
+
     def setup_jni_env(self, callbacks: dict[str, Any] | None = None) -> int:
         """Allocate a realistic 232-slot ARM64 JNINativeInterface + JNIEnv* for emulating JNI functions."""
         if callbacks:
@@ -256,28 +293,9 @@ class JniEnvMixin:
 
         def j_get_java_vm() -> None:
             out_vm_ptr = int(uc.reg_read(A.UC_ARM64_REG_X1))
-            if not getattr(self, "_java_vm_ptr", 0):
-                vm_tbl = self.malloc(8 * 8)
-                vm_obj = self.malloc(8)
-                uc.mem_write(vm_obj, struct.pack("<Q", vm_tbl))
-                def _vm_get_env() -> None:
-                    penv = int(uc.reg_read(A.UC_ARM64_REG_X1))
-                    if penv >= 0x10000:
-                        uc.mem_write(penv, struct.pack("<Q", self._jni_env_ptr))
-                    uc.reg_write(A.UC_ARM64_REG_X0, 0)
-                def _vm_attach() -> None:
-                    penv = int(uc.reg_read(A.UC_ARM64_REG_X1))
-                    if penv >= 0x10000:
-                        uc.mem_write(penv, struct.pack("<Q", self._jni_env_ptr))
-                    uc.reg_write(A.UC_ARM64_REG_X0, 0)
-                def _vm_ok() -> None:
-                    uc.reg_write(A.UC_ARM64_REG_X0, 0)
-                for slot_i, (nm, fn_s) in ((3, ("JavaVM::DestroyJavaVM", _vm_ok)), (4, ("JavaVM::AttachCurrentThread", _vm_attach)), (5, ("JavaVM::DetachCurrentThread", _vm_ok)), (6, ("JavaVM::GetEnv", _vm_get_env)), (7, ("JavaVM::AttachCurrentThreadAsDaemon", _vm_attach))):
-                    s_addr = self._register_stub(nm, fn_s)
-                    uc.mem_write(vm_tbl + slot_i * 8, struct.pack("<Q", s_addr))
-                self._java_vm_ptr = vm_obj
+            vm_ptr = self.setup_java_vm()
             if out_vm_ptr >= 0x10000:
-                uc.mem_write(out_vm_ptr, struct.pack("<Q", self._java_vm_ptr))
+                uc.mem_write(out_vm_ptr, struct.pack("<Q", vm_ptr))
             uc.reg_write(A.UC_ARM64_REG_X0, 0)
 
         def j_get_primitive_array_critical() -> None:

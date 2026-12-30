@@ -119,6 +119,8 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         self.fixed_time_sec = fixed_time_sec
         self.img: LoadedImage | None = None
         self.image_slide = 0
+        self.extra_images: list[tuple[LoadedImage, int]] = []
+        self._next_extra_slide = _IMG_BASE + 0x4000_0000
         self.bundle: EmuBundle | None = None
         self._page_fetcher = page_fetcher
         self._max_lazy_pages = max(0, int(max_lazy_pages))
@@ -237,13 +239,142 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             return name_or_addr
         if name_or_addr.startswith(("0x", "0X")):
             return int(name_or_addr, 16)
-        if self.img is None:
+        if self.img is not None:
+            if name_or_addr in self.img.symbols:
+                return self.img.symbols[name_or_addr] + self.image_slide
+            if ("_" + name_or_addr) in self.img.symbols:
+                return self.img.symbols["_" + name_or_addr] + self.image_slide
+        for ex_img, ex_slide in self.extra_images:
+            if name_or_addr in ex_img.symbols:
+                return ex_img.symbols[name_or_addr] + ex_slide
+            if ("_" + name_or_addr) in ex_img.symbols:
+                return ex_img.symbols["_" + name_or_addr] + ex_slide
+        for rn in reversed(self.registered_natives):
+            if rn.get("name") == name_or_addr or f"{rn.get('class')}.{rn.get('name')}" == name_or_addr:
+                return int(rn["fnPtr"], 16)
+        if self.img is None and not self.extra_images:
             raise ValueError("No binary image loaded")
-        if name_or_addr in self.img.symbols:
-            return self.img.symbols[name_or_addr] + self.image_slide
-        if ("_" + name_or_addr) in self.img.symbols:
-            return self.img.symbols["_" + name_or_addr] + self.image_slide
         raise KeyError(f"Symbol not found: {name_or_addr}")
+
+    def load_extra_image(self, path: str | Path, *, slide: int | None = None) -> dict[str, Any]:
+        """Mount a companion `.so`/`.dylib` (e.g., `libc++_shared.so`) into a non-overlapping slide
+        and re-patch any main-image GOT imports now satisfied by the companion image."""
+        ex_img = load_binary(path)
+        loadable = [
+            seg for seg in ex_img.segments
+            if seg.memsz > 0
+            and seg.name != "__PAGEZERO"
+            and (seg.filesz > 0 or seg.readable or seg.writable or seg.executable)
+        ]
+        if not loadable:
+            raise ValueError(f"Companion binary image contains no loadable segments: {path}")
+        min_va = min(seg.vaddr for seg in loadable)
+        max_va = max(seg.vaddr + seg.memsz for seg in loadable)
+        ex_slide = slide if slide is not None else (self._next_extra_slide if min_va < 0x10000000 else 0)
+        if slide is None and ex_slide:
+            span = _align_up(max(max_va - min_va, 0x0100_0000), 0x0100_0000)
+            self._next_extra_slide = _align_up(ex_slide + span + 0x0100_0000, 0x0100_0000)
+        for seg in loadable:
+            lo = _align_down(seg.vaddr + ex_slide)
+            hi = _align_up(seg.vaddr + seg.memsz + ex_slide)
+            self._map_missing_range(lo, hi, UC_PROT_ALL)
+            if seg.filesz > 0:
+                blob = ex_img.data[seg.fileoff:seg.fileoff + seg.filesz]
+                self.uc.mem_write(seg.vaddr + ex_slide, blob)
+        for slot_va, addend in ex_img.relatives.items():
+            hi8 = (addend & (0xFF << 56)) if ex_img.fmt == "macho" else 0
+            lo_a = (addend & 0x00FFFFFFFFFFFFFF) if ex_img.fmt == "macho" else addend
+            self.uc.mem_write(slot_va + ex_slide, struct.pack("<Q", (hi8 | ((lo_a + ex_slide) & 0x00FFFFFFFFFFFFFF)) & 0xFFFFFFFFFFFFFFFF))
+        self.extra_images.append((ex_img, ex_slide))
+        for slot_va, sym_name in ex_img.imports.items():
+            addend = ex_img.import_addends.get(slot_va, 0)
+            if sym_name in ("__stack_chk_guard", "___stack_chk_guard"):
+                target = _TLS_BASE + 0x28 + addend
+            else:
+                try:
+                    target = self.resolve_symbol(sym_name) + addend
+                except KeyError:
+                    target = self._get_or_create_stub(sym_name) + addend
+            self.uc.mem_write(slot_va + ex_slide, struct.pack("<Q", target & 0xFFFFFFFFFFFFFFFF))
+        # Re-bind main image GOT slots that previously fell back to generic stubs if companion exports them
+        rebound = 0
+        if self.img is not None:
+            for slot_va, sym_name in self.img.imports.items():
+                if sym_name in ex_img.symbols or ("_" + sym_name) in ex_img.symbols:
+                    sym_va = ex_img.symbols.get(sym_name, ex_img.symbols.get("_" + sym_name, 0))
+                    addend = self.img.import_addends.get(slot_va, 0)
+                    self.uc.mem_write(slot_va + self.image_slide, struct.pack("<Q", (sym_va + ex_slide + addend) & 0xFFFFFFFFFFFFFFFF))
+                    rebound += 1
+        return {
+            "path": str(path),
+            "format": ex_img.fmt,
+            "slide": hex(ex_slide),
+            "symbolCount": len(ex_img.symbols),
+            "reboundMainImports": rebound,
+        }
+
+    def run_init_arrays(self, *, max_insns_per_ctor: int = 2_000_000) -> dict[str, Any]:
+        """Execute ELF `.init_array` / Mach-O `__mod_init_func` / `__init_offsets` constructors
+        to populate decrypted strings, global LUTs, and static initializers before target invocation."""
+        if self.img is None:
+            return {"executed": 0, "constructors": []}
+        ctors = list(self.img.init_array)
+        results: list[dict[str, Any]] = []
+        for idx, raw_va in enumerate(ctors):
+            fn_va = (raw_va + self.image_slide) if (self.image_slide and raw_va < self.image_slide) else raw_va
+            r = self.run_call(
+                fn_va,
+                [],
+                max_insns=max_insns_per_ctor,
+                record_trace=False,
+                scan_aes_schedules=False,
+                count_insns=True,
+            )
+            results.append({
+                "index": idx,
+                "va": hex(fn_va),
+                "fileVa": hex(raw_va),
+                "completed": bool(r.get("completed")),
+                "stopReason": r.get("stopReason"),
+                "executedInsns": r.get("executedInsns"),
+                **({"error": r["error"]} if "error" in r else {}),
+            })
+        return {
+            "executed": len(results),
+            "succeeded": sum(1 for c in results if c["completed"]),
+            "constructors": results,
+            "registeredNatives": list(self.registered_natives),
+        }
+
+    def run_jni_onload(self, *, max_insns: int = 5_000_000, jni_callbacks: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Invoke exported `JNI_OnLoad(JavaVM *vm, void *reserved)` to capture `RegisterNatives`
+        bindings and initialize JNI-dependent global tables."""
+        if self.img is None:
+            return {"found": False, "registeredNatives": []}
+        sym_name = "JNI_OnLoad" if "JNI_OnLoad" in self.img.symbols else ("_JNI_OnLoad" if "_JNI_OnLoad" in self.img.symbols else None)
+        if sym_name is None:
+            return {"found": False, "registeredNatives": list(self.registered_natives)}
+        if jni_callbacks:
+            self.setup_jni_env(jni_callbacks)
+        vm_ptr = self.setup_java_vm()
+        r = self.run_call(
+            sym_name,
+            [vm_ptr, 0],
+            max_insns=max_insns,
+            record_trace=False,
+            scan_aes_schedules=False,
+            count_insns=True,
+        )
+        return {
+            "found": True,
+            "symbol": sym_name,
+            "returnX0": r.get("returnX0"),
+            "completed": bool(r.get("completed")),
+            "stopReason": r.get("stopReason"),
+            "executedInsns": r.get("executedInsns"),
+            **({"error": r["error"]} if "error" in r else {}),
+            "registeredNatives": list(self.registered_natives),
+        }
 
     # ------------------------------------------------------------------
     # Image / Snapshot Loading
@@ -438,19 +569,57 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         return None
 
     def _infer_pre_dispatch_vpc_hint(self, va: int) -> tuple[int | None, int]:
-        """Inspect up to 10 ARM64 instructions preceding a dispatcher `br`/`ret` to find a
+        """Inspect up to 20 ARM64 instructions preceding a dispatcher `br`/`ret` to find a
         pre-incremented or loaded VPC pointer register `(reg_idx, pre_increment_bytes)`.
+        Stops backward scan at any prior branch so unrelated handlers are never scanned.
         """
         try:
-            start = max(0, va - 40)
+            start = max(0, va - 88)
             raw = bytes(self.uc.mem_read(start, va - start))
             insns = list(self.md.disasm(raw, start))
         except Exception:
             return None, 0
-        # 1. Strongest signal: `add xN, xN, #imm` right before `br` (e.g. L3 `add x23, x23, #0x10`)
-        for ins in reversed(insns[-8:]):
+        window: list[Any] = []
+        for ins in reversed(insns[-22:]):
+            m = ins.mnemonic.lower()
+            if m in {"b", "br", "ret", "retaa", "retab", "braa", "brab"}:
+                break
+            window.append(ins)
+        # 1. Strongest signal: `ldr wN, [xVPC], #imm` or `add xVPC, xVPC, #imm` before `br`
+        # Detect pipelined direct-threaded prefetch in both Clang-17 (`add xTmp, xVPC, #opLen; ldr ..., [xVPC], #(opLen+1)`)
+        # and Clang-19 (`ldurb/ldrb wTmp, [xVPC, #opLen]; ldr ..., [xVPC], #(opLen+1)`):
+        # in that layout `xVPC` after post-increment points to NEXT operand, while NEXT opcode sits at `xVPC - (delta - opLen)`!
+        add_offs_by_base: dict[int, list[int]] = {}
+        for ins in window:
+            im = ins.mnemonic.lower()
+            iop = ins.op_str.strip().lower()
+            if im == "add":
+                mm_a = re.match(r"^x(\d+),\s*x(\d+),\s*#(0x[0-9a-f]+|\d+)$", iop)
+                if mm_a and mm_a.group(1) != mm_a.group(2):
+                    b_idx = int(mm_a.group(2))
+                    off_c = int(mm_a.group(3), 0)
+                    if 0 <= b_idx <= 28 and 1 <= off_c <= 32:
+                        add_offs_by_base.setdefault(b_idx, []).append(off_c)
+            elif im in {"ldrb", "ldurb", "ldrh", "ldurh", "ldr", "ldur"} and "]!" not in iop and "]," not in iop:
+                mm_l = re.search(r"\[x(\d+),\s*#(0x[0-9a-f]+|\d+)\]$", iop)
+                if mm_l:
+                    b_idx = int(mm_l.group(1))
+                    off_c = int(mm_l.group(2), 0)
+                    if 0 <= b_idx <= 28 and 1 <= off_c <= 32:
+                        add_offs_by_base.setdefault(b_idx, []).append(off_c)
+        for ins in window:
             m = ins.mnemonic.lower()
             op = ins.op_str.strip().lower()
+            if m.startswith("ldr"):
+                mm = re.search(r"\[x(\d+)\],\s*#(0x[0-9a-f]+|\d+)", op)
+                if mm:
+                    idx = int(mm.group(1))
+                    delta = int(mm.group(2), 0)
+                    if 0 <= idx <= 28 and 1 <= delta <= 64:
+                        for c_off in add_offs_by_base.get(idx, ()):
+                            if 0 < c_off < delta and (delta - c_off) in {1, 2, 4}:
+                                return idx, delta - c_off
+                        return idx, delta
             if m == "add":
                 mm = re.match(r"^x(\d+),\s*x(\d+),\s*#(0x[0-9a-f]+|\d+)$", op)
                 if mm and mm.group(1) == mm.group(2):
@@ -458,16 +627,19 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                     delta = int(mm.group(3), 0)
                     if 0 <= idx <= 28 and 1 <= delta <= 64:
                         return idx, delta
-            if m.startswith("ldr"):
-                mm = re.search(r"\[x(\d+)\],\s*#(0x[0-9a-f]+|\d+)", op)
-                if mm:
-                    idx = int(mm.group(1))
-                    delta = int(mm.group(2), 0)
-                    if 0 <= idx <= 28 and 1 <= delta <= 64:
-                        return idx, delta
+            # Also handle `add xVPC, xTmp, #1` (e.g. direct-threaded JNZ handler updating VPC past prefetched opcode)
+            if m == "add":
+                mm2 = re.match(r"^x(\d+),\s*x(\d+),\s*#(1|2|4)$", op)
+                if mm2 and mm2.group(1) != mm2.group(2):
+                    dst_i, src_i, step_i = int(mm2.group(1)), int(mm2.group(2)), int(mm2.group(3))
+                    if 0 <= dst_i <= 28 and any(
+                        wi.mnemonic.lower().startswith("ldr") and f"[x{src_i}]" in wi.op_str.lower()
+                        for wi in window
+                    ):
+                        return dst_i, step_i
         # 2. Fallback: base register loaded multiple times in pre-dispatch window
         base_counts: dict[int, int] = {}
-        for ins in insns[-8:]:
+        for ins in window[:10]:
             if ins.mnemonic.lower().startswith("ldr"):
                 mm = re.search(r"\[x(\d+)\b", ins.op_str.lower())
                 if mm:
@@ -508,7 +680,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                     found.append(ret_va)
         except Exception:
             pass
-        return found[:16]
+        return found[:64]
 
     def run_call(
         self,
@@ -1229,20 +1401,27 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         }
 
     def capture_clean_state(self) -> dict[str, Any]:
-        """Snapshot writable image segments + heap cursor so repeated probes/oracle calls run cleanly
+        """Snapshot writable image segments + initialized heap prefix so repeated probes/oracle calls run cleanly
         on ONE loaded Unicorn instance instead of re-parsing & re-relocating the binary N times.
         """
         wr_segs: list[tuple[int, bytes]] = []
+        all_imgs: list[tuple[LoadedImage, int]] = []
         if self.img is not None:
-            for seg in self.img.segments:
+            all_imgs.append((self.img, self.image_slide))
+        all_imgs.extend(self.extra_images)
+        for img_obj, slide in all_imgs:
+            for seg in img_obj.segments:
                 if seg.writable and seg.memsz > 0 and seg.memsz <= 16 * 1024 * 1024:
-                    va = seg.vaddr + self.image_slide
+                    va = seg.vaddr + slide
                     try:
                         wr_segs.append((va, bytes(self.uc.mem_read(va, seg.memsz))))
                     except Exception:
                         pass
+        heap_used = self._heap_cursor - _HEAP_BASE
+        heap_prefix = bytes(self.uc.mem_read(_HEAP_BASE, heap_used)) if (0 < heap_used <= 4 * 1024 * 1024) else b""
         return {
             "wr_segs": wr_segs,
+            "heap_prefix": heap_prefix,
             "heap_cursor": self._heap_cursor,
             "allocs": dict(self._allocs),
             "free_list": list(self._free_list),
@@ -1254,6 +1433,8 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         """Restore writable image segments and heap cursor captured by `capture_clean_state`."""
         for va, blob in snap["wr_segs"]:
             self.uc.mem_write(va, blob)
+        if snap.get("heap_prefix"):
+            self.uc.mem_write(_HEAP_BASE, snap["heap_prefix"])
         self._heap_cursor = snap["heap_cursor"]
         self._allocs = dict(snap["allocs"])
         self._free_list = list(snap["free_list"])

@@ -571,10 +571,24 @@ def _load_elf(path: Path, data: bytes) -> LoadedImage:
         if not img.init_array and dyn_vals.get("init_array") and dyn_vals.get("init_arraysz"):
             raw_ia = img.read_va(dyn_vals["init_array"], min(dyn_vals["init_arraysz"], 65536))
             if raw_ia:
+                ia_base = dyn_vals["init_array"]
                 for off_i in range(0, len(raw_ia) - 7, 8):
-                    fn_va = struct.unpack_from("<Q", raw_ia, off_i)[0]
+                    slot_va = ia_base + off_i
+                    fn_va = img.relatives.get(slot_va) or struct.unpack_from("<Q", raw_ia, off_i)[0]
                     if fn_va and fn_va != 0xFFFFFFFFFFFFFFFF:
                         img.init_array.append(fn_va)
+    # Reconcile ELF .init_array slots whose on-disk qword is 0 and target lives in RELA/APS2/RELR
+    ia_sec = next((s for s in img.sections if s.name == ".init_array" and s.size >= 8), None)
+    if ia_sec is not None and img.relatives:
+        reconciled: list[int] = []
+        raw_ia = img.data[ia_sec.fileoff:ia_sec.fileoff + min(ia_sec.size, 65536)]
+        for off_i in range(0, len(raw_ia) - 7, 8):
+            slot_va = ia_sec.vaddr + off_i
+            fn_va = img.relatives.get(slot_va) or struct.unpack_from("<Q", raw_ia, off_i)[0]
+            if fn_va and fn_va != 0xFFFFFFFFFFFFFFFF:
+                reconciled.append(fn_va)
+        if reconciled:
+            img.init_array = reconciled
     return img
 
 
@@ -661,6 +675,13 @@ def _load_macho(path: Path, data: bytes) -> LoadedImage:
                             fn_va = struct.unpack_from("<Q", slice_data, s_off + ioff)[0]
                             if fn_va:
                                 img.init_array.append(fn_va)
+                elif (s_flags & 0xFF) == 0x16 or sectname == "__init_offsets":
+                    # Modern iOS 16+ S_INIT_FUNC_OFFSETS: 32-bit offsets relative to __TEXT base
+                    if s_off + s_size <= len(slice_data):
+                        for ioff in range(0, s_size - 3, 4):
+                            rel_off = struct.unpack_from("<I", slice_data, s_off + ioff)[0]
+                            if rel_off:
+                                img.init_array.append(text_base + rel_off)
                 spos += 80
         elif cmd == 0x2:  # LC_SYMTAB
             symtab_cmd = struct.unpack_from("<IIII", slice_data, pos + 8)

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .binary_vmp import analyze_binary_vmp, inspect_binary_vmp
+from .cff_deflatten import deflatten_cff_function
 from .emu_bundle import snapshot_bundle_via_reader
 from .emu_workbench import Arm64EmuWorkbench
 from .oracle_verifier import (
@@ -22,6 +23,7 @@ from .oracle_verifier import (
     load_python_candidate,
     verify_oracle_parity,
 )
+from .stage_profiler import detect_modified_crypto_tables, probe_pipeline_stages
 from .trace_analysis import (
     analyze_vmp_rows,
     diff_trace_rows,
@@ -180,8 +182,16 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
                 "required": ["symbol"],
                 "properties": {
                     "binary": {"type": "string", "description": "Local ELF/Mach-O path (optional if bundle provides imagePath)"},
+                    "extra_binaries": {
+                        "type": "array",
+                        "maxItems": 8,
+                        "items": {"type": "string"},
+                        "description": "Optional companion .so/.dylib paths mounted alongside the primary binary (re-binds matching GOT imports and dlsym)",
+                    },
                     "bundle": {"type": "string", "description": "Optional emu_bundle/ directory captured via vmp_snapshot_for_emu"},
-                    "symbol": {"type": ["string", "integer"], "description": "Export symbol name or hex VA to invoke"},
+                    "run_init_arrays": {"type": "boolean", "description": "Execute ELF .init_array / Mach-O __mod_init_func / __init_offsets constructors before invoking symbol (default false)"},
+                    "run_jni_onload": {"type": "boolean", "description": "Invoke exported JNI_OnLoad(JavaVM*, NULL) before calling symbol to populate RegisterNatives bindings (default false)"},
+                    "symbol": {"type": ["string", "integer"], "description": "Export symbol name, RegisterNatives method name, or hex VA to invoke"},
                     "args": {
                         "type": "array",
                         "maxItems": 16,
@@ -278,19 +288,23 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
         {
             "name": "vmp_emu_dispatch",
             "description": (
-                "Trace a VMP indirect dispatcher inside Unicorn (`dispatch_pc`) to capture executed handler frequencies, "
-                "observed opcode->handler mappings, and optionally snapshot state at first hit to actively probe "
-                "opcodes 0..255 (productized DroidGuard `sim_dispatch.py`)."
+                "Dispatcher analysis & OLLVM CFF deflattening inside Unicorn. Supports two modes: "
+                "mode='dispatch' (default: trace a VMP indirect dispatcher at `dispatch_pc` to capture handler frequencies, "
+                "observed opcode->handler mappings, and optionally snapshot at first hit to actively probe opcodes 0..255) and "
+                "mode='deflatten' (hybrid static + force-branch micro-emulation OLLVM CFF deflattener: auto-detects the CFF "
+                "dispatcher & switch spine, forks True/False outcomes at `csel`/conditional branches, collapses opaque "
+                "predicates, and optionally writes `apply_deflatten_ida.py`)."
             ),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["binary", "symbol", "dispatch_pc"],
+                "required": ["binary", "symbol"],
                 "properties": {
+                    "mode": {"type": "string", "enum": ["dispatch", "deflatten"], "description": "Analysis mode: 'dispatch' (default) or 'deflatten' (OLLVM CFF micro-emulation CFG recovery)"},
                     "binary": {"type": "string"},
                     "bundle": {"type": "string"},
                     "symbol": {"type": ["string", "integer"]},
-                    "dispatch_pc": {"type": ["string", "integer"], "description": "Dispatcher VA (file VA or runtime VA)"},
+                    "dispatch_pc": {"type": ["string", "integer"], "description": "Dispatcher VA (file VA or runtime VA; required for mode='dispatch', optional override for mode='deflatten')"},
                     "opcode_inject_pc": {"type": ["string", "integer"], "description": "Optional VA before table lookup where opcode_reg is mutated during probe_opcodes (auto-backtracked if omitted)"},
                     "args": {"type": "array", "maxItems": 16},
                     "opcode_reg": {"type": "string", "description": "Register holding opcode/state index at dispatch_pc (e.g. 'x0', 'x8')"},
@@ -298,6 +312,10 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
                     "probe_opcodes": {"type": "boolean", "description": "Actively snapshot at first hit and probe opcodes 0..probe_range-1 (default false)"},
                     "probe_range": {"type": "integer", "minimum": 1, "maximum": 256},
                     "max_insns": {"type": "integer", "minimum": 1, "maximum": 20000000},
+                    "max_func_bytes": {"type": "integer", "minimum": 256, "maximum": 262144, "description": "Max byte span carved for mode='deflatten' (default 65536)"},
+                    "max_blocks": {"type": "integer", "minimum": 4, "maximum": 2048, "description": "Max static basic blocks for mode='deflatten' (default 512)"},
+                    "max_explored_states": {"type": "integer", "minimum": 4, "maximum": 512, "description": "Max micro-emulation BFS hops for mode='deflatten' (default 128)"},
+                    "out_dir": {"type": "string", "description": "Optional output directory for mode='deflatten' to emit apply_deflatten_ida.py and deflatten_report.json"},
                 },
             },
             "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
@@ -385,6 +403,10 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
                     "out_size": {"type": "integer", "minimum": 1, "maximum": 1024, "description": "Output buffer length in bytes (default 32)"},
                     "max_probe_bytes": {"type": "integer", "minimum": 1, "maximum": 64, "description": "How many payload bytes to flip (default 16)"},
                     "probe_extra_args": {"type": "boolean", "description": "Also perturb ts (+1), nonce (^1), device_id, and tracer_pid (0 vs 4242) to detect silent anti-tamper (default true)"},
+                    "probe_stages": {"type": "boolean", "description": "Run zero-disasm differential dataflow stage locator to segment plaintext assembly, crypto core, and encoding stages (default true)"},
+                    "detect_modified_tables": {"type": "boolean", "description": "Scan static image and live heap for modified Base64 alphabets, modified AES S-Boxes/256B permutations, and modified MD5/SHA1/SHA256/SM3 IVs (default true)"},
+                    "run_init_arrays": {"type": "boolean", "description": "Execute .init_array / __mod_init_func constructors before probing (default false)"},
+                    "run_jni_onload": {"type": "boolean", "description": "Invoke exported JNI_OnLoad before probing (default false)"},
                     "arg_template": {"type": "array", "maxItems": 16, "description": "Optional custom call ABI template using placeholders '$payload_ptr','$payload_len','$ts','$nonce','$device_id','$out_ptr' or normal typed args"},
                 },
             },
@@ -605,6 +627,9 @@ def dispatch_vmp_tool(
         )
         if bundle:
             wb.load_snapshot_bundle(bundle, binary_override=binary)
+        extra_bins_info: list[dict[str, Any]] = []
+        for ex_path in args.get("extra_binaries") or []:
+            extra_bins_info.append(wb.load_extra_image(ex_path))
         if args.get("jni_callbacks"):
             wb.setup_jni_env(args["jni_callbacks"])
         if isinstance(args.get("external_stubs"), dict):
@@ -614,6 +639,12 @@ def dispatch_vmp_tool(
         patch = args.get("patch_hex")
         if isinstance(patch, dict) and patch.get("target") is not None and patch.get("hex"):
             wb.patch_bytes(patch["target"], bytes.fromhex(str(patch["hex"])))
+        init_array_report: dict[str, Any] | None = None
+        jni_onload_report: dict[str, Any] | None = None
+        if bool(args.get("run_init_arrays", False)):
+            init_array_report = wb.run_init_arrays()
+        if bool(args.get("run_jni_onload", False)):
+            jni_onload_report = wb.run_jni_onload(jni_callbacks=args.get("jni_callbacks"))
         call_vals, outbufs = _materialize_args(wb, args.get("args"))
         replay_spec = args.get("replay_boundaries")
         replay_list: list[dict[str, Any]] | None = None
@@ -697,9 +728,29 @@ def dispatch_vmp_tool(
                 {"argIndex": idx, "size": sz, "hex": bytes(wb.uc.mem_read(ptr, sz)).hex()}
                 for idx, ptr, sz in outbufs
             ]
+        if extra_bins_info:
+            res["extraBinaries"] = extra_bins_info
+        if init_array_report is not None:
+            res["initArrays"] = init_array_report
+        if jni_onload_report is not None:
+            res["jniOnLoad"] = jni_onload_report
         return {"ok": "error" not in res, **res}
 
     if name == "vmp_emu_dispatch":
+        mode = str(args.get("mode") or "dispatch")
+        if mode == "deflatten":
+            rep = deflatten_cff_function(
+                args["binary"],
+                args["symbol"],
+                dispatcher_pc=args.get("dispatch_pc"),
+                max_func_bytes=int(args.get("max_func_bytes", 65536)),
+                max_blocks=int(args.get("max_blocks", 512)),
+                max_explored_states=int(args.get("max_explored_states", 128)),
+                out_dir=args.get("out_dir"),
+            )
+            return {"ok": True, "mode": mode, **rep}
+        if args.get("dispatch_pc") is None:
+            raise ValueError("vmp_emu_dispatch(mode='dispatch') requires `dispatch_pc`")
         bundle = args.get("bundle")
         wb = Arm64EmuWorkbench(None if bundle else args["binary"])
         if bundle:
@@ -716,7 +767,7 @@ def dispatch_vmp_tool(
             probe_range=int(args.get("probe_range", 256)),
             max_insns=int(args.get("max_insns", 20_000_000)),
         )
-        return {"ok": True, **res}
+        return {"ok": True, "mode": mode, **res}
 
     if name == "vmp_emu_diff":
         out_idx_opt = args.get("out_arg_index")
@@ -841,6 +892,10 @@ def dispatch_vmp_tool(
                 ("tracer_pid_4242", ts, nonce, dev, 4242),
             ]
             wb_e = Arm64EmuWorkbench(args["binary"], tracer_pid=0)
+            if bool(args.get("run_init_arrays", False)):
+                wb_e.run_init_arrays()
+            if bool(args.get("run_jni_onload", False)):
+                wb_e.run_jni_onload()
             clean_e = wb_e.capture_clean_state()
             for label, c_ts, c_nonce, c_dev, c_tpid in cases:
                 wb_e.restore_clean_state(clean_e)
@@ -857,6 +912,38 @@ def dispatch_vmp_tool(
                 }
             res["extraArgSensitivity"] = extra
             res["silentAntiTamperDetected"] = extra["tracer_pid_4242"]["changedOutBytes"] > 0
+
+        want_stages = bool(args.get("probe_stages", True))
+        want_tables = bool(args.get("detect_modified_tables", True))
+        if want_stages or want_tables:
+            wb_s = Arm64EmuWorkbench(args["binary"], tracer_pid=0)
+            if bool(args.get("run_init_arrays", False)):
+                wb_s.run_init_arrays()
+            if bool(args.get("run_jni_onload", False)):
+                wb_s.run_jni_onload()
+            if want_stages:
+                mut_p0 = bytearray(payload)
+                if mut_p0:
+                    mut_p0[0] ^= 0x01
+                mut_dev_s = (("X" if not dev.startswith("X") else "Y") + dev[1:]) if dev else "X"
+                stage_rep = probe_pipeline_stages(
+                    wb_s,
+                    args["symbol"],
+                    lambda w: _templated_sign_call(w, arg_tpl, payload, ts, nonce, dev, out_sz),
+                    {
+                        "payload_0": lambda w: _templated_sign_call(w, arg_tpl, bytes(mut_p0), ts, nonce, dev, out_sz),
+                        "ts_plus_1": lambda w: _templated_sign_call(w, arg_tpl, payload, ts + 1, nonce, dev, out_sz),
+                        "nonce_xor_1": lambda w: _templated_sign_call(w, arg_tpl, payload, ts, nonce ^ 1, dev, out_sz),
+                        "device_id_flip": lambda w: _templated_sign_call(w, arg_tpl, payload, ts, nonce, mut_dev_s, out_sz),
+                    },
+                    max_insns=3_000_000,
+                    include_modified_tables=want_tables,
+                )
+                res["pipelineStages"] = stage_rep["stages"]
+                if "cryptoTables" in stage_rep:
+                    res["cryptoTables"] = stage_rep["cryptoTables"]
+            elif want_tables:
+                res["cryptoTables"] = detect_modified_crypto_tables(wb_s)
         return {"ok": True, **res}
 
     if name == "vmp_verify_oracle":

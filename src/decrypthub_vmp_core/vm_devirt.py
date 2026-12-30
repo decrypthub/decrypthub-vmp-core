@@ -172,6 +172,7 @@ def reconstruct_virtual_cfg_and_format(
                 "insnCount": len(blk),
                 "entryHits": vpc_hits[blk[0]],
                 "succs": sorted(blk_succs[bi]),
+                "vpcs": [hex(v) for v in blk[:128]],
             }
             for bi, blk in enumerate(blocks_raw[:64])
         ]
@@ -230,7 +231,7 @@ def reconstruct_virtual_cfg_and_format(
                     if n_vals < min(uniq_h_in_words, 2):
                         continue
                     ratio_pen = min(1.0, uniq_h_in_words / max(1, n_vals))
-                    score = purity * 0.75 + ratio_pen * 0.20 + (0.05 if off == 0 else 0.0)
+                    score = purity * 0.75 + ratio_pen * 0.20 + (0.04 if off == 0 else 0.0) + (0.01 if width == 1 else 0.0)
                     if score > best_score:
                         best_score = score
                         best_field = {
@@ -245,7 +246,16 @@ def reconstruct_virtual_cfg_and_format(
                                 for val, cnts in sorted(val_to_h.items())[:128]
                             },
                         }
-            if best_field is not None and best_field["purity"] >= 0.85:
+            # Detect rolling-key / encrypted bytecode even when every sample happened to have a
+            # distinct encrypted byte (1-to-1 accidental purity == 1.0 overfitting!):
+            # plaintext opcode fields have distinctOpcodeValues close to uniqueHandlers.
+            overfit_encrypted = (
+                best_field is not None
+                and uniq_h_in_words >= 3
+                and best_field["distinctOpcodeValues"] > max(int(uniq_h_in_words * 1.45), uniq_h_in_words + 3)
+                and best_field["distinctOpcodeValues"] * 10 >= len(word_samples) * 8
+            )
+            if best_field is not None and best_field["purity"] >= 0.85 and not overfit_encrypted:
                 by_h: dict[str, list[bytes]] = {}
                 for _, wb_s, h_pc in word_samples:
                     by_h.setdefault(h_pc, []).append(wb_s)
@@ -299,13 +309,41 @@ def build_virtual_disasm_and_pseudo_c(
     detected_vrf_shift: int,
     detected_vsp_reg: str | None = None,
     detected_vsp_elem_bytes: int = 8,
+    vm_ctx_regs: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Emit structured `virtualDisassembly` rows and compilable-style `virtualPseudoC` listing."""
     virtual_disasm: list[dict[str, Any]] = []
+    protected_operand_regs: set[str] = set(vm_ctx_regs or ())
+    if detected_vrf_reg and detected_vrf_reg != "sp":
+        protected_operand_regs.add(detected_vrf_reg)
+    if detected_vsp_reg and detected_vsp_reg != "sp":
+        protected_operand_regs.add(detected_vsp_reg)
+    if top_vpc_idx is not None:
+        protected_operand_regs.add(f"x{top_vpc_idx}")
+    is_encrypted_bc = bool(bytecode_format and bytecode_format.get("encryptedOrRollingKey"))
+    vpc_to_regs_first: dict[int, list[int]] = {}
+    for ev in (primary_events or ()):
+        _hpc, rg_e, va_e, _vh, vp_e = ev
+        v_i = va_e if va_e is not None else ((rg_e[top_vpc_idx] - vp_e) if (top_vpc_idx is not None and rg_e is not None) else None)
+        if v_i is not None and rg_e is not None and v_i not in vpc_to_regs_first:
+            vpc_to_regs_first[v_i] = rg_e
+    field_to_reg_pre: dict[tuple[int, int, int, int | None], int] = {
+        (node[1], node[2], node[3], node[4]): int(reg[1:])
+        for reg, node in prelude_decoded_fields.items()
+        if node[0] == "field" and reg.startswith("x") and reg[1:].isdigit()
+    }
+    expr_to_reg_pre: dict[tuple[Any, ...], int] = {
+        node: int(reg[1:])
+        for reg, node in prelude_decoded_fields.items()
+        if node[0] != "field" and reg.startswith("x") and reg[1:].isdigit()
+    }
+
     if bytecode_format is not None and primary_events:
         h_lookup = {h["handlerPc"]: h for h in handler_isa_table}
         op_f = bytecode_format["opcodeField"]
         stride_b = bytecode_format["strideBytes"]
+        is_varlen_bc = bool(virtual_cfg and virtual_cfg.get("variableLength"))
+        per_h_stride = (virtual_cfg.get("perHandlerStride") or {}) if virtual_cfg else {}
         seen_v: dict[int, tuple[str, str, int]] = {}
         for ev in primary_events:
             h_pc_e, _rg, v_addr_e, v_hex_e, _vp = ev
@@ -315,8 +353,12 @@ def build_virtual_disasm_and_pseudo_c(
             seen_v[v_addr_e] = (h_pc_e, v_hex_e, prev_cnt + 1)
         for v_addr_e in sorted(seen_v.keys())[:128]:
             h_pc_e, v_hex_e, h_cnt = seen_v[v_addr_e]
+            want_len = max(stride_b, int(per_h_stride.get(h_pc_e, 0))) if is_varlen_bc else stride_b
+            if is_varlen_bc and want_len < 16:
+                want_len = max(want_len, 8)
             try:
-                raw_w = bytes.fromhex(v_hex_e)[:stride_b]
+                raw_all = bytes.fromhex(v_hex_e)
+                raw_w = raw_all[:want_len] if len(raw_all) >= want_len else raw_all
             except ValueError:
                 continue
             if len(raw_w) < stride_b:
@@ -326,7 +368,7 @@ def build_virtual_disasm_and_pseudo_c(
             hi_obj = h_lookup.get(h_pc_e) or {}
             entry_vd: dict[str, Any] = {
                 "vpcAddr": hex(v_addr_e),
-                "opcode": hex(op_val),
+                "opcode": hex(op_val) if not is_encrypted_bc else f"enc:{hex(op_val)}",
                 "wordHex": raw_w.hex(),
                 "handlerId": hi_obj.get("handlerId"),
                 "handlerPc": h_pc_e,
@@ -337,7 +379,21 @@ def build_virtual_disasm_and_pseudo_c(
             }
             l_effs = handler_lifted_effects.get(h_pc_e)
             if l_effs:
-                entry_vd["liftedStmt"] = "; ".join(_render_lifted_effect(ef, raw_w=raw_w) for ef in l_effs[:3])
+                if is_encrypted_bc and v_addr_e in vpc_to_regs_first:
+                    entry_vd["decryptedFromRegs"] = True
+                    entry_vd["liftedStmt"] = "; ".join(
+                        _render_lifted_effect(
+                            ef,
+                            regs_v=vpc_to_regs_first[v_addr_e],
+                            field_to_reg=field_to_reg_pre,
+                            subst_operand_regs=True,
+                            protected_regs=protected_operand_regs,
+                            expr_to_reg=expr_to_reg_pre,
+                        )
+                        for ef in l_effs[:3]
+                    )
+                elif not is_encrypted_bc:
+                    entry_vd["liftedStmt"] = "; ".join(_render_lifted_effect(ef, raw_w=raw_w) for ef in l_effs[:3])
             virtual_disasm.append(entry_vd)
 
     virtual_pseudo_c: list[str] = []
@@ -401,11 +457,22 @@ def build_virtual_disasm_and_pseudo_c(
         b_hi = int(blk["endVpc"], 16)
         loop_note = " /* LOOP HEADER */" if b_lo in loop_targets else ""
         virtual_pseudo_c.append(f"{blk['blockId']}:{loop_note}  // {blk['startVpc']}..{blk['endVpc']} (insns={blk['insnCount']}, hits={blk['entryHits']})")
-        cur_v = b_lo
-        while cur_v <= b_hi and len(virtual_pseudo_c) < 240:
+        # Iterate exact observed VPCs (supports variable-length bytecode & negative-stride VMs without skipping or fabricating VPCs)
+        blk_vpcs = [int(v, 16) for v in blk.get("vpcs") or ()]
+        if not blk_vpcs:
+            if stride_c > 0:
+                blk_vpcs = list(range(b_lo, b_hi + 1, stride_c))
+            elif stride_c < 0:
+                blk_vpcs = list(range(b_lo, b_hi - 1, stride_c))
+            else:
+                blk_vpcs = [b_lo]
+        for cur_v in blk_vpcs:
+            if len(virtual_pseudo_c) >= 240:
+                break
             vd = vdis_by_vpc.get(cur_v)
             edge_list = edges_by_from.get(cur_v)
-            if vd is not None:
+            # For encrypted/rolling-key bytecode, bypass raw encrypted bytes and render from decrypted dispatch registers
+            if vd is not None and not is_encrypted_bc:
                 raw_b = bytes.fromhex(vd["wordHex"])
                 l_effs = handler_lifted_effects.get(vd["handlerPc"])
                 if l_effs:
@@ -436,11 +503,12 @@ def build_virtual_disasm_and_pseudo_c(
                     else:
                         virtual_pseudo_c.append(f"    {op_label}({args_str});  // op={vd['opcode']} @ {hex(cur_v)}")
             else:
-                h_pc_v = vpc_to_hpc.get(cur_v)
+                h_pc_v = vpc_to_hpc.get(cur_v) or (vd["handlerPc"] if vd is not None else None)
                 hi_v = h_by_pc.get(h_pc_v or "") or {}
                 l_effs_r = handler_lifted_effects.get(h_pc_v or "")
                 rg_v = vpc_to_regs.get(cur_v)
-                if l_effs_r and rg_v is not None and (field_to_reg or detected_vsp_reg):
+                enc_tag = " [decrypted-regs]" if is_encrypted_bc else ""
+                if l_effs_r and rg_v is not None and (field_to_reg or detected_vsp_reg or is_encrypted_bc):
                     tgt_bid = start_to_bid.get(int(edge_list[0]["toVpc"], 16), edge_list[0]["toVpc"]) if edge_list else None
                     stmt = "; ".join(
                         _render_lifted_effect(
@@ -450,24 +518,26 @@ def build_virtual_disasm_and_pseudo_c(
                             branch_target_bid=tgt_bid,
                             decompose_temps=temp_counter,
                             temp_c_type=vr_c_type,
+                            subst_operand_regs=is_encrypted_bc,
+                            protected_regs=protected_operand_regs,
+                            expr_to_reg=expr_to_reg_pre,
                         )
                         for ef in l_effs_r[:3]
                     )
                     if edge_list:
                         ed0 = edge_list[0]
-                        virtual_pseudo_c.append(f"    {stmt};  // {ed0['kind']} x{ed0['count']} @ {hex(cur_v)}")
+                        virtual_pseudo_c.append(f"    {stmt};  // {ed0['kind']} x{ed0['count']} @ {hex(cur_v)}{enc_tag}")
                     else:
-                        virtual_pseudo_c.append(f"    {stmt};  // {hi_v.get('handlerId', 'H?')} @ {hex(cur_v)}")
+                        virtual_pseudo_c.append(f"    {stmt};  // {hi_v.get('handlerId', 'H?')} @ {hex(cur_v)}{enc_tag}")
                 else:
                     op_label = f"{hi_v.get('vmOpHint', 'vm_op')}_{hi_v.get('handlerId', 'H?')}"
                     l_sem_note = f" [{hi_v['liftedSemantics']}]" if hi_v.get("liftedSemantics") else ""
                     if edge_list:
                         ed0 = edge_list[0]
                         tgt_bid = start_to_bid.get(int(ed0["toVpc"], 16), ed0["toVpc"])
-                        virtual_pseudo_c.append(f"    if ({op_label}()) goto {tgt_bid};  // {ed0['kind']} x{ed0['count']} @ {hex(cur_v)}{l_sem_note}")
+                        virtual_pseudo_c.append(f"    if ({op_label}()) goto {tgt_bid};  // {ed0['kind']} x{ed0['count']} @ {hex(cur_v)}{enc_tag}{l_sem_note}")
                     else:
-                        virtual_pseudo_c.append(f"    {op_label}();  // @ {hex(cur_v)}{l_sem_note}")
-            cur_v += stride_c
+                        virtual_pseudo_c.append(f"    {op_label}();  // @ {hex(cur_v)}{enc_tag}{l_sem_note}")
         if blk.get("succs") and not edges_by_from.get(b_hi):
             virtual_pseudo_c.append(f"    goto {blk['succs'][0]};")
     virtual_pseudo_c.append("}")
