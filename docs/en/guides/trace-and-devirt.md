@@ -8,15 +8,20 @@ This guide explains Stage 3 of the pipeline: collecting traces at the right gran
 
 ## Choosing the Right Trace Strategy
 
-Collecting every ARM64 instruction on a 20-million-instruction VMP execution is rarely necessary. `vmp_emu_run` (and `Arm64EmuWorkbench.run_call`) supports three progressively lighter trace modes:
+Collecting every ARM64 instruction on a 100-million-instruction commercial VMP execution is rarely necessary. `vmp_emu_run` (and `Arm64EmuWorkbench.run_call`) supports four progressively lighter trace modes plus three billion-scale pruning primitives:
 
 | `trace_mode` | Mechanism | Relative Speed | Best Use Case |
 | --- | --- | --- | --- |
-| `"dispatcher"` | Targeted zero-overhead hooks at VMP dispatcher PCs (auto-discovered if omitted) capturing `x0..x30`, `sp`, `handlerPc`, and optional `vpc_reg` bytecode bytes | **Fastest** | VMP skeleton profiling (`mode="profile"`), virtual CFG & Pseudo-C recovery, opcode-field correlation |
+| `"heatmap"` | Constant-memory bounded `(from_pc, to_pc)` edge table + time-bucket Jaccard phase segmentation (zero `traceRows` growth) | **Constant-RAM (100M+ insns)** | Automatic phase segmentation, hot edge/dispatcher discovery on 100M+ instruction runs |
+| `"dispatcher"` | Targeted zero-overhead hooks at VMP dispatcher PCs (auto-discovered if omitted) capturing `x0..x30`, `sp`, `handlerPc`, optional `vpc_reg` bytes, and optional `fold_loops=True` online loop compression | **Fastest structured VM trace** | VMP skeleton profiling (`mode="profile"`), virtual CFG & Pseudo-C recovery, 100K-iteration VM loop folding |
 | `"edge"` | `UC_HOOK_BLOCK` non-sequential control-flow transitions (`from -> to`) | **10x–30x faster than `full`** | Million-instruction coverage mapping, dispatcher discovery, TraceDB export & multi-run merging |
 | `"full"` | Per-instruction disassembly + optional `record_mem=True` memory read/write log | Slowest (highest detail) | Fine-grained backward taint slicing (`mode="slice"`), SSA/MBA expression lifting (`mode="lift"`), instruction-level `diff` |
 
-> **Tip**: Start with `trace_mode="dispatcher"` or `trace_mode="edge"` for macro structure, then narrow down with `skip_insns` + `max_trace_rows` + `trace_mode="full"` (`record_mem=True`) only around the window you want to slice or lift.
+### Billion-Scale VMP Workflow (100M+ Instructions)
+
+1. **Locate the active I/O window (`locate_io_window` / `vmp_emu_run(locate_io=True)`)**: Runs bare-metal QEMU-JIT chunks with C-layer address-range read/write watchpoints (zero code/block hooks) to return `recommendedWindow: {checkpointSeq, windowInsns}` instead of guessing `skip_insns`.
+2. **Bare-metal Checkpoint & Instant Window Resume (`capture_checkpoint` / `resume_from_checkpoint` / `checkpoint_seq`)**: Fast-forwards past tens of millions of setup/anti-debug instructions with zero trace hooks, saves a tiny sparse 4 KiB dirty-page snapshot, and resumes instantaneously into `trace_mode="full"` (`record_mem=True`), `trace_mode="dispatcher"`, or `probe_pipeline_stages(..., start_after_seq=...)`.
+3. **Online Loop Folding (`fold_loops=True`)**: In `trace_mode="dispatcher"`, collapses repeating identical VPC loop cycles to the first `fold_loop_keep_iters` (default `2`) + final exit iteration, compressing 300,000+ VM dispatches into dozens of genuine rows while preserving exact Virtual CFG and `virtualPseudoC` lifting.
 
 ---
 

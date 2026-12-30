@@ -92,11 +92,18 @@ Executes an ARM64 function inside `Arm64EmuWorkbench` over a local binary and/or
 | `args` | `array` (max 16) | No | `[]` | Call arguments (`x0..x7` + AAPCS64 stack spills `args[8:]`). Items may be ints/hex strings or typed specs: `{type:"bytes", hex}`, `{type:"cstr", value}`, `{type:"outbuf", size}`, `{type:"jni_env"}`, `{type:"jstring", value}`, `{type:"jbytearray", hex}`, `{type:"jobject", fields}`, `{type:"int", value}`. |
 | `tracer_pid` | `integer` (`>=0`) | No | `0` | Simulated `/proc/self/status` `TracerPid`. |
 | `fixed_time_sec` | `integer` | No | `1798300000` | Deterministic timestamp for `gettimeofday`/`clock_gettime`. |
-| `max_insns` | `integer` (`1..100000000`) | No | `25000000` | Instruction execution budget. |
-| `record_trace` | `boolean` | No | `false` | Record trace rows (auto-enabled by `trace_out`, `export_tracedb_dir`, or `trace_mode` in `{"edge", "dispatcher"}`). |
-| `trace_mode` | `"full" \| "edge" \| "dispatcher"` | No | `"full"` | Tracing strategy. |
+| `max_insns` | `integer` (`1..500000000`) | No | `25000000` | Instruction execution budget. |
+| `record_trace` | `boolean` | No | `false` | Record trace rows (auto-enabled by `trace_out`, `export_tracedb_dir`, or `trace_mode` in `{"edge", "dispatcher", "heatmap"}`). |
+| `trace_mode` | `"full" \| "edge" \| "dispatcher" \| "heatmap"` | No | `"full"` | Tracing strategy (`"heatmap"` keeps constant memory with bounded edges + Jaccard phase segmentation). |
 | `dispatcher_pcs` | `array<string \| integer>` (max 16) | No | Auto | Dispatcher VAs for `trace_mode="dispatcher"` (auto-discovered when omitted). |
 | `vpc_reg` | `string` | No | Auto | Explicit VPC register (e.g., `"x23"`) to capture live bytecode bytes on dispatch. |
+| `fold_loops` | `boolean` | No | `false` | Online loop folding in `trace_mode="dispatcher"`: collapses repeating identical VPC cycles into prefix + exit iterations. |
+| `fold_loop_keep_iters` | `integer` (`1..16`) | No | `2` | Leading iterations preserved before folding when `fold_loops=true`. |
+| `checkpoint_seq` | `integer` (`0..500000000`) | No | `0` | Bare-metal QEMU-JIT fast-forward N instructions (zero trace hooks) before enabling tracing/hooks. |
+| `phase_bucket_insns` | `integer` (`1000..100000000`) | No | `1000000` | Time-slice bucket span for Jaccard phase segmentation in `trace_mode="heatmap"`. |
+| `locate_io` | `boolean` | No | `false` | Run C-layer bare-metal I/O Watchpoint timeline locator on input/output buffers to return `recommendedWindow` without recording full traces. |
+| `chunk_insns` | `integer` (`1000..50000000`) | No | `1000000` | Bare-metal chunk granularity for `locate_io=true`. |
+| `watch_input_ranges`, `watch_output_ranges` | `array<{va, size, label?}>` | No | Auto | Explicit read/write watchpoint ranges for `locate_io=true` (auto-derived from `bytes`/`cstr`/`outbuf` args when omitted). |
 | `record_mem` | `boolean` | No | `false` | Include per-instruction memory accesses in `trace_mode="full"`. |
 | `record_boundaries` | `boolean` | No | `false` | Record external libc/JNI/syscall boundaries (`outMemWrites`). |
 | `replay_boundaries` | `boolean \| string` | No | `false` | Replay boundaries from `bundle/boundaries.json` (`true`) or an explicit JSON file path. |
@@ -206,6 +213,8 @@ Differential black-box/white-box cryptographic probe inside Unicorn.
 | `detect_modified_tables` | `boolean` | No | `true` | Scan static image and live heap for modified Base64 alphabets, modified AES S-Boxes / 256B permutations, and modified MD5/SHA-1/SHA-256/SM3 IVs (`cryptoTables`). |
 | `run_init_arrays` | `boolean` | No | `false` | Execute `.init_array` / `__mod_init_func` constructors before probing. |
 | `run_jni_onload` | `boolean` | No | `false` | Invoke exported `JNI_OnLoad` before probing. |
+| `start_after_seq` | `integer` (`0..500000000`) | No | `0` | Bare-metal fast-forward N instructions before enabling differential stage write hooks. |
+| `max_insns` | `integer` (`1..500000000`) | No | `3000000` | Per-run instruction budget for probing and stage localization. |
 | `arg_template` | `array` (max 16) | No | `null` | Custom ABI template using `$payload_ptr`, `$payload_len`, `$ts`, `$nonce`, `$device_id`, `$out_ptr` or typed args. |
 
 ---

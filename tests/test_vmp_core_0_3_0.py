@@ -50,7 +50,7 @@ def _csel_w(rd: int, rn: int, rm: int, cond_code: int) -> int:
 
 
 def test_v030_version_and_9_mcp_tools_zero_breakage_schema() -> None:
-    assert __version__ == "0.3.0"
+    assert tuple(int(p) for p in __version__.split(".")[:3]) >= (0, 3, 0)
     assert len(VMP_TOOL_NAMES) == 9
 
     for plat in (None, "android", "ios"):

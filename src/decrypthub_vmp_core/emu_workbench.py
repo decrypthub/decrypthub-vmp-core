@@ -165,6 +165,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         self._active_seq_ref: list[int] | None = None
         self._capture_ephemeral: bool = False
         self.ephemeral_buffers: list[dict[str, Any]] = []
+        self._watch_hook_cb: Callable[[bool, int, int, int], None] | None = None
 
         # Map stack, TLS (for stack-protector canary at tpidr_el0+0x28 and Darwin tpidrro_el0), heap, and stub pages
         self.uc.mem_map(_STACK_BASE, _STACK_SIZE, UC_PROT_READ | UC_PROT_WRITE)
@@ -682,6 +683,425 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             pass
         return found[:64]
 
+    def _flush_tb_cache(self) -> None:
+        """Invalidate Unicorn's QEMU TCG translation-block cache so newly added/removed hooks
+        (especially `UC_HOOK_BLOCK` after bare-metal execution) take effect immediately.
+        """
+        if hasattr(self.uc, "ctl_flush_tb"):
+            try:
+                self.uc.ctl_flush_tb()
+            except Exception:
+                pass
+
+    def _setup_call_frame(
+        self,
+        target: str | int,
+        args: list[int] | tuple[int, ...] = (),
+    ) -> int:
+        addr = self.resolve_symbol(target)
+        sp = _STACK_BASE + _STACK_SIZE - 0x4000
+        self.uc.reg_write(A.UC_ARM64_REG_SP, sp)
+        self.uc.reg_write(A.UC_ARM64_REG_X29, sp)
+        self.uc.reg_write(A.UC_ARM64_REG_LR, _SENTINEL)
+        for i in range(8):
+            self.uc.reg_write(_XREGS[i], int(args[i]) if i < len(args) else 0)
+        for i in range(8, len(args)):
+            self.uc.mem_write(sp + (i - 8) * 8, struct.pack("<Q", int(args[i]) & 0xFFFFFFFFFFFFFFFF))
+        return addr
+
+    def locate_io_window(
+        self,
+        target: str | int,
+        args: list[int] | tuple[int, ...] = (),
+        *,
+        input_ranges: list[tuple[int, int] | dict[str, Any]] | tuple[tuple[int, int] | dict[str, Any], ...] = (),
+        output_ranges: list[tuple[int, int] | dict[str, Any]] | tuple[tuple[int, int] | dict[str, Any], ...] = (),
+        chunk_insns: int = 1_000_000,
+        max_insns: int = 500_000_000,
+        max_hits_per_kind: int = 512,
+    ) -> dict[str, Any]:
+        """C-layer bare-metal I/O Watchpoint timeline locator (zero code/block hook overhead).
+
+        Attaches address-filtered `UC_HOOK_MEM_READ` on `input_ranges` and `UC_HOOK_MEM_WRITE`
+        on `output_ranges` (plus stub-level range checks for libc `memcpy`/`SHA256`), then steps
+        bare QEMU-JIT chunks of `chunk_insns` up to `max_insns` to pinpoint the exact instruction
+        window where input bytes are consumed and output bytes are produced — eliminating blind
+        `skip_insns` guessing on 50M-500M+ instruction commercial VMP functions.
+        """
+        def _norm_ranges(raw_list: Any) -> list[tuple[int, int, str]]:
+            out_r: list[tuple[int, int, str]] = []
+            for idx, item in enumerate(raw_list or ()):
+                if isinstance(item, dict):
+                    va_raw = item.get("va", item.get("addr", 0))
+                    va = int(va_raw, 0) if isinstance(va_raw, str) else int(va_raw)
+                    sz = max(1, int(item.get("size", 1)))
+                    lbl = str(item.get("label") or f"range_{idx}")
+                else:
+                    va = int(item[0])
+                    sz = max(1, int(item[1]))
+                    lbl = str(item[2]) if len(item) > 2 else f"range_{idx}"
+                if va >= 0x10000:
+                    out_r.append((va, va + sz - 1, lbl))
+            return out_r
+
+        in_ranges = _norm_ranges(input_ranges)
+        out_ranges = _norm_ranges(output_ranges)
+        chunk_sz = max(1000, min(int(chunk_insns), 50_000_000))
+        budget = max(1, int(max_insns))
+        max_hits = max(1, min(int(max_hits_per_kind), 4096))
+
+        addr = self._setup_call_frame(target, args)
+        chunk_start = [0]
+        chunk_end = [min(chunk_sz, budget)]
+        input_hits: list[dict[str, Any]] = []
+        output_hits: list[dict[str, Any]] = []
+        in_total = [0]
+        out_total = [0]
+        in_first: list[int | None] = [None]
+        in_last: list[int | None] = [None]
+        out_first: list[int | None] = [None]
+        out_last: list[int | None] = [None]
+
+        def _record_hit(is_write: bool, r_idx: int, label: str, maddr: int, msize: int, pc_val: int, source: str) -> None:
+            cs = chunk_start[0]
+            ce = chunk_end[0]
+            fva = pc_val - self.image_slide if (self.image_slide and pc_val >= self.image_slide) else pc_val
+            if is_write:
+                out_total[0] += 1
+                if out_first[0] is None:
+                    out_first[0] = cs
+                out_last[0] = ce
+                if len(output_hits) < max_hits:
+                    output_hits.append({
+                        "rangeIndex": r_idx,
+                        "label": label,
+                        "addr": hex(maddr),
+                        "size": int(msize),
+                        "pc": hex(pc_val),
+                        "fileVa": hex(fva),
+                        "chunkStartSeq": cs,
+                        "chunkEndSeq": ce,
+                        "source": source,
+                    })
+            else:
+                in_total[0] += 1
+                if in_first[0] is None:
+                    in_first[0] = cs
+                in_last[0] = ce
+                if len(input_hits) < max_hits:
+                    input_hits.append({
+                        "rangeIndex": r_idx,
+                        "label": label,
+                        "addr": hex(maddr),
+                        "size": int(msize),
+                        "pc": hex(pc_val),
+                        "fileVa": hex(fva),
+                        "chunkStartSeq": cs,
+                        "chunkEndSeq": ce,
+                        "source": source,
+                    })
+
+        hooks: list[int] = []
+        for idx_r, (lo, hi, lbl) in enumerate(in_ranges):
+            def _make_r(_i: int = idx_r, _l: str = lbl) -> Callable[..., None]:
+                def _on_r(uc_r: Uc, _acc: int, maddr: int, msize: int, _val: int, _u: Any) -> None:
+                    _record_hit(False, _i, _l, maddr, msize, int(uc_r.reg_read(A.UC_ARM64_REG_PC)), "cpu-read")
+                return _on_r
+            hooks.append(self.uc.hook_add(UC_HOOK_MEM_READ, _make_r(), begin=lo, end=hi))
+
+        for idx_r, (lo, hi, lbl) in enumerate(out_ranges):
+            def _make_w(_i: int = idx_r, _l: str = lbl) -> Callable[..., None]:
+                def _on_w(uc_w: Uc, _acc: int, maddr: int, msize: int, _val: int, _u: Any) -> None:
+                    _record_hit(True, _i, _l, maddr, msize, int(uc_w.reg_read(A.UC_ARM64_REG_PC)), "cpu-write")
+                return _on_w
+            hooks.append(self.uc.hook_add(UC_HOOK_MEM_WRITE, _make_w(), begin=lo, end=hi))
+
+        def _on_stub_watch(is_write: bool, maddr: int, msize: int, caller_pc: int) -> None:
+            mhi = maddr + max(1, msize) - 1
+            ranges = out_ranges if is_write else in_ranges
+            for idx_r, (lo, hi, lbl) in enumerate(ranges):
+                if maddr <= hi and mhi >= lo:
+                    _record_hit(is_write, idx_r, lbl, max(maddr, lo), min(mhi, hi) - max(maddr, lo) + 1, caller_pc, "stub")
+
+        prev_watch_cb = self._watch_hook_cb
+        self._watch_hook_cb = _on_stub_watch
+        self._flush_tb_cache()
+
+        cur_pc = addr
+        executed_upper = 0
+        chunks_executed = 0
+        emu_err_msg: str | None = None
+        completed = False
+        try:
+            while executed_upper < budget:
+                step = min(chunk_sz, budget - executed_upper)
+                chunk_start[0] = executed_upper
+                chunk_end[0] = executed_upper + step
+                self.uc.emu_start(cur_pc, _SENTINEL, count=step)
+                chunks_executed += 1
+                cur_pc = int(self.uc.reg_read(A.UC_ARM64_REG_PC))
+                executed_upper += step
+                if cur_pc == _SENTINEL:
+                    completed = True
+                    break
+        except UcError as exc:
+            emu_err_msg = str(exc)
+            cur_pc = int(self.uc.reg_read(A.UC_ARM64_REG_PC))
+        finally:
+            self._watch_hook_cb = prev_watch_cb
+            for h in hooks:
+                self.uc.hook_del(h)
+            self._flush_tb_cache()
+
+        starts = [v for v in (in_first[0], out_first[0]) if v is not None]
+        ends = [v for v in (in_last[0], out_last[0]) if v is not None]
+        rec_window: dict[str, Any] | None = None
+        if starts and ends:
+            w_start = min(starts)
+            w_end = max(ends)
+            rec_window = {
+                "checkpointSeq": w_start,
+                "windowInsns": max(chunk_sz, w_end - w_start),
+                "firstIoChunkStart": w_start,
+                "lastIoChunkEnd": w_end,
+                "rationale": (
+                    f"Fast-forward bare-metal to checkpoint_seq={w_start} and capture max_insns={max(chunk_sz, w_end - w_start)} "
+                    "to focus fine-grained trace/slicing strictly on the active I/O window."
+                ),
+            }
+
+        return {
+            "target": hex(addr),
+            "completed": completed,
+            "stopReason": "uc_error" if emu_err_msg else ("returned" if completed else "max_insns_reached"),
+            **({"error": emu_err_msg} if emu_err_msg else {}),
+            "endPc": hex(cur_pc),
+            "returnX0": int(self.uc.reg_read(A.UC_ARM64_REG_X0)),
+            "chunkInsns": chunk_sz,
+            "chunksExecuted": chunks_executed,
+            "totalApproxInsns": executed_upper,
+            "inputRanges": [{"label": lbl, "va": hex(lo), "size": hi - lo + 1} for lo, hi, lbl in in_ranges],
+            "outputRanges": [{"label": lbl, "va": hex(lo), "size": hi - lo + 1} for lo, hi, lbl in out_ranges],
+            "inputHitCount": in_total[0],
+            "outputHitCount": out_total[0],
+            "inputFirstReadSeq": in_first[0],
+            "inputLastReadSeq": in_last[0],
+            "outputFirstWriteSeq": out_first[0],
+            "outputLastWriteSeq": out_last[0],
+            "recommendedWindow": rec_window,
+            "inputHits": input_hits,
+            "outputHits": output_hits,
+        }
+
+    def capture_checkpoint(
+        self,
+        target: str | int,
+        args: list[int] | tuple[int, ...] = (),
+        *,
+        target_seq: int,
+        base_snapshot: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Bare-metal QEMU-JIT fast-forward `target_seq` instructions (zero trace hooks), then
+        capture a reusable sparse 4 KiB dirty-page + CPU-context checkpoint for instant window resume.
+        """
+        seq_goal = max(0, int(target_seq))
+        base_snap = base_snapshot if base_snapshot is not None else self.capture_clean_state()
+        addr = self._setup_call_frame(target, args)
+
+        emu_err_msg: str | None = None
+        if seq_goal > 0:
+            try:
+                self.uc.emu_start(addr, _SENTINEL, count=seq_goal)
+            except UcError as exc:
+                emu_err_msg = str(exc)
+
+        cur_pc = int(self.uc.reg_read(A.UC_ARM64_REG_PC))
+        cur_sp = int(self.uc.reg_read(A.UC_ARM64_REG_SP))
+        cpu_ctx = self.uc.context_save()
+        zero_page = b"\x00" * _PAGE
+        dirty_pages: dict[int, bytes] = {}
+
+        # 1. Sparse non-zero stack pages (from max(_STACK_BASE, sp - 64 KiB) to stack top)
+        st_top = _STACK_BASE + _STACK_SIZE
+        st_lo = max(_STACK_BASE, _align_down(cur_sp - 0x10000))
+        st_blob = bytes(self.uc.mem_read(st_lo, st_top - st_lo))
+        for off in range(0, len(st_blob), _PAGE):
+            pg = st_blob[off:off + _PAGE]
+            if pg != zero_page:
+                dirty_pages[st_lo + off] = pg
+
+        # 2. Writable image segments diffed against base_snap
+        base_wr_map = {va: blob for va, blob in base_snap.get("wr_segs", ())}
+        for va, base_blob in base_wr_map.items():
+            try:
+                cur_blob = bytes(self.uc.mem_read(va, len(base_blob)))
+            except Exception:
+                continue
+            if cur_blob == base_blob:
+                continue
+            p_start = _align_down(va)
+            p_end = _align_up(va + len(base_blob))
+            for pva in range(p_start, p_end, _PAGE):
+                try:
+                    cur_pg = bytes(self.uc.mem_read(pva, _PAGE))
+                except Exception:
+                    continue
+                ov_lo = max(pva, va)
+                ov_hi = min(pva + _PAGE, va + len(base_blob))
+                if cur_pg[ov_lo - pva:ov_hi - pva] != base_blob[ov_lo - va:ov_hi - va]:
+                    dirty_pages[pva] = cur_pg
+
+        # 3. Active heap diffed against base_snap heap prefix
+        base_heap = base_snap.get("heap_prefix") or b""
+        heap_end = _align_up(max(self._heap_cursor, _HEAP_BASE + len(base_heap)))
+        heap_len = min(heap_end - _HEAP_BASE, 16 * 1024 * 1024)
+        if heap_len > 0:
+            cur_heap = bytes(self.uc.mem_read(_HEAP_BASE, heap_len))
+            for off in range(0, heap_len, _PAGE):
+                cur_pg = cur_heap[off:off + _PAGE]
+                if off < len(base_heap):
+                    base_pg = base_heap[off:off + _PAGE].ljust(_PAGE, b"\x00")
+                    if cur_pg != base_pg:
+                        dirty_pages[_HEAP_BASE + off] = cur_pg
+                elif cur_pg != zero_page:
+                    dirty_pages[_HEAP_BASE + off] = cur_pg
+
+        # 4. TLS + anonymous mmap regions
+        tls_blob = bytes(self.uc.mem_read(_TLS_BASE, _PAGE * 4))
+        for off in range(0, len(tls_blob), _PAGE):
+            pg = tls_blob[off:off + _PAGE]
+            if pg != zero_page:
+                dirty_pages[_TLS_BASE + off] = pg
+        for m_va, m_sz in self._mmap_regions.items():
+            cap = min(int(m_sz), 4 * 1024 * 1024)
+            try:
+                m_blob = bytes(self.uc.mem_read(m_va, cap))
+            except Exception:
+                continue
+            for off in range(0, len(m_blob), _PAGE):
+                pg = m_blob[off:off + _PAGE]
+                if len(pg) == _PAGE and pg != zero_page:
+                    dirty_pages[m_va + off] = pg
+
+        cur_fva = cur_pc - self.image_slide if (self.image_slide and cur_pc >= self.image_slide) else cur_pc
+        return {
+            "target": hex(addr),
+            "seq": seq_goal,
+            "pc": cur_pc,
+            "pcHex": hex(cur_pc),
+            "fileVa": hex(cur_fva),
+            "sp": cur_sp,
+            "completed": (emu_err_msg is None) and (cur_pc == _SENTINEL),
+            **({"error": emu_err_msg} if emu_err_msg else {}),
+            "dirtyPageCount": len(dirty_pages),
+            "dirtyBytes": len(dirty_pages) * _PAGE,
+            "cpu_ctx": cpu_ctx,
+            "dirty_pages": dirty_pages,
+            "base_snapshot": base_snap,
+            "heap_cursor": self._heap_cursor,
+            "allocs": dict(self._allocs),
+            "free_list": list(self._free_list),
+            "mmap_regions": dict(self._mmap_regions),
+            "pthread_once": set(self._pthread_once_done),
+            "pthread_keys": dict(getattr(self, "_pthread_keys", {})),
+            "fds": dict(self._fds),
+            "next_fd": self._next_fd,
+            "jni_objects": dict(self._jni_objects),
+            "jni_next_handle": self._jni_next_handle,
+        }
+
+    def restore_checkpoint(self, ckpt: dict[str, Any]) -> None:
+        """Restore CPU registers and sparse dirty memory pages from `capture_checkpoint()`."""
+        prev_heap_cursor = self._heap_cursor
+        prev_sp = int(self.uc.reg_read(A.UC_ARM64_REG_SP))
+        base_snap = ckpt.get("base_snapshot")
+        if base_snap is not None:
+            self.restore_clean_state(base_snap)
+
+        # Zero any stack/heap tail dirtied by a prior post-checkpoint run
+        st_top = _STACK_BASE + _STACK_SIZE
+        clr_lo = max(_STACK_BASE, _align_down(min(prev_sp, int(ckpt["sp"])) - 0x10000))
+        if st_top > clr_lo:
+            self._zero_mem_chunked(clr_lo, st_top - clr_lo)
+        ckpt_heap = int(ckpt["heap_cursor"])
+        if prev_heap_cursor > ckpt_heap:
+            self._zero_mem_chunked(ckpt_heap, prev_heap_cursor - ckpt_heap)
+
+        for m_va, m_sz in (ckpt.get("mmap_regions") or {}).items():
+            self._map_missing_range(int(m_va), int(m_va) + max(int(m_sz), _PAGE), UC_PROT_ALL)
+        for pva, pg_bytes in (ckpt.get("dirty_pages") or {}).items():
+            self._map_missing_range(int(pva), int(pva) + len(pg_bytes), UC_PROT_ALL)
+            self.uc.mem_write(int(pva), pg_bytes)
+
+        self._heap_cursor = ckpt_heap
+        self._allocs = dict(ckpt.get("allocs") or {})
+        self._free_list = list(ckpt.get("free_list") or [])
+        self._mmap_regions = dict(ckpt.get("mmap_regions") or {})
+        self._pthread_once_done = set(ckpt.get("pthread_once") or set())
+        if hasattr(self, "_pthread_keys"):
+            self._pthread_keys = dict(ckpt.get("pthread_keys") or {})
+        self._fds = dict(ckpt.get("fds") or {})
+        self._next_fd = int(ckpt.get("next_fd", 32))
+        self._jni_objects = dict(ckpt.get("jni_objects") or {})
+        self._jni_next_handle = int(ckpt.get("jni_next_handle", 0x1001))
+        self.uc.context_restore(ckpt["cpu_ctx"])
+        self.syscalls.clear()
+        self.stub_calls.clear()
+        self._jni_calls.clear()
+
+    def resume_from_checkpoint(
+        self,
+        ckpt: dict[str, Any],
+        *,
+        max_insns: int = 2_000_000,
+        record_trace: bool = True,
+        record_mem: bool = False,
+        trace_mode: str = "full",
+        dispatcher_pcs: list[int | str] | None = None,
+        vpc_reg: str | None = None,
+        vpc_bytes_len: int = 32,
+        fold_loops: bool = False,
+        fold_loop_keep_iters: int = 2,
+        max_heatmap_edges: int = 65536,
+        phase_bucket_insns: int = 1_000_000,
+        record_boundaries: bool = False,
+        replay_boundaries: list[dict[str, Any]] | None = None,
+        capture_ephemeral_buffers: bool | None = None,
+        scan_aes_schedules: bool = True,
+        max_trace_rows: int = 262144,
+        skip_insns: int = 0,
+        count_insns: bool = True,
+        hook_pcs: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Restore a sparse checkpoint and resume execution with full tracing/analysis hooks."""
+        self.restore_checkpoint(ckpt)
+        res = self._execute_with_hooks(
+            start_pc=int(ckpt["pc"]),
+            target_hex=str(ckpt.get("target") or hex(int(ckpt["pc"]))),
+            initial_seq=int(ckpt.get("seq", 0)),
+            max_insns=max_insns,
+            record_trace=record_trace,
+            record_mem=record_mem,
+            trace_mode=trace_mode,
+            dispatcher_pcs=dispatcher_pcs,
+            vpc_reg=vpc_reg,
+            vpc_bytes_len=vpc_bytes_len,
+            fold_loops=fold_loops,
+            fold_loop_keep_iters=fold_loop_keep_iters,
+            max_heatmap_edges=max_heatmap_edges,
+            phase_bucket_insns=phase_bucket_insns,
+            record_boundaries=record_boundaries,
+            replay_boundaries=replay_boundaries,
+            capture_ephemeral_buffers=capture_ephemeral_buffers,
+            scan_aes_schedules=scan_aes_schedules,
+            max_trace_rows=max_trace_rows,
+            skip_insns=skip_insns,
+            count_insns=count_insns,
+            hook_pcs=hook_pcs,
+        )
+        res["resumedFromCheckpointSeq"] = int(ckpt.get("seq", 0))
+        return res
+
     def run_call(
         self,
         target: str | int,
@@ -694,6 +1114,110 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         dispatcher_pcs: list[int | str] | None = None,
         vpc_reg: str | None = None,
         vpc_bytes_len: int = 32,
+        fold_loops: bool = False,
+        fold_loop_keep_iters: int = 2,
+        max_heatmap_edges: int = 65536,
+        phase_bucket_insns: int = 1_000_000,
+        checkpoint_seq: int = 0,
+        record_boundaries: bool = False,
+        replay_boundaries: list[dict[str, Any]] | None = None,
+        capture_ephemeral_buffers: bool | None = None,
+        scan_aes_schedules: bool = True,
+        max_trace_rows: int = 262144,
+        skip_insns: int = 0,
+        count_insns: bool = False,
+        hook_pcs: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        addr = self._setup_call_frame(target, args)
+        ff_seq = max(0, int(checkpoint_seq))
+        start_pc = addr
+        if ff_seq > 0:
+            try:
+                self.uc.emu_start(addr, _SENTINEL, count=ff_seq)
+            except UcError as exc:
+                end_pc = int(self.uc.reg_read(A.UC_ARM64_REG_PC))
+                return {
+                    "target": hex(addr),
+                    "returnX0": int(self.uc.reg_read(A.UC_ARM64_REG_X0)),
+                    "completed": False,
+                    "endPc": hex(end_pc),
+                    "stopReason": "uc_error",
+                    "error": f"checkpoint fast-forward failed: {exc}",
+                    "checkpointSeq": ff_seq,
+                    "traceMode": "none",
+                    "executedInsns": ff_seq,
+                    "memoryMap": self.memory_map_summary(),
+                    "syscalls": list(self.syscalls),
+                    "jniCalls": list(self._jni_calls),
+                    "lazyPagesFetched": list(self.lazy_pages_fetched),
+                    "aesSchedules": self.scan_live_aes_schedules() if scan_aes_schedules else list(self.aes_schedules_captured),
+                    "traceRows": [],
+                }
+            start_pc = int(self.uc.reg_read(A.UC_ARM64_REG_PC))
+            if start_pc == _SENTINEL:
+                live_scheds = self.scan_live_aes_schedules() if scan_aes_schedules else list(self.aes_schedules_captured)
+                return {
+                    "target": hex(addr),
+                    "returnX0": int(self.uc.reg_read(A.UC_ARM64_REG_X0)),
+                    "completed": True,
+                    "endPc": hex(start_pc),
+                    "stopReason": "returned_during_checkpoint_fast_forward",
+                    "checkpointSeq": ff_seq,
+                    "traceMode": (trace_mode or "full").strip().lower() if record_trace else "none",
+                    "executedInsns": ff_seq,
+                    "memoryMap": self.memory_map_summary(),
+                    "syscalls": list(self.syscalls),
+                    "jniCalls": list(self._jni_calls),
+                    "lazyPagesFetched": list(self.lazy_pages_fetched),
+                    "aesSchedules": live_scheds,
+                    "traceRows": [],
+                }
+
+        res = self._execute_with_hooks(
+            start_pc=start_pc,
+            target_hex=hex(addr),
+            initial_seq=ff_seq,
+            max_insns=max_insns,
+            record_trace=record_trace,
+            record_mem=record_mem,
+            trace_mode=trace_mode,
+            dispatcher_pcs=dispatcher_pcs,
+            vpc_reg=vpc_reg,
+            vpc_bytes_len=vpc_bytes_len,
+            fold_loops=fold_loops,
+            fold_loop_keep_iters=fold_loop_keep_iters,
+            max_heatmap_edges=max_heatmap_edges,
+            phase_bucket_insns=phase_bucket_insns,
+            record_boundaries=record_boundaries,
+            replay_boundaries=replay_boundaries,
+            capture_ephemeral_buffers=capture_ephemeral_buffers,
+            scan_aes_schedules=scan_aes_schedules,
+            max_trace_rows=max_trace_rows,
+            skip_insns=skip_insns,
+            count_insns=count_insns,
+            hook_pcs=hook_pcs,
+        )
+        if ff_seq > 0:
+            res["checkpointSeq"] = ff_seq
+        return res
+
+    def _execute_with_hooks(
+        self,
+        *,
+        start_pc: int,
+        target_hex: str,
+        initial_seq: int = 0,
+        max_insns: int = 25_000_000,
+        record_trace: bool = False,
+        record_mem: bool = False,
+        trace_mode: str = "full",
+        dispatcher_pcs: list[int | str] | None = None,
+        vpc_reg: str | None = None,
+        vpc_bytes_len: int = 32,
+        fold_loops: bool = False,
+        fold_loop_keep_iters: int = 2,
+        max_heatmap_edges: int = 65536,
+        phase_bucket_insns: int = 1_000_000,
         record_boundaries: bool = False,
         replay_boundaries: list[dict[str, Any]] | None = None,
         capture_ephemeral_buffers: bool | None = None,
@@ -704,27 +1228,19 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         hook_pcs: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         mode = (trace_mode or "full").strip().lower()
-        if mode not in {"full", "edge", "dispatcher"}:
-            raise ValueError(f"trace_mode must be 'full', 'edge', or 'dispatcher' (got {trace_mode!r})")
-        if mode in {"edge", "dispatcher"}:
+        if mode not in {"full", "edge", "dispatcher", "heatmap"}:
+            raise ValueError(f"trace_mode must be 'full', 'edge', 'dispatcher', or 'heatmap' (got {trace_mode!r})")
+        if mode in {"edge", "dispatcher", "heatmap"} or record_mem:
             record_trace = True
         max_trace_rows = max(1, min(int(max_trace_rows), 2_000_000))
         want_ephemeral = (mode == "dispatcher") if capture_ephemeral_buffers is None else bool(capture_ephemeral_buffers)
 
-        addr = self.resolve_symbol(target)
-        sp = _STACK_BASE + _STACK_SIZE - 0x4000
-        self.uc.reg_write(A.UC_ARM64_REG_SP, sp)
-        self.uc.reg_write(A.UC_ARM64_REG_X29, sp)
-        self.uc.reg_write(A.UC_ARM64_REG_LR, _SENTINEL)
-        for i in range(8):
-            self.uc.reg_write(_XREGS[i], int(args[i]) if i < len(args) else 0)
-        for i in range(8, len(args)):
-            self.uc.mem_write(sp + (i - 8) * 8, struct.pack("<Q", int(args[i]) & 0xFFFFFFFFFFFFFFFF))
-
         trace_rows: list[dict[str, Any]] = []
         hook_hits: list[dict[str, Any]] = []
         hooks: list[int] = []
-        insn_count = [0]
+        insn_count = [int(initial_seq)]
+        heatmap_state: dict[str, Any] | None = None
+        loop_fold_state: dict[str, Any] | None = None
 
         prev_rec_boundaries = self._record_boundaries
         prev_replay = self._replay_boundaries
@@ -832,7 +1348,59 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
 
                 hooks.append(self.uc.hook_add(UC_HOOK_CODE, _make_bp(), begin=hpc, end=hpc))
 
-        if record_trace and mode == "edge":
+        if record_trace and mode == "heatmap":
+            hm_cap = max(256, min(int(max_heatmap_edges), 262144))
+            bucket_span = max(1000, int(phase_bucket_insns))
+            prev_block_end_h: list[int | None] = [None]
+            edge_tbl: dict[tuple[int, int], list[int]] = {}
+            block_hits: dict[int, int] = {}
+            hm_meta = {"transitions": 0, "overflow": 0, "bucket_span": bucket_span}
+            buckets: list[tuple[int, int, set[int]]] = []
+            cur_bucket_idx = [-1]
+
+            def _on_heatmap_block(_uc: Uc, pc: int, size: int, _u: Any) -> None:
+                if _STUB_BASE <= pc < _STUB_BASE + _STUB_SIZE:
+                    return
+                block_insns = max(1, size // 4)
+                seq = insn_count[0]
+                insn_count[0] = seq + block_insns
+                prev_end = prev_block_end_h[0]
+                prev_block_end_h[0] = pc + size
+                if seq < skip_insns:
+                    return
+                if pc in block_hits:
+                    block_hits[pc] += 1
+                elif len(block_hits) < hm_cap:
+                    block_hits[pc] = 1
+                b_idx = (seq - skip_insns) // bucket_span
+                if b_idx != cur_bucket_idx[0] and len(buckets) < 512:
+                    cur_bucket_idx[0] = b_idx
+                    buckets.append((seq, seq + block_insns, {pc}))
+                elif buckets:
+                    b_s, _b_e, b_set = buckets[-1]
+                    if len(b_set) < 4096:
+                        b_set.add(pc)
+                    buckets[-1] = (b_s, seq + block_insns, b_set)
+                if prev_end is not None and prev_end != pc:
+                    hm_meta["transitions"] += 1
+                    ek = (prev_end - 4, pc)
+                    rec_e = edge_tbl.get(ek)
+                    if rec_e is not None:
+                        rec_e[0] += 1
+                        rec_e[2] = seq
+                    elif len(edge_tbl) < hm_cap:
+                        edge_tbl[ek] = [1, seq, seq]
+                    else:
+                        hm_meta["overflow"] += 1
+
+            hooks.append(self.uc.hook_add(UC_HOOK_BLOCK, _on_heatmap_block))
+            heatmap_state = {
+                "edge_tbl": edge_tbl,
+                "block_hits": block_hits,
+                "buckets": buckets,
+                "meta": hm_meta,
+            }
+        elif record_trace and mode == "edge":
             prev_block_end: list[int | None] = [None]
             edge_idx = [0]
 
@@ -893,6 +1461,108 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
 
             hooks.append(self.uc.hook_add(UC_HOOK_BLOCK, _on_disp_block))
 
+            keep_iters = max(1, min(int(fold_loop_keep_iters), 16))
+            max_period = 64
+            recent_sigs: list[tuple[str, str]] = []
+            folded_loops: list[dict[str, Any]] = []
+            fold_totals = {"iters": 0, "suppressed": 0}
+            active_loop: list[dict[str, Any] | None] = [None]
+            if fold_loops:
+                loop_fold_state = {
+                    "keep_iters": keep_iters,
+                    "active_loop": active_loop,
+                    "folded_loops": folded_loops,
+                    "totals": fold_totals,
+                }
+
+            def _flush_active_loop() -> None:
+                al = active_loop[0]
+                if al is None:
+                    return
+                active_loop[0] = None
+                iters_f = int(al["iters_folded"])
+                if iters_f > 0:
+                    fold_totals["iters"] += iters_f
+                    fold_totals["suppressed"] += int(al["suppressed_rows"])
+                    folded_loops.append({
+                        "startVpc": al["pattern"][0][0],
+                        "period": al["period"],
+                        "keptPrefixIters": keep_iters,
+                        "foldedIterations": iters_f,
+                        "suppressedRows": int(al["suppressed_rows"]),
+                        "firstFoldedSeq": al["first_seq"],
+                        "lastFoldedSeq": al["last_seq"],
+                    })
+                    last_rows = al["last_iter_rows"]
+                    if last_rows:
+                        last_rows[0]["foldedPrecedingIters"] = iters_f
+                        for lr_row in last_rows:
+                            if len(trace_rows) < max_trace_rows:
+                                lr_row["dispatchIndex"] = len(trace_rows)
+                                trace_rows.append(lr_row)
+                for pr_row in al["partial_rows"]:
+                    if len(trace_rows) < max_trace_rows:
+                        pr_row["dispatchIndex"] = len(trace_rows)
+                        trace_rows.append(pr_row)
+
+            def _append_disp_row(row_d: dict[str, Any]) -> None:
+                if not fold_loops:
+                    if len(trace_rows) < max_trace_rows:
+                        row_d["dispatchIndex"] = len(trace_rows)
+                        trace_rows.append(row_d)
+                    return
+                sig = (str(row_d.get("vpcAddr") or row_d["dispatchPc"]), str(row_d["handlerPc"]))
+                al = active_loop[0]
+                if al is not None:
+                    pat = al["pattern"]
+                    pos = al["pos"]
+                    if sig == pat[pos]:
+                        al["partial_rows"].append(row_d)
+                        pos += 1
+                        if pos == al["period"]:
+                            al["pos"] = 0
+                            al["iters_folded"] += 1
+                            al["suppressed_rows"] += al["period"]
+                            al["last_seq"] = row_d["seq"]
+                            al["last_iter_rows"] = al["partial_rows"]
+                            al["partial_rows"] = []
+                        else:
+                            al["pos"] = pos
+                        return
+                    _flush_active_loop()
+                    recent_sigs.clear()
+
+                if len(trace_rows) < max_trace_rows:
+                    row_d["dispatchIndex"] = len(trace_rows)
+                    trace_rows.append(row_d)
+                recent_sigs.append(sig)
+                if len(recent_sigs) > max_period * (keep_iters + 1):
+                    del recent_sigs[:-max_period * (keep_iters + 1)]
+                n_s = len(recent_sigs)
+                for p in range(1, min(max_period, n_s // keep_iters) + 1):
+                    if recent_sigs[n_s - 1] != recent_sigs[n_s - 1 - p]:
+                        continue
+                    tail_p = recent_sigs[n_s - p:n_s]
+                    if all(
+                        recent_sigs[n_s - (k + 1) * p:n_s - k * p] == tail_p
+                        for k in range(1, keep_iters)
+                    ):
+                        active_loop[0] = {
+                            "pattern": tuple(tail_p),
+                            "period": p,
+                            "pos": 0,
+                            "iters_folded": 0,
+                            "suppressed_rows": 0,
+                            "first_seq": row_d["seq"],
+                            "last_seq": row_d["seq"],
+                            "last_iter_rows": [],
+                            "partial_rows": [],
+                        }
+                        break
+
+            if loop_fold_state is not None:
+                loop_fold_state["flush"] = _flush_active_loop
+
             for dpc in resolved_dpcs:
                 tgt_reg = self._decode_branch_target_reg(dpc)
                 hint_idx, hint_pre_delta = self._infer_pre_dispatch_vpc_hint(dpc)
@@ -909,7 +1579,9 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
 
                     def _on_disp(uc_d: Uc, _pc: int, _sz: int, _u: Any) -> None:
                         seq = insn_count[0]
-                        if seq < skip_insns or len(trace_rows) >= max_trace_rows:
+                        if seq < skip_insns:
+                            return
+                        if not fold_loops and len(trace_rows) >= max_trace_rows:
                             return
                         raw_regs = [int(uc_d.reg_read(rc)) for rc in _XREGS]
                         regs_list = [hex(v) for v in raw_regs]
@@ -940,7 +1612,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                                     row_d["vpcBytesHex"] = v_raw.hex()
                                 except Exception:
                                     pass
-                        trace_rows.append(row_d)
+                        _append_disp_row(row_d)
                     return _on_disp
 
                 hooks.append(self.uc.hook_add(UC_HOOK_CODE, _make_disp_hook(), begin=dpc, end=dpc))
@@ -1022,8 +1694,10 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
 
         emu_err_msg: str | None = None
         crash_diag: dict[str, Any] | None = None
+        if hooks:
+            self._flush_tb_cache()
         try:
-            self.uc.emu_start(addr, _SENTINEL, count=max_insns)
+            self.uc.emu_start(start_pc, _SENTINEL, count=max_insns)
         except UcError as exc:
             emu_err_msg = str(exc)
             crash_pc = int(self.uc.reg_read(A.UC_ARM64_REG_PC))
@@ -1049,8 +1723,12 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                 ],
             }
         finally:
+            if loop_fold_state is not None and "flush" in loop_fold_state:
+                loop_fold_state["flush"]()
             for h in hooks:
                 self.uc.hook_del(h)
+            if hooks:
+                self._flush_tb_cache()
             replay_summary = dict(self._replay_stats) if self._replay_boundaries is not None else None
             self._record_boundaries = prev_rec_boundaries
             self._replay_boundaries = prev_replay
@@ -1065,7 +1743,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         completed = (emu_err_msg is None) and (end_pc == _SENTINEL)
         live_scheds = self.scan_live_aes_schedules() if scan_aes_schedules else list(self.aes_schedules_captured)
         out: dict[str, Any] = {
-            "target": hex(addr),
+            "target": target_hex,
             "returnX0": int(self.uc.reg_read(A.UC_ARM64_REG_X0)),
             "completed": completed,
             "endPc": hex(end_pc),
@@ -1077,7 +1755,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                 {
                     "executedInsnsAccuracy": "block-hook-lower-bound (QEMU TCG chains tight direct loops; all indirect/VMP branches are captured)"
                 }
-                if (record_trace and mode in {"edge", "dispatcher"}) or (not record_trace and count_insns)
+                if (record_trace and mode in {"edge", "dispatcher", "heatmap"}) or (not record_trace and count_insns)
                 else {}
             ),
             "memoryMap": self.memory_map_summary(),
@@ -1088,6 +1766,119 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             "aesSchedules": live_scheds,
             "traceRows": trace_rows,
         }
+        if heatmap_state is not None:
+            edge_tbl = heatmap_state["edge_tbl"]
+            block_hits = heatmap_state["block_hits"]
+            buckets = heatmap_state["buckets"]
+            hm_meta = heatmap_state["meta"]
+            slide = self.image_slide
+
+            def _fva(v: int) -> str:
+                return hex(v - slide) if (slide and v >= slide) else hex(v)
+
+            sorted_edges = sorted(edge_tbl.items(), key=lambda kv: (-kv[1][0], kv[1][1]))
+            top_edges = [
+                {
+                    "from": hex(fk),
+                    "to": hex(tk),
+                    "fromFileVa": _fva(fk),
+                    "toFileVa": _fva(tk),
+                    "hits": vals[0],
+                    "firstSeq": vals[1],
+                    "lastSeq": vals[2],
+                }
+                for (fk, tk), vals in sorted_edges[:64]
+            ]
+            by_src: dict[int, list[tuple[int, int, int, int]]] = {}
+            for (fk, tk), vals in edge_tbl.items():
+                by_src.setdefault(fk, []).append((tk, vals[0], vals[1], vals[2]))
+            disp_cands: list[dict[str, Any]] = []
+            for src_pc, tgts in by_src.items():
+                out_deg = len(tgts)
+                if out_deg < 2:
+                    continue
+                is_indirect_br = False
+                if out_deg == 2:
+                    try:
+                        raw_br = bytes(self.uc.mem_read(src_pc, 4))
+                        dis_br = list(self.md.disasm(raw_br, src_pc))
+                        if dis_br and dis_br[0].mnemonic.lower() in {"br", "braa", "braaz", "brab", "brabz"}:
+                            is_indirect_br = True
+                    except Exception:
+                        pass
+                if out_deg >= 3 or is_indirect_br:
+                    tot_h = sum(t[1] for t in tgts)
+                    disp_cands.append({
+                        "pc": hex(src_pc),
+                        "fileVa": _fva(src_pc),
+                        "kind": "centralized-dispatcher" if out_deg >= 3 else "threaded-indirect-br",
+                        "outDegree": out_deg,
+                        "totalHits": tot_h,
+                        "firstSeq": min(t[2] for t in tgts),
+                        "lastSeq": max(t[3] for t in tgts),
+                        "sampleTargets": [hex(t[0]) for t in sorted(tgts, key=lambda x: -x[1])[:8]],
+                    })
+            disp_cands.sort(key=lambda d: (-d["totalHits"] * d["outDegree"], -d["outDegree"]))
+
+            phases: list[dict[str, Any]] = []
+            for b_s, b_e, b_set in buckets:
+                if not phases:
+                    phases.append({
+                        "startSeq": b_s,
+                        "endSeq": b_e,
+                        "_blocks": set(b_set),
+                        "_last_bucket": set(b_set),
+                        "jaccardFromPrev": None,
+                    })
+                    continue
+                prev_b = phases[-1]["_last_bucket"]
+                union_sz = len(prev_b | b_set)
+                jac = (len(prev_b & b_set) / union_sz) if union_sz else 1.0
+                if jac < 0.35:
+                    phases.append({
+                        "startSeq": b_s,
+                        "endSeq": b_e,
+                        "_blocks": set(b_set),
+                        "_last_bucket": set(b_set),
+                        "jaccardFromPrev": round(jac, 3),
+                    })
+                else:
+                    phases[-1]["endSeq"] = b_e
+                    phases[-1]["_blocks"].update(b_set)
+                    phases[-1]["_last_bucket"] = set(b_set)
+
+            exec_phases = []
+            for idx_p, ph in enumerate(phases[:64]):
+                blks = ph["_blocks"]
+                hot_b = sorted(blks, key=lambda b: -block_hits.get(b, 0))[:6]
+                exec_phases.append({
+                    "phaseIndex": idx_p,
+                    "startSeq": ph["startSeq"],
+                    "endSeq": ph["endSeq"],
+                    "uniqueBlocks": len(blks),
+                    "jaccardFromPrev": ph["jaccardFromPrev"],
+                    "sampleHotBlocks": [{"va": hex(b), "fileVa": _fva(b), "hits": block_hits.get(b, 0)} for b in hot_b],
+                })
+
+            out["heatmap"] = {
+                "uniqueEdges": len(edge_tbl),
+                "uniqueBlocks": len(block_hits),
+                "totalEdgeTransitions": hm_meta["transitions"],
+                "edgeTableOverflow": hm_meta["overflow"],
+                "phaseBucketInsns": hm_meta["bucket_span"],
+                "topEdges": top_edges,
+                "topDispatchers": disp_cands[:16],
+                "executionPhases": exec_phases,
+            }
+        if loop_fold_state is not None:
+            out["loopFolding"] = {
+                "enabled": True,
+                "keepIters": loop_fold_state["keep_iters"],
+                "foldedLoopsCount": len(loop_fold_state["folded_loops"]),
+                "totalFoldedIterations": loop_fold_state["totals"]["iters"],
+                "suppressedRows": loop_fold_state["totals"]["suppressed"],
+                "loops": loop_fold_state["folded_loops"][:32],
+            }
         if record_boundaries:
             out["boundaries"] = list(self._boundary_events)
         if replay_summary is not None:

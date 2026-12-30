@@ -39,6 +39,20 @@ from .oracle_verifier import (
     make_subprocess_candidate,
     verify_oracle_parity,
 )
+from .pkg_updater import (
+    CORE_PACKAGE_NAME,
+    DEFAULT_VERSION_SOURCES,
+    build_dual_upgrade_commands,
+    build_mcp_update_notice,
+    check_dual_package_updates,
+    compare_versions,
+    detect_cli_install_method,
+    fetch_latest_package_version,
+    is_newer_version,
+    parse_latest_from_payload,
+    parse_version_tuple,
+    run_dual_upgrade,
+)
 from .stage_profiler import detect_modified_crypto_tables, probe_pipeline_stages
 from .trace_analysis import (
     analyze_vmp_rows,
@@ -54,13 +68,15 @@ from .trace_analysis import (
     slice_trace_rows,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "__version__",
     "Arm64EmuWorkbench",
     "BinaryIndexCache",
     "BundleSegment",
+    "CORE_PACKAGE_NAME",
+    "DEFAULT_VERSION_SOURCES",
     "EmuBundle",
     "LiveBridge",
     "LoadedImage",
@@ -69,16 +85,23 @@ __all__ = [
     "VMP_TOOL_NAMES",
     "analyze_binary_vmp",
     "analyze_vmp_rows",
+    "build_dual_upgrade_commands",
+    "build_mcp_update_notice",
+    "check_dual_package_updates",
     "cluster_interpreter_calls",
+    "compare_versions",
     "deflatten_cff_function",
+    "detect_cli_install_method",
     "detect_modified_crypto_tables",
     "detect_x30_dispatchers",
     "diff_trace_rows",
     "dispatch_vmp_tool",
     "export_tracedb",
+    "fetch_latest_package_version",
     "fold_vm_stream",
     "generate_test_vectors",
     "index_macho_cfstrings",
+    "is_newer_version",
     "lift_trace_slice",
     "load_binary",
     "load_python_candidate",
@@ -87,8 +110,11 @@ __all__ = [
     "make_subprocess_candidate",
     "merge_tracedbs",
     "normalize_trace_row",
+    "parse_latest_from_payload",
+    "parse_version_tuple",
     "probe_pipeline_stages",
     "profile_vm_architecture",
+    "run_dual_upgrade",
     "scan_buffer_aes128_schedules",
     "scan_buffer_aes192_schedules",
     "scan_buffer_aes256_schedules",

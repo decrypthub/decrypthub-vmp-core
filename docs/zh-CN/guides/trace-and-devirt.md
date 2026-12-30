@@ -8,15 +8,20 @@
 
 ## 选择合适的轨迹采集策略
 
-对一条长达数千万条 ARM64 指令的 VMP 执行流，通常没有必要从头到尾开启全指令采集。`vmp_emu_run`（及 `Arm64EmuWorkbench.run_call`）提供三种由轻到重的采集模式：
+对一条长达数千万乃至上亿条 ARM64 指令的商业 VMP 执行流，通常没有必要从头到尾开启全指令采集。`vmp_emu_run`（及 `Arm64EmuWorkbench.run_call`）提供四种由轻到重的采集模式，以及三项面向亿级指令的抗爆炸原语：
 
 | `trace_mode` | 底层机制 | 相对速度 | 最佳适用场景 |
 | --- | --- | --- | --- |
-| `"dispatcher"` | 在 VMP 分发器 PC 上挂载零额外开销定点 Hook（省略时自动发现），逐周期记录 `x0..x30`、`sp`、`handlerPc` 与可选 `vpc_reg` 字节码 | **最快** | VMP 骨架画像（`mode="profile"`）、虚拟 CFG 与伪 C 反编译、Opcode 位域关联 |
+| `"heatmap"` | 恒定内存有界 `(from_pc, to_pc)` 边计数表 + 时间片 Jaccard 阶段切分（零 `traceRows` 内存增长） | **恒定内存（1 亿+ 指令）** | 上亿条指令自动阶段划分、热点边与分发器快速发现 |
+| `"dispatcher"` | 在 VMP 分发器 PC 上挂载零额外开销定点 Hook（省略时自动发现），记录 `x0..x30`、`sp`、`handlerPc`、可选 `vpc_reg` 字节码，并支持 `fold_loops=True` 在线循环折叠 | **最快结构化 VM 轨迹** | VMP 骨架画像（`mode="profile"`）、虚拟 CFG 与伪 C 反编译、数十万轮循环折叠 |
 | `"edge"` | 基于 `UC_HOOK_BLOCK` 仅记录非顺序控制流跳转边（`from -> to`） | **比 `full` 快 10–30 倍** | 百万级指令覆盖测绘、分发器发现、TraceDB 导出与多轮合并 |
 | `"full"` | 逐指令反汇编 + 可选 `record_mem=True` 逐条访存记录 | 最慢（细节最全） | 细粒度逆向污点切片（`mode="slice"`）、SSA/MBA 表达式提升（`mode="lift"`）、指令级 `diff` |
 
-> **实践建议**：先用 `trace_mode="dispatcher"` 或 `trace_mode="edge"` 摸清宏观结构与热点窗口，再结合 `skip_insns` + `max_trace_rows` + `trace_mode="full"`（`record_mem=True`）精准截取需要切片或符号提升的局部区间。
+### 亿级 VMP 抗爆炸标准工作流（100M+ 指令）
+
+1. **I/O 数据锚点定窗（`locate_io_window` / `vmp_emu_run(locate_io=True)`）**：零指令/块 Hook，仅在 C 层对输入读与输出写区间挂地址过滤 Watchpoint 并按分块裸跑 QEMU-JIT，直接定位精确窗口 `recommendedWindow: {checkpointSeq, windowInsns}`，彻底告别盲猜 `skip_insns`。
+2. **裸跑快进 + 稀疏脏页快照恢复（`capture_checkpoint` / `resume_from_checkpoint` / `checkpoint_seq`）**：零 Hook 极速跳过数千万条环境检测/反调试噪声，仅保存变更的 4 KiB 稀疏脏页，随后毫秒级反复恢复到 `trace_mode="full"`（`record_mem=True`）、`dispatcher` 或 `probe_pipeline_stages(..., start_after_seq=...)`。
+3. **在线循环折叠（`fold_loops=True`）**：在 `trace_mode="dispatcher"` 中实时检测重复 VPC 循环体，只保留前 `fold_loop_keep_iters` 轮（默认 `2`）与最终退出轮，将 30 万+ 次 VM 分发压缩为几十条真实行，且不破坏 `profile_vm_architecture` 的虚拟 CFG 与 `virtualPseudoC` 反编译。
 
 ---
 

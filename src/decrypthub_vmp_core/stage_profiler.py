@@ -328,6 +328,7 @@ def probe_pipeline_stages(
     perturbations: dict[str, Callable[[Arm64EmuWorkbench], tuple[list[int], Callable[[Arm64EmuWorkbench], bytes]]]],
     *,
     max_insns: int = 5_000_000,
+    start_after_seq: int = 0,
     max_tracked_bytes: int = 131072,
     image_base: int = _IMG_BASE,
     include_modified_tables: bool = True,
@@ -383,9 +384,28 @@ def probe_pipeline_stages(
                             prev[2].add(pc_now)
                         byte_meta[a_b] = (prev[0], w_ord, prev[2])
 
+        ff_seq = max(0, int(start_after_seq))
+        call_args, out_reader = make_fn(wb)
+        if ff_seq > 0:
+            ckpt = wb.capture_checkpoint(target, call_args, target_seq=ff_seq, base_snapshot=clean_snap)
+            if ckpt.get("completed"):
+                return byte_vals, byte_meta, {"target": ckpt["target"], "completed": True}, out_reader(wb)
+            h_w = wb.uc.hook_add(UC_HOOK_MEM_WRITE, _on_w)
+            try:
+                run_res = wb.resume_from_checkpoint(
+                    ckpt,
+                    max_insns=max_insns,
+                    record_trace=False,
+                    scan_aes_schedules=False,
+                    count_insns=False,
+                )
+                out_bytes = out_reader(wb)
+            finally:
+                wb.uc.hook_del(h_w)
+            return byte_vals, byte_meta, run_res, out_bytes
+
         h_w = wb.uc.hook_add(UC_HOOK_MEM_WRITE, _on_w)
         try:
-            call_args, out_reader = make_fn(wb)
             run_res = wb.run_call(target, call_args, max_insns=max_insns, scan_aes_schedules=False)
             out_bytes = out_reader(wb)
         finally:
