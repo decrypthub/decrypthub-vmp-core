@@ -37,23 +37,31 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Checkout Boost headers (yuzu-mirror/ext-boost)
+        uses: actions/checkout@v7
+        with:
+          repository: yuzu-mirror/ext-boost
+          path: _ext-boost
+
       - name: Install build tools (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build build-essential libboost-dev
+          sudo apt-get install -y cmake ninja-build build-essential zip
 
       - name: Install build tools (macOS)
         if: runner.os == 'macOS'
-        run: brew install cmake ninja boost
+        run: brew install cmake ninja
 
       - name: Configure & Build dh_dynarmic (Unix)
         if: runner.os != 'Windows'
         run: |
-          cmake -S native/dynarmic_bridge -B build-dynarmic -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -S native/dynarmic_bridge -B build-dynarmic -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBOOST_INCLUDEDIR="${{ github.workspace }}/_ext-boost"
           cmake --build build-dynarmic --parallel
           mkdir -p dist-dynarmic
-          cp build-dynarmic/${{ matrix.lib_name }} dist-dynarmic/
+          cp "build-dynarmic/${{ matrix.lib_name }}" dist-dynarmic/
           (cd dist-dynarmic && zip -9 "dh_dynarmic-${{ matrix.label }}.zip" "${{ matrix.lib_name }}")
           sha256sum "dist-dynarmic/dh_dynarmic-${{ matrix.label }}.zip" > "dist-dynarmic/dh_dynarmic-${{ matrix.label }}.zip.sha256"
 
@@ -61,7 +69,10 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          cmake -S native/dynarmic_bridge -B build-dynarmic -DCMAKE_BUILD_TYPE=Release
+          cmake -S native/dynarmic_bridge -B build-dynarmic `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DBOOST_INCLUDEDIR="${{ github.workspace }}/_ext-boost" `
+            -A x64
           cmake --build build-dynarmic --config Release --parallel
           New-Item -ItemType Directory -Force dist-dynarmic | Out-Null
           Copy-Item "build-dynarmic\Release\${{ matrix.lib_name }}" "dist-dynarmic\"
@@ -76,3 +87,16 @@ jobs:
           path: |
             dist-dynarmic/dh_dynarmic-${{ matrix.label }}.zip
             dist-dynarmic/dh_dynarmic-${{ matrix.label }}.zip.sha256
+
+      - name: Attach to GitHub Release (when release_tag specified or tag push)
+        if: inputs.release_tag != '' || startsWith(github.ref, 'refs/tags/dynarmic-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then TAG="${GITHUB_REF#refs/tags/}"; fi
+          gh release upload "$TAG" \
+            "dist-dynarmic/dh_dynarmic-${{ matrix.label }}.zip" \
+            "dist-dynarmic/dh_dynarmic-${{ matrix.label }}.zip.sha256" \
+            --clobber

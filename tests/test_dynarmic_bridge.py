@@ -24,7 +24,7 @@ try:
         native_backend_info,
     )
     from dh_vmp_native._ffi import unload_dynarmic
-    _HAS_NATIVE = True
+    _HAS_NATIVE = bool(get_native_status().get("available", False))
 except Exception:
     _HAS_NATIVE = False
 

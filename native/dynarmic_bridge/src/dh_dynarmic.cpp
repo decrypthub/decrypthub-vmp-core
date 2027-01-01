@@ -206,7 +206,12 @@ void BridgeCallbacks::CallSVC(std::uint32_t swi) {
     }
 }
 
-void BridgeCallbacks::ExceptionRaised(Dynarmic::A64::VAddr /*pc*/, Dynarmic::A64::Exception /*exception*/) {
+void BridgeCallbacks::ExceptionRaised(Dynarmic::A64::VAddr pc, Dynarmic::A64::Exception exception) {
+    if (exception == Dynarmic::A64::Exception::NoExecuteFault && owner_.until_pc != 0 && pc == owner_.until_pc) {
+        // Expected clean stop triggered when MemoryReadCode hit `until_pc`.
+        owner_.jit->HaltExecution(Dynarmic::HaltReason::UserDefined1);
+        return;
+    }
     owner_.last_error = -22;
     owner_.jit->HaltExecution(Dynarmic::HaltReason::UserDefined2);
 }
@@ -375,7 +380,7 @@ DH_DYN_API int dh_dyn_run(
     st->total_executed = 0;
     st->last_error = 0;
     st->jit->SetPC(begin);
-    st->jit->ClearHalt();
+    st->jit->ClearHalt(static_cast<Dynarmic::HaltReason>(0xFFFFFFFFu));
     (void)st->jit->Run();
     if (out_executed) {
         *out_executed = st->total_executed;

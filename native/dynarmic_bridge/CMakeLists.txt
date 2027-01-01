@@ -18,8 +18,8 @@ set(DYNARMIC_USE_BUNDLED_EXTERNALS ON CACHE BOOL "" FORCE)
 
 FetchContent_Declare(
     dynarmic
-    GIT_REPOSITORY https://github.com/merryhime/dynarmic.git
-    GIT_TAG 6.7.0
+    GIT_REPOSITORY https://github.com/lioncash/dynarmic.git
+    GIT_TAG a41c380246d3d9f9874f0f792d234dc0cc17c180
     GIT_SHALLOW TRUE
 )
 FetchContent_MakeAvailable(dynarmic)
