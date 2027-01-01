@@ -38,6 +38,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Checkout Boost headers (yuzu-mirror/ext-boost)
+        if: runner.os != 'macOS'
         uses: actions/checkout@v7
         with:
           repository: yuzu-mirror/ext-boost
@@ -51,10 +52,10 @@ jobs:
 
       - name: Install build tools (macOS)
         if: runner.os == 'macOS'
-        run: brew install cmake ninja
+        run: brew install cmake ninja boost fmt
 
-      - name: Configure & Build dh_dynarmic (Unix)
-        if: runner.os != 'Windows'
+      - name: Configure & Build dh_dynarmic (Linux)
+        if: runner.os == 'Linux'
         run: |
           cmake -S native/dynarmic_bridge -B build-dynarmic -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
@@ -66,16 +67,35 @@ jobs:
           (cd dist-dynarmic && zip -9 "dh_dynarmic-${{ matrix.label }}.zip" "${{ matrix.lib_name }}")
           sha256sum "dist-dynarmic/dh_dynarmic-${{ matrix.label }}.zip" > "dist-dynarmic/dh_dynarmic-${{ matrix.label }}.zip.sha256"
 
+      - name: Configure & Build dh_dynarmic (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          BREW_PREFIX="$(brew --prefix)"
+          cmake -S native/dynarmic_bridge -B build-dynarmic -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DDYNARMIC_USE_BUNDLED_EXTERNALS=OFF \
+            -DDYNARMIC_ENABLE_NO_EXECUTE_SUPPORT=ON \
+            -DCMAKE_PREFIX_PATH="${BREW_PREFIX}" \
+            -DBOOST_INCLUDEDIR="${BREW_PREFIX}/include"
+          cmake --build build-dynarmic --parallel
+          mkdir -p dist-dynarmic
+          cp "build-dynarmic/${{ matrix.lib_name }}" dist-dynarmic/
+          (cd dist-dynarmic && zip -9 "dh_dynarmic-${{ matrix.label }}.zip" "${{ matrix.lib_name }}")
+          shasum -a 256 "dist-dynarmic/dh_dynarmic-${{ matrix.label }}.zip" > "dist-dynarmic/dh_dynarmic-${{ matrix.label }}.zip.sha256"
+
       - name: Configure & Build dh_dynarmic (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           cmake -S native/dynarmic_bridge -B build-dynarmic `
-            -DCMAKE_BUILD_TYPE=Release `
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 `
-            -DBOOST_INCLUDEDIR="${{ github.workspace }}/_ext-boost" `
+            "-DCMAKE_BUILD_TYPE=Release" `
+            "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" `
+            "-DBOOST_INCLUDEDIR=${{ github.workspace }}/_ext-boost" `
             -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build-dynarmic --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force dist-dynarmic | Out-Null
           Copy-Item "build-dynarmic\Release\${{ matrix.lib_name }}" "dist-dynarmic\"
           Compress-Archive -Path "dist-dynarmic\${{ matrix.lib_name }}" -DestinationPath "dist-dynarmic\dh_dynarmic-${{ matrix.label }}.zip" -Force
