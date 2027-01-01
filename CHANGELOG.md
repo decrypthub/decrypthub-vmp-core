@@ -6,6 +6,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.6.0] — 2027-01-01
+
+### Added
+- **Buffer-driven full signature function decompilation & semantic summaries (`native/src/decompiler/summaries.rs`, `specializer.rs`, `ssa_ir.rs`, `arm64_decode.rs`, `mcp_tools.py`)**:
+  - Added `BufferParamSpec` (`buffer_specs` parameter on `vmp_analyze_trace(mode="decompile_native")`, `NativeDecompiler`, and `decompile_live_function`) so pointer-based signature functions (`int sign(const uint8_t *in, size_t len, uint8_t *out)`) decompile directly into typed C buffer signatures (`const uint8_t *in0`, `uint8_t *out3`, `out3[i] = ...`) with **20-vector bit-exact verification across BOTH `return X0` and every output buffer byte**.
+  - Added semantic call summaries (`SummaryKind`: `memcpy`/`memmove`/`memset`/`strlen`/`strcmp` + FIPS 180-4 SHA-256 & RFC 1321 MD5 one-shot detection) covering both named symbols and conservative **stripped-binary constant-table/fingerprint detection** (emitting readable `dh_sha256(...)` / `dh_md5(...)` calls instead of exploding into 10,000+ unrolled compression nodes).
+  - Expanded ARM64 NEON/SIMD decompiler coverage (`DUP.8B/16B/2D`, `MOVI.16B`, `ADD.2D`, `EOR.16B`, `AND.16B`, `ORR.16B`) so Clang `-O2` auto-vectorized post-mix loops decompile with `unknownInsnsCount == 0`.
+- **AST-sandboxed community VMP patch packs (`patch_registry.py`, `patch_overlay.py`, `cli.py`)**:
+  - Added fail-closed AST static security auditing (`audit_patch_source`, `audit_patch_path`) blocking disallowed imports (`subprocess`, `socket`, `os`, `ctypes`, internal modules), dangerous builtins (`open`, `eval`, `exec`, `__import__`), dunder sandbox escapes, credential leaks, zip path traversal, and SHA-256 manifest tampering — enforced on `export`, `install`, AND `PatchOverlayManager` load time.
+  - Bundled 3 official ready-to-install environment packs (`android-device-profile`, `android-bionic-ext`, `ios-security-cf-ext`) with loose-file precedence over installed packs.
+  - Added `dh-vmp patch {list,audit,install,uninstall,export}` CLI subcommands alongside existing `dh-vmp patches`.
+- **Runtime-loadable optional Dynarmic ARM64 JIT C-ABI bridge (`native/src/backend.rs`, `native/src/c_api.rs`, `native/dynarmic_bridge/`, `cli.py`)**:
+  - Upgraded `DynarmicBackendStub` into a full runtime-loadable `DynarmicBackend` implementing the 16-function `dh_dynarmic.h` C-ABI (ABI v1) via `LoadLibraryExW`/`dlopen` with **zero external Cargo dependencies** (`NativeEmuSession(backend="auto"|"unicorn"|"dynarmic")`, `init_dynarmic()`, `dh_native_backend_info()`, transparent fallback to Unicorn 2 when absent).
+  - Added standalone C++20 CMake wrapper project `native/dynarmic_bridge/` + optional `.github/workflows/build-dynarmic.yml` + `dh-vmp install-dynarmic` CLI helper with SHA-256 verification.
+- **CI/CD & Platform Expansion (`.github/workflows/ci.yml`, `.github/workflows/release.yml`)**:
+  - Added native `linux-arm64` (`ubuntu-24.04-arm`, `manylinux_2_39_aarch64`) CI & Release wheels alongside `win_amd64`, `manylinux_x86_64`, `macos_arm64`, and `macos_x86_64`.
+  - Upgraded all GitHub Actions to Node 24 native tags (`checkout@v7`, `setup-python@v7`, `upload-artifact@v7`, `download-artifact@v8`) and added PyPI OIDC Trusted Publisher support (`pypa/gh-action-pypi-publish@release/v1`) with `PYPI_API_TOKEN` fallback.
+
+### Fixed
+- **Overlay override on `br x16` trampoline stubs (`emu_stubs.py`)**: When a `@register_stub` patch overrides a trampoline stub (`pthread_once`, `dispatch_once`, `dl_iterate_phdr`) without modifying `X16`, `X16` now automatically defaults to `LR` so returning from the stub never jumps to address `0`.
+
+---
+
 ## [0.5.0] — 2027-01-01
 
 ### Added

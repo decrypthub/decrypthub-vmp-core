@@ -121,7 +121,8 @@
 | `mcp_tools.py` | `LiveBridge`（v2）、`VMP_TOOL_NAMES`、`vmp_tool_definitions`、`dispatch_vmp_tool` |
 | `native_bridge.py` | 可选 Rust `dh_vmp_native` 桥接层（`get_native_status`、混合 L0/L1/并行差分/AES-128 & SM4-128 DFA/`decompile_native`） |
 | `oracle_verifier.py` | `generate_test_vectors`、`load_python_candidate`、`make_subprocess_candidate`、`verify_oracle_parity` |
-| `patch_overlay.py` | `PatchOverlayManager`、`get_default_overlay`、崩溃隔离热加载 `~/.decrypthub/vmp-patches/` 注册装饰器 |
+| `patch_overlay.py` | `PatchOverlayManager`、`get_default_overlay`、崩溃隔离热加载 `~/.decrypthub/vmp-patches/` 注册装饰器（对已安装补丁包执行加载期 AST 审计） |
+| `patch_registry.py` | `BUILTIN_PATCH_PACKS`、`ALLOWED_PATCH_IMPORTS`、`audit_patch_source`、`audit_patch_path`、`list_patch_packs`、`install_patch_pack`、`uninstall_patch_pack`、`export_patch_pack` |
 | `pkg_updater.py` | 双包 PyPI+镜像自更新、PEP 610 `editable` 保护与 MCP `updateNotice` 构造器 |
 | `self_heal.py` | `collect_runtime_diagnostics`、`build_actionable_error`、`sanitize_text`、`check_attachment_allowed`、`build_sanitized_issue_report` |
 | `ssa_expr.py` | `lift_trace_slice`、`factor_complex_expr_temps`、真·代数级 SiMBA 线性 MBA 化简 |

@@ -203,6 +203,7 @@ Million-scale offline trace analyzer supporting eight specialized modes.
 | `max_nodes` | `integer` (`1000..5000000`) | No | `500000` | Maximum SSA IR nodes for `mode="decompile_native"`. |
 | `verify_vectors` | `integer` (`0..200`) | No | `20` | Number of concrete Unicorn bit-exact verification vectors for `mode="decompile_native"`. |
 | `param_count` | `integer` (`1..8`) | No | `4` | Parameter count of the target function for `mode="decompile_native"`. |
+| `buffer_specs` | `array<object>` | No | `[]` | Optional pointer buffer specs (`arg_index`, `len_arg_index`, `fixed_len`, `direction`: `"in"\|"out"\|"inout"`) for buffer-driven full signature decompilation & byte-exact output buffer verification (`mode="decompile_native"`). |
 | `max_handlers` | `integer` (`1..256`) | No | `64` | Maximum handlers included in `mode="profile"` ISA table. |
 | `max_pseudo_lines` | `integer` (`16..2000`) | No | `160` | Maximum returned lines of `virtualPseudoC` in `mode="profile"`. |
 | `out_dir` | `string` | Conditional | `null` | Output directory (required for `export_tracedb` and `merge_tracedb`). |

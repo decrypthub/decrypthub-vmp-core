@@ -1,0 +1,78 @@
+name: Build Optional Dynarmic JIT Plugin
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional GitHub release tag to upload dh_dynarmic artifacts to (leave empty for workflow artifacts only)"
+        required: false
+        default: ""
+  push:
+    tags:
+      - "dynarmic-v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-dynarmic:
+    name: Build dh_dynarmic (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: win-x64
+            os: windows-latest
+            lib_name: dh_dynarmic.dll
+          - label: linux-x64
+            os: ubuntu-24.04
+            lib_name: libdh_dynarmic.so
+          - label: linux-arm64
+            os: ubuntu-24.04-arm
+            lib_name: libdh_dynarmic.so
+          - label: macos-arm64
+            os: macos-latest
+            lib_name: libdh_dynarmic.dylib
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install build tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build build-essential libboost-dev
+
+      - name: Install build tools (macOS)
+        if: runner.os == 'macOS'
+        run: brew install cmake ninja boost
+
+      - name: Configure & Build dh_dynarmic (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          cmake -S native/dynarmic_bridge -B build-dynarmic -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-dynarmic --parallel
+          mkdir -p dist-dynarmic
+          cp build-dynarmic/${{ matrix.lib_name }} dist-dynarmic/
+          (cd dist-dynarmic && zip -9 "dh_dynarmic-${{ matrix.label }}.zip" "${{ matrix.lib_name }}")
+          sha256sum "dist-dynarmic/dh_dynarmic-${{ matrix.label }}.zip" > "dist-dynarmic/dh_dynarmic-${{ matrix.label }}.zip.sha256"
+
+      - name: Configure & Build dh_dynarmic (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cmake -S native/dynarmic_bridge -B build-dynarmic -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-dynarmic --config Release --parallel
+          New-Item -ItemType Directory -Force dist-dynarmic | Out-Null
+          Copy-Item "build-dynarmic\Release\${{ matrix.lib_name }}" "dist-dynarmic\"
+          Compress-Archive -Path "dist-dynarmic\${{ matrix.lib_name }}" -DestinationPath "dist-dynarmic\dh_dynarmic-${{ matrix.label }}.zip" -Force
+          $hash = (Get-FileHash "dist-dynarmic\dh_dynarmic-${{ matrix.label }}.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  dh_dynarmic-${{ matrix.label }}.zip" | Out-File -Encoding ascii "dist-dynarmic\dh_dynarmic-${{ matrix.label }}.zip.sha256"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: dh_dynarmic-${{ matrix.label }}
+          path: |
+            dist-dynarmic/dh_dynarmic-${{ matrix.label }}.zip
+            dist-dynarmic/dh_dynarmic-${{ matrix.label }}.zip.sha256

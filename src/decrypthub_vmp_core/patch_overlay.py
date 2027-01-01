@@ -238,10 +238,30 @@ class PatchOverlayManager:
         self._vfs_files: dict[str, tuple[str, bytes | Callable[[], bytes]]] = {}
         self._vmp_rules: dict[str, tuple[str, Any]] = {}
 
+    def _packs_root(self) -> Path:
+        return (self.patch_dir / "packs").resolve()
+
+    def _is_pack_file(self, path: Path) -> bool:
+        try:
+            path.resolve().relative_to(self._packs_root())
+            return True
+        except ValueError:
+            return False
+
     def _discover_patch_files(self) -> list[Path]:
         if not self.patch_dir.is_dir():
             return []
         found: list[Path] = []
+        # 1. Installed patch packs under `<patch_dir>/packs/<pack_name>/` (lower precedence)
+        packs_dir = self.patch_dir / "packs"
+        if packs_dir.is_dir():
+            for pack in sorted(p for p in packs_dir.iterdir() if p.is_dir() and not p.name.startswith("_")):
+                for kind in PATCH_KINDS:
+                    sub = pack / kind
+                    if sub.is_dir():
+                        found.extend(sorted(p for p in sub.glob("*.py") if not p.name.startswith("_")))
+                found.extend(sorted(p for p in pack.glob("*.py") if not p.name.startswith("_")))
+        # 2. User loose patch files under `<patch_dir>/` (higher precedence — override installed packs)
         for kind in PATCH_KINDS:
             sub = self.patch_dir / kind
             if sub.is_dir():
@@ -256,7 +276,11 @@ class PatchOverlayManager:
         self._objc_mocks.clear()
         self._vfs_files.clear()
         self._vmp_rules.clear()
-        for fpath in sorted(self._bundles):
+        ordered = sorted(
+            self._bundles,
+            key=lambda fp: (0 if self._is_pack_file(Path(fp)) else 1, fp),
+        )
+        for fpath in ordered:
             b = self._bundles[fpath]
             for k, v in b.syscalls.items():
                 self._syscalls[k] = (fpath, v)
@@ -278,6 +302,16 @@ class PatchOverlayManager:
         _THREAD_STATE.bundle = bundle
         try:
             src = path.read_text(encoding="utf-8")
+            if self._is_pack_file(path):
+                from .patch_registry import audit_patch_source
+
+                audit = audit_patch_source(src, filename=fpath)
+                if not audit["safe"]:
+                    summary = "; ".join(
+                        f"L{f.get('line', 1)} [{f.get('rule')}]: {f.get('detail')}"
+                        for f in audit.get("findings", [])[:5]
+                    )
+                    raise PermissionError(f"Sandboxed patch pack AST security audit failed: {summary}")
             code = compile(src, fpath, "exec")
             ns: dict[str, Any] = {
                 "__name__": f"decrypthub_user_patch_{path.stem}",

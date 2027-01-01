@@ -290,7 +290,7 @@ unsafe impl Sync for UnicornApi {}
 static UNICORN_API: OnceLock<UnicornApi> = OnceLock::new();
 
 #[cfg(windows)]
-mod dynload {
+pub(crate) mod dynload {
     use std::ffi::{c_void, CString};
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
@@ -355,7 +355,7 @@ mod dynload {
 }
 
 #[cfg(unix)]
-mod dynload {
+pub(crate) mod dynload {
     use std::ffi::{c_char, c_int, c_void, CStr, CString};
 
     const RTLD_NOW: c_int = 2;

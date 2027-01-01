@@ -713,6 +713,7 @@ class PosixStubsMixin:
                 and name not in {"__vmp_trampoline_return", "__dl_iterate_phdr_step"}
                 and overlay.has_stub(name)
             ):
+                pre_x16 = int(uc.reg_read(A.UC_ARM64_REG_X16))
                 overlay_handled, ov_rv = overlay.invoke_stub(name, self)
                 if overlay_handled:
                     self.stub_calls.append({"name": name, "patchedByOverlay": True})
@@ -742,6 +743,16 @@ class PosixStubsMixin:
                         uc.reg_write(A.UC_ARM64_REG_X0, self.alloc_cstr(ov_rv))
                     elif isinstance(ov_rv, (bytes, bytearray)):
                         uc.reg_write(A.UC_ARM64_REG_X0, self.alloc_bytes(bytes(ov_rv)))
+                    # Trampoline stubs execute `br x16` (0xD61F0200) instead of `ret`;
+                    # if the overlay didn't redirect X16, point X16 to LR so return works cleanly.
+                    try:
+                        if (
+                            bytes(uc.mem_read(addr, 4)) == b"\x00\x02\x1f\xd6"
+                            and int(uc.reg_read(A.UC_ARM64_REG_X16)) == pre_x16
+                        ):
+                            uc.reg_write(A.UC_ARM64_REG_X16, int(uc.reg_read(A.UC_ARM64_REG_LR)))
+                    except Exception:
+                        pass
             if not overlay_handled:
                 fn()
             watch_cb = getattr(self, "_watch_hook_cb", None)

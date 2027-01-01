@@ -142,7 +142,11 @@ def load_native_module(*, force_refresh: bool = False) -> Any | None:
             "nativeLibPath": str(backend_info.get("nativeLibPath") or "") or None,
             "unicornPath": str(backend_info.get("unicornPath") or "") or None,
             "unicornVersion": uc_ver,
-            "rustBackend": str(backend_info.get("backend") or "unicorn2-arm64"),
+            "rustBackend": str(backend_info.get("defaultBackend") or backend_info.get("backend") or "unicorn2-arm64"),
+            "dynarmicAvailable": bool(backend_info.get("dynarmicAvailable", False)),
+            "dynarmicPath": str(backend_info.get("dynarmicPath") or "") or None,
+            "dynarmicAbiVersion": int(backend_info.get("dynarmicAbiVersion") or 0),
+            "availableBackends": list(backend_info.get("availableBackends") or ["unicorn2-arm64"]),
             "version": str(getattr(mod, "__version__", backend_info.get("version", "unknown"))),
             "capabilities": caps,
             "reason": None,
@@ -156,6 +160,10 @@ def load_native_module(*, force_refresh: bool = False) -> Any | None:
             "unicornPath": None,
             "unicornVersion": None,
             "rustBackend": None,
+            "dynarmicAvailable": False,
+            "dynarmicPath": None,
+            "dynarmicAbiVersion": 0,
+            "availableBackends": [],
             "version": None,
             "capabilities": [],
             "reason": reason or "dh_vmp_native not installed (using pure-Python Unicorn backend)",
@@ -1761,6 +1769,45 @@ def _format_decompile_response(
     return out
 
 
+def _normalize_buffer_specs(buffer_specs: Sequence[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
+    if not buffer_specs:
+        return None
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(buffer_specs):
+        reg = int(item["reg"])
+        entry: dict[str, Any] = {
+            "reg": reg,
+            "len": int(item.get("len", item.get("size", 16))),
+            "isOutput": bool(item.get("isOutput", item.get("is_output", False))),
+        }
+        if item.get("baseVa") is not None or item.get("base_va") is not None:
+            bv = item.get("baseVa", item.get("base_va"))
+            entry["baseVa"] = int(bv, 0) if isinstance(bv, str) else int(bv)
+        else:
+            entry["baseVa"] = 0x6000_0000 + idx * 0x10000
+        lr = item.get("lenReg", item.get("len_reg"))
+        if lr is not None:
+            entry["lenReg"] = int(lr)
+        if item.get("fixedHex") or item.get("fixed_hex"):
+            entry["fixedHex"] = str(item.get("fixedHex") or item.get("fixed_hex"))
+        elif item.get("fixedStr") is not None or item.get("fixed_str") is not None:
+            entry["fixedHex"] = str(item.get("fixedStr") if item.get("fixedStr") is not None else item.get("fixed_str")).encode("utf-8").hex()
+        out.append(entry)
+    return out
+
+
+def _collect_known_symbols(img: LoadedImage | None, slide: int, extra: dict[int | str, str] | None = None) -> dict[int, str]:
+    syms: dict[int, str] = {va: name for name, va in _NATIVE_LIBC_SYMS.items()}
+    if img is not None:
+        for sname, sva in img.symbols.items():
+            syms[sva + slide] = sname
+    if extra:
+        for k, v in extra.items():
+            va = int(k, 0) if isinstance(k, str) else int(k)
+            syms[va] = str(v)
+    return syms
+
+
 def run_native_decompile_live_function(
     binary: str | Path,
     target: str | int,
@@ -1769,6 +1816,8 @@ def run_native_decompile_live_function(
     name: str | None = None,
     param_count: int = 4,
     sample_args: Sequence[int | str] | None = None,
+    buffer_specs: Sequence[dict[str, Any]] | None = None,
+    known_symbols: dict[int | str, str] | None = None,
     max_steps: int = 500_000,
     max_nodes: int = 500_000,
     widening_threshold: int = 2,
@@ -1780,7 +1829,7 @@ def run_native_decompile_live_function(
     Loads the ELF/Mach-O via `build_native_session_from_image` (or via `Arm64EmuWorkbench` when
     `run_init_arrays=True` so `.init_array`-decrypted VMP bytecode/LUTs are live in memory),
     runs a fast concrete pass on `sample_args`, lifts through VMP/CFF/BCF/VRF/Hensel-MBA/Mini-VM
-    with loop widening + SiMBA, and performs 20-vector bit-exact Unicorn verification.
+    with loop widening + SiMBA + buffer/crypto summaries, and performs 20-vector bit-exact verification.
     """
     mod = load_native_module()
     if mod is None:
@@ -1795,27 +1844,33 @@ def run_native_decompile_live_function(
             int(a, 0) if isinstance(a, str) else int(a)
             for a in sample_args
         ]
+    norm_bufs = _normalize_buffer_specs(buffer_specs)
     if run_init_arrays:
         from .emu_workbench import Arm64EmuWorkbench
 
         wb = Arm64EmuWorkbench(binary, image_base=base_va_i or _IMG_BASE)
         wb.run_init_arrays()
         ep = wb.resolve_symbol(target)
+        ks = _collect_known_symbols(wb.img, wb.image_slide, known_symbols)
         sess, resolved_ep, _sent, _sp = build_native_session_from_workbench(
             wb, ep, enable_hybrid_callbacks=False
         )
     else:
-        sess, resolved_ep, _sent, _sp, _slide = build_native_session_from_image(
-            binary,
+        img_obj = load_binary(binary)
+        sess, resolved_ep, _sent, _sp, slide = build_native_session_from_image(
+            img_obj,
             target,
             image_base=base_va_i or _IMG_BASE,
         )
+        ks = _collect_known_symbols(img_obj, slide, known_symbols)
     try:
         rep = sess.decompile_live_function(
             entry_pc=resolved_ep,
             name=fn_name,
             param_count=int(param_count),
             sample_args=parsed_samples,
+            buffer_params=norm_bufs,
+            known_symbols=ks,
             max_steps=int(max_steps),
             max_nodes=int(max_nodes),
             widening_threshold=int(widening_threshold),
@@ -1843,6 +1898,8 @@ def run_native_decompile_from_tracedb(
     name: str | None = None,
     param_count: int = 4,
     sample_args: Sequence[int | str] | None = None,
+    buffer_specs: Sequence[dict[str, Any]] | None = None,
+    known_symbols: dict[int | str, str] | None = None,
     max_steps: int = 500_000,
     max_nodes: int = 500_000,
     widening_threshold: int = 2,
@@ -1873,6 +1930,7 @@ def run_native_decompile_from_tracedb(
 
     base_va_i = int(image_base, 0) if isinstance(image_base, str) and image_base.strip() else int(image_base or 0)
 
+    norm_bufs = _normalize_buffer_specs(buffer_specs)
     if code_bytes_hex:
         cleaned_hex = "".join(str(code_bytes_hex).split())
         code_bytes = bytes.fromhex(cleaned_hex)
@@ -1885,12 +1943,18 @@ def run_native_decompile_from_tracedb(
         else:
             ep = 0x10_0000
         bva = base_va_i if base_va_i else ep
+        ks_raw = {
+            (int(k, 0) if isinstance(k, str) else int(k)): str(v)
+            for k, v in (known_symbols or {}).items()
+        } or None
         rep = mod.decompile_trace(
             code_bytes,
             entry_pc=ep,
             base_va=bva,
             name=fn_name,
             param_count=int(param_count),
+            buffer_params=norm_bufs,
+            known_symbols=ks_raw,
             trace_edges=edges or None,
             max_steps=int(max_steps),
             max_nodes=int(max_nodes),
@@ -1915,6 +1979,8 @@ def run_native_decompile_from_tracedb(
                 name=fn_name,
                 param_count=int(param_count),
                 sample_args=sample_args,
+                buffer_specs=buffer_specs,
+                known_symbols=known_symbols,
                 max_steps=int(max_steps),
                 max_nodes=int(max_nodes),
                 widening_threshold=int(widening_threshold),
@@ -1945,6 +2011,7 @@ def run_native_decompile_from_tracedb(
             at = t_va + wb.image_slide if (t_va < _IMG_BASE and wb.image_slide) else t_va
             aligned_edges.append((af, at))
 
+        ks = _collect_known_symbols(wb.img, wb.image_slide, known_symbols)
         sess, resolved_ep, _sent, _sp = build_native_session_from_workbench(
             wb, ep, enable_hybrid_callbacks=False
         )
@@ -1954,6 +2021,8 @@ def run_native_decompile_from_tracedb(
                 entry_pc=resolved_ep,
                 name=fn_name,
                 param_count=int(param_count),
+                buffer_params=norm_bufs,
+                known_symbols=ks,
                 trace_edges=aligned_edges or None,
                 max_steps=int(max_steps),
                 max_nodes=int(max_nodes),

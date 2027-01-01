@@ -2,7 +2,7 @@
 
 [English](../../en/guides/native-accelerator-and-dhbox.md) | **简体中文** · [中文文档索引](../README.md)
 
-`decrypthub-vmp-core 0.5.0` 引入了可选的零重编译 Rust 原生加速层（`dh_vmp_native`）、借鉴 `chomper`/`unidbg` 设计的模块化 Python OS 补环境层（`VirtualFS`、`os/android`、`os/ios`）、自包含 `.dhbox` v2 离线黑盒包、自动化白盒 AES-128 与 SM4-128 DFA 主密钥恢复，以及原生 Rust ARM64 SSA 反编译引擎。
+`decrypthub-vmp-core 0.6.0` 提供可选的零重编译 Rust 原生加速层（`dh_vmp_native`，并支持运行时动态加载可选 `dh_dynarmic` ARM64 JIT 插件）、借鉴 `chomper`/`unidbg` 设计的模块化 Python OS 补环境层（`VirtualFS`、`os/android`、`os/ios`）、自包含 `.dhbox` v2 离线黑盒包、自动化白盒 AES-128 与 SM4-128 DFA 主密钥恢复，以及缓冲区级原生 Rust ARM64 SSA 反编译引擎。
 
 所有加速能力在安装期**完全可选**：未安装 `dh_vmp_native` 时，`decrypthub-vmp-core` 自动平滑回退到纯 Python Unicorn 后端，零构建依赖、零报错。
 
@@ -37,6 +37,24 @@ dh-vmp info
 ```
 
 > 如需指向本地源码编译的 `dh_vmp_native`，可设置环境变量 `DECRYPTHUB_VMP_NATIVE_PATH=/path/to/decrypthub-vmp-native/python`。
+
+### 可选运行时动态加载 Dynarmic ARM64 JIT 插件（`dh_dynarmic`）
+
+面向超高吞吐的 L0 裸金属热循环，`dh_vmp_native` 内置 16 函数 C-ABI 接口（`native/dynarmic_bridge/include/dh_dynarmic.h`，ABI v1），在运行时通过 `LoadLibraryExW` / `dlopen` 自动探测并加载 `DH_DYNARMIC_LIB` 或 `~/.decrypthub/native/` 下的 `dh_dynarmic.dll` / `libdh_dynarmic.so` / `libdh_dynarmic.dylib`：
+
+```bash
+# 预览当前平台的下载链接与安装目录（或按 native/dynarmic_bridge/README.md 本地编译）
+dh-vmp install-dynarmic --dry-run
+```
+
+```python
+from dh_vmp_native import NativeEmuSession, native_backend_info
+
+print(native_backend_info()["availableBackends"])
+# backend="auto" 在已安装插件时自动将纯 L0 执行路由到 Dynarmic，缺失时无缝回退 Unicorn 2
+with NativeEmuSession(backend="auto") as sess:
+    ...
+```
 
 ### 零回退混合低频边界回调（100–1600+ MIPS）
 
@@ -207,6 +225,10 @@ dec = dispatch_vmp_tool(
         "binary": "libvmp_stripped.so",
         "entry_va": "target_sign",
         "param_count": 4,
+        "buffer_specs": [
+            {"arg_index": 0, "len_arg_index": 1, "fixed_len": 16, "direction": "in"},
+            {"arg_index": 3, "fixed_len": 32, "direction": "out"},
+        ],
         "max_nodes": 500000,
         "verify_vectors": 20,
     },
@@ -216,10 +238,11 @@ print(dec.get("cCode", ""))
 ```
 
 ### 反编译管线核心阶段
-- **上下文敏感特化器（`Specializer`）**：基于 TraceDB 边引导与统一字节寻址 `ShadowMem` 做部分求值，即时抵消 Tier 3 加密 VRF 编解码，通过路径敏感分支分叉与汇合穿透 VMP `BR_COND` / `if-else` 菱形结构，并内联展开嵌套 `BL` 与 `x30` 跳板。
+- **上下文敏感特化器（`Specializer`）+ 缓冲区参数（`buffer_specs`）**：基于 TraceDB 边引导与统一字节寻址 `ShadowMem` 做部分求值，将指针参数（`in` / `out` / `inout`）映射为符号输入/输出缓冲（`const uint8_t *in0`、`uint8_t *out3`），即时抵消 Tier 3 加密 VRF 编解码，支持 ARM64 NEON/SIMD 向量提升（`DUP`/`MOVI`/`EOR`/`AND`/`ORR`/`ADD.2D`），通过路径敏感分支分叉与汇合穿透 VMP `BR_COND` / `if-else` 菱形结构，并内联展开嵌套 `BL` 与 `x30` 跳板。
+- **语义函数摘要（`summaries.rs`）**：识别常见 libc 辅助函数（`memcpy`/`memmove`/`memset`/`strlen`/`strcmp`）以及具名或**去符号** FIPS 180-4 SHA-256 / RFC 1321 MD5 单次哈希函数（基于常量表指纹），将上万条压缩循环节点折叠为可读的 `dh_sha256(...)` / `dh_md5(...)` 调用。
 - **符号循环加宽（Loop Widening）**：防止计数循环无界展开，保留干净的符号归纳循环结构。
 - **代数反混淆 Pass**：常量折叠、64/32 位 VRF 位宽收窄、OLLVM BCF 不透明谓词消除、布尔格 Möbius **线性 SiMBA**、任意阶环 DAG **仿射/多项式 SiMBA 与 6 步 Hensel 双射消去**、反向 `DemandedBits` 位需求分析与死代码消除。
-- **20 向量比特精确自验真**：将反编译得到的 SSA IR 在内置解释器上与真实 Unicorn 执行结果比对 `verify_vectors` 组随机输入，端到端通过了基于 `decrypthub-vmp-forge` 编译的真实 Android NDK Clang 去符号 Tier 1/2/3 VMP 靶场验证。
+- **20 向量比特精确自验真**：将反编译得到的 SSA IR（含全部语义摘要与每一个输出缓冲字节）在内置解释器上与真实 Unicorn 执行结果比对 `verify_vectors` 组随机输入，确保字节级完全等价。
 
 ---
 

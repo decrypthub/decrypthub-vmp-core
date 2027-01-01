@@ -9,6 +9,7 @@ pub mod arm64_decode;
 pub mod passes;
 pub mod specializer;
 pub mod ssa_ir;
+pub mod summaries;
 
 pub use arm64_decode::{decode_arm64, Arm64Cond, Arm64Insn, Arm64Op, ExtendType, ShiftType};
 pub use passes::{run_all_passes, PassStats};
@@ -16,4 +17,8 @@ pub use specializer::{
     decompile_bytes, decompile_with_unicorn_verify, eval_ssa_function, specialize_live_function,
     verify_bit_exact, DecompileConfig, DecompileReport, Specializer, VerifyReport,
 };
-pub use ssa_ir::{IrArena, IrNode, IrOp, NodeId, SsaBlock, SsaFunction, StructuredStmt};
+pub use ssa_ir::{
+    BufferParamSpec, IrArena, IrNode, IrOp, NodeId, SsaBlock, SsaFunction, StructuredStmt,
+    SummaryCallStmt,
+};
+pub use summaries::SummaryKind;

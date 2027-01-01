@@ -94,7 +94,7 @@ def _compile_stripped_arm64_so(clang: Path, strip: Path, c_src: Path, out_so: Pa
 
 
 def test_version_and_mcp_tool_count_stability() -> None:
-    assert __version__ == "0.5.0"
+    assert __version__ == "0.6.0"
     assert len(VMP_TOOL_NAMES) == 9
     for plat in (None, "generic", "android", "ios"):
         defs = vmp_tool_definitions(platform=plat)

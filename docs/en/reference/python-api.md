@@ -121,7 +121,8 @@ The top-level package `decrypthub_vmp_core` re-exports all stable public symbols
 | `mcp_tools.py` | `LiveBridge` (v2), `VMP_TOOL_NAMES`, `vmp_tool_definitions`, `dispatch_vmp_tool` |
 | `native_bridge.py` | Optional Rust `dh_vmp_native` bridge (`get_native_status`, hybrid L0/L1/parallel diff/AES-128 & SM4-128 DFA/`decompile_native`) |
 | `oracle_verifier.py` | `generate_test_vectors`, `load_python_candidate`, `make_subprocess_candidate`, `verify_oracle_parity` |
-| `patch_overlay.py` | `PatchOverlayManager`, `get_default_overlay`, crash-isolated hot-reload `~/.decrypthub/vmp-patches/` decorators |
+| `patch_overlay.py` | `PatchOverlayManager`, `get_default_overlay`, crash-isolated hot-reload `~/.decrypthub/vmp-patches/` decorators (with load-time AST enforcement for installed packs) |
+| `patch_registry.py` | `BUILTIN_PATCH_PACKS`, `ALLOWED_PATCH_IMPORTS`, `audit_patch_source`, `audit_patch_path`, `list_patch_packs`, `install_patch_pack`, `uninstall_patch_pack`, `export_patch_pack` |
 | `pkg_updater.py` | Dual-package PyPI + mirror updater, PEP 610 `editable` guard, and MCP `updateNotice` builder |
 | `self_heal.py` | `collect_runtime_diagnostics`, `build_actionable_error`, `sanitize_text`, `check_attachment_allowed`, `build_sanitized_issue_report` |
 | `ssa_expr.py` | `lift_trace_slice`, `factor_complex_expr_temps`, true algebraic SiMBA linear-MBA simplifier |

@@ -390,6 +390,22 @@ pub enum Arm64Op {
     NeonMoviZero {
         vd: u8,
     },
+    NeonMovi16B {
+        vd: u8,
+        imm8: u8,
+        is_128: bool,
+    },
+    NeonDupGpr {
+        vd: u8,
+        rn: u8,
+        elem_bytes: u8, // 1 (.8b/.16b) or 8 (.2d)
+        is_128: bool,
+    },
+    NeonAdd2D {
+        vd: u8,
+        vn: u8,
+        vm: u8,
+    },
     FmovGpr {
         rd: u8,
         rn: u8,
@@ -1248,9 +1264,39 @@ fn decode_arm64_op(pc: u64, insn: u32) -> Arm64Op {
                 vm,
             };
         }
-        // MOVI Vd.2D / Vd.4S / Vd.8B / Vd.16B, #0
+        // MOVI Vd.8B / Vd.16B, #imm8 (including #0)
+        if (insn & 0xBFF8_FC00) == 0x0F00_E400 {
+            let abc = ((insn >> 16) & 0x7) as u8;
+            let defgh = ((insn >> 5) & 0x1F) as u8;
+            let imm8 = (abc << 5) | defgh;
+            let is_128 = ((insn >> 30) & 1) != 0;
+            return Arm64Op::NeonMovi16B { vd, imm8, is_128 };
+        }
+        // MOVI Vd.2D / Vd.4S, #0
         if (insn & 0xBFFF_FC00) == 0x2F00_E400 || (insn & 0xBFFF_FC00) == 0x0F00_0400 {
             return Arm64Op::NeonMoviZero { vd };
+        }
+        // DUP Vd.8B/16B, Wn
+        if (insn & 0xBFFF_FC00) == 0x0E01_0C00 {
+            return Arm64Op::NeonDupGpr {
+                vd,
+                rn: vn,
+                elem_bytes: 1,
+                is_128: ((insn >> 30) & 1) != 0,
+            };
+        }
+        // DUP Vd.2D, Xn
+        if (insn & 0xFFFF_FC00) == 0x4E08_0C00 {
+            return Arm64Op::NeonDupGpr {
+                vd,
+                rn: vn,
+                elem_bytes: 8,
+                is_128: true,
+            };
+        }
+        // ADD Vd.2D, Vn.2D, Vm.2D
+        if (insn & 0xFFE0_FC00) == 0x4EE0_8400 {
+            return Arm64Op::NeonAdd2D { vd, vn, vm };
         }
         // FMOV Dd/Sd <-> Xn/Wn
         if (insn & 0xFFFF_FC00) == 0x9E67_0000 {

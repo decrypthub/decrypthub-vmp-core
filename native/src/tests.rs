@@ -280,6 +280,8 @@ fn test_simba_linear_and_affine_polynomial_deobfuscation() {
         blocks: Vec::new(),
         loops: Vec::new(),
         stores: Vec::new(),
+        buffer_params: Vec::new(),
+        summary_calls: Vec::new(),
         return_val: Some(dec2),
         structured: Vec::new(),
     };
@@ -339,6 +341,8 @@ fn test_simba_linear_and_affine_polynomial_deobfuscation() {
         blocks: Vec::new(),
         loops: Vec::new(),
         stores: Vec::new(),
+        buffer_params: Vec::new(),
+        summary_calls: Vec::new(),
         return_val: Some(u),
         structured: Vec::new(),
     };

@@ -139,6 +139,11 @@ pub enum IrOp {
         target: u64,
         args: Vec<NodeId>,
     },
+    /// Byte `byte_idx` produced by high-level summarized call `call_id` (e.g., `dh_sha256`, `dh_md5`).
+    SummaryOut {
+        call_id: u32,
+        byte_idx: u16,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -368,6 +373,26 @@ pub enum StructuredStmt {
     Return(Option<NodeId>),
 }
 
+/// Typed pointer/buffer parameter specification for buffer-driven signature decompilation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BufferParamSpec {
+    pub reg: u8,
+    pub base_va: u64,
+    pub len: usize,
+    pub is_output: bool,
+    pub len_reg: Option<u8>,
+    pub fixed_bytes: Option<Vec<u8>>,
+}
+
+/// High-level summarized cryptographic/library call captured during specialization.
+#[derive(Debug, Clone)]
+pub struct SummaryCallStmt {
+    pub call_id: u32,
+    pub kind_name: String,
+    pub input_bytes: Vec<NodeId>,
+    pub out_len: usize,
+}
+
 /// Complete lifted & specialized SSA function ready for optimization, verification, and C emission.
 #[derive(Debug, Clone)]
 pub struct SsaFunction {
@@ -378,6 +403,8 @@ pub struct SsaFunction {
     pub blocks: Vec<SsaBlock>,
     pub loops: Vec<WidenedLoop>,
     pub stores: Vec<MemStoreStmt>,
+    pub buffer_params: Vec<BufferParamSpec>,
+    pub summary_calls: Vec<SummaryCallStmt>,
     pub return_val: Option<NodeId>,
     pub structured: Vec<StructuredStmt>,
 }
@@ -436,6 +463,7 @@ impl SsaFunction {
                         visit(arena, a, use_counts, visited, postorder);
                     }
                 }
+                IrOp::SummaryOut { .. } => {}
             }
             postorder.push(id);
         }
@@ -458,6 +486,11 @@ impl SsaFunction {
             for st in &lp.body_stores {
                 visit(&self.arena, st.addr, &mut use_counts, &mut visited, &mut postorder);
                 visit(&self.arena, st.val, &mut use_counts, &mut visited, &mut postorder);
+            }
+        }
+        for sc in &self.summary_calls {
+            for &b in &sc.input_bytes {
+                visit(&self.arena, b, &mut use_counts, &mut visited, &mut postorder);
             }
         }
         for st in &self.stores {
@@ -510,9 +543,21 @@ impl SsaFunction {
             }
         }
 
-        // Function signature
+        // Function signature (typed buffer pointers when buffer_params are declared)
+        let buf_by_reg: HashMap<u8, &BufferParamSpec> =
+            self.buffer_params.iter().map(|b| (b.reg, b)).collect();
         let params: Vec<String> = (0..self.param_count)
-            .map(|i| format!("uint64_t arg{}", i))
+            .map(|i| {
+                if let Some(bp) = buf_by_reg.get(&(i as u8)) {
+                    if bp.is_output {
+                        format!("uint8_t *out{}", i)
+                    } else {
+                        format!("const uint8_t *in{}", i)
+                    }
+                } else {
+                    format!("uint64_t arg{}", i)
+                }
+            })
             .collect();
         let _ = writeln!(
             out,
@@ -525,8 +570,62 @@ impl SsaFunction {
             }
         );
 
-        // Emit CSE temporaries
+        // Emit CSE temporaries (pre-summary first, then summaries, then post-summary)
+        let mut sum_dep: HashSet<NodeId> = HashSet::new();
+        for &id in &postorder {
+            let dep = match &self.arena.get(id).op {
+                IrOp::SummaryOut { .. } => true,
+                IrOp::Bin { lhs, rhs, .. } => sum_dep.contains(lhs) || sum_dep.contains(rhs),
+                IrOp::Un { arg, .. } => sum_dep.contains(arg),
+                IrOp::Select { cond, then_val, else_val } => {
+                    sum_dep.contains(cond) || sum_dep.contains(then_val) || sum_dep.contains(else_val)
+                }
+                IrOp::Extract { val, .. } => sum_dep.contains(val),
+                IrOp::Load { addr, .. } => sum_dep.contains(addr),
+                _ => false,
+            };
+            if dep {
+                sum_dep.insert(id);
+            }
+        }
         for &id in &cse_order {
+            if sum_dep.contains(&id) {
+                continue;
+            }
+            let name = &cse_names[&id];
+            let expr_s = self.fmt_expr(id, &phi_names, &cse_names, true);
+            let ty = c_uint_type(self.arena.bits_of(id));
+            let _ = writeln!(out, "    {} {} = {};", ty, name, expr_s);
+        }
+
+        // Emit high-level summarized cryptographic/library calls
+        for sc in &self.summary_calls {
+            let in_len = sc.input_bytes.len();
+            let elems: Vec<String> = sc
+                .input_bytes
+                .iter()
+                .map(|&b| self.fmt_expr(b, &phi_names, &cse_names, false))
+                .collect();
+            let _ = writeln!(
+                out,
+                "    uint8_t _sum{}_in[{}] = {{ {} }};",
+                sc.call_id,
+                in_len.max(1),
+                if elems.is_empty() { "0".to_string() } else { elems.join(", ") }
+            );
+            let _ = writeln!(out, "    uint8_t _sum{}_out[{}];", sc.call_id, sc.out_len.max(1));
+            let _ = writeln!(
+                out,
+                "    {}(_sum{}_in, {}, _sum{}_out);",
+                sc.kind_name, sc.call_id, in_len, sc.call_id
+            );
+        }
+
+        // Emit post-summary CSE temporaries
+        for &id in &cse_order {
+            if !sum_dep.contains(&id) {
+                continue;
+            }
             let name = &cse_names[&id];
             let expr_s = self.fmt_expr(id, &phi_names, &cse_names, true);
             let ty = c_uint_type(self.arena.bits_of(id));
@@ -578,10 +677,16 @@ impl SsaFunction {
             }
         }
 
-        // Emit top-level stores
+        // Emit top-level stores (pretty-printing `outN[i] = ...;` for declared output buffers)
         for st in &self.stores {
-            let addr_s = self.fmt_expr(st.addr, &phi_names, &cse_names, false);
             let val_s = self.fmt_expr(st.val, &phi_names, &cse_names, false);
+            if st.size_bytes == 1 {
+                if let Some((reg, off)) = self.match_buf_addr(st.addr, true) {
+                    let _ = writeln!(out, "    out{}[{}] = (uint8_t)({});", reg, off, val_s);
+                    continue;
+                }
+            }
+            let addr_s = self.fmt_expr(st.addr, &phi_names, &cse_names, false);
             let pty = c_uint_type(st.size_bytes * 8);
             let _ = writeln!(out, "    *({}*)({}) = {};", pty, addr_s, val_s);
         }
@@ -682,6 +787,11 @@ impl SsaFunction {
             IrOp::Load {
                 addr, size_bytes, ..
             } => {
+                if *size_bytes == 1 {
+                    if let Some((reg, off)) = self.match_buf_addr(*addr, false) {
+                        return format!("in{}[{}]", reg, off);
+                    }
+                }
                 let as_s = self.fmt_expr(*addr, phi_names, cse_names, false);
                 format!("(*({}*)({}))", c_uint_type(size_bytes * 8), as_s)
             }
@@ -701,6 +811,35 @@ impl SsaFunction {
                     .collect();
                 format!("sub_{:x}({})", target, a.join(", "))
             }
+            IrOp::SummaryOut { call_id, byte_idx } => {
+                format!("_sum{}_out[{}]", call_id, byte_idx)
+            }
+        }
+    }
+
+    fn match_buf_addr(&self, addr_id: NodeId, want_output: bool) -> Option<(u8, u64)> {
+        let check_reg = |r: u16| -> Option<u8> {
+            self.buffer_params
+                .iter()
+                .find(|bp| bp.reg as u16 == r && bp.is_output == want_output)
+                .map(|bp| bp.reg)
+        };
+        match &self.arena.get(addr_id).op {
+            IrOp::Param(r) => check_reg(*r).map(|reg| (reg, 0)),
+            IrOp::Bin {
+                op: BinOp::Add,
+                lhs,
+                rhs,
+            } => {
+                if let (IrOp::Param(r), Some(off)) = (&self.arena.get(*lhs).op, self.arena.const_val(*rhs)) {
+                    return check_reg(*r).map(|reg| (reg, off));
+                }
+                if let (Some(off), IrOp::Param(r)) = (self.arena.const_val(*lhs), &self.arena.get(*rhs).op) {
+                    return check_reg(*r).map(|reg| (reg, off));
+                }
+                None
+            }
+            _ => None,
         }
     }
 }

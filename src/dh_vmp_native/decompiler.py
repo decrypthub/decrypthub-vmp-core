@@ -24,6 +24,8 @@ class NativeDecompiler:
         name: str = "decompiled_fn",
         param_count: int = 4,
         concrete_init_regs: dict[str | int, int] | None = None,
+        buffer_params: list[dict[str, Any]] | None = None,
+        known_symbols: dict[int | str, str] | None = None,
         trace_edges: list[tuple[int, int]] | None = None,
         max_steps: int = 20_000,
         max_nodes: int = 500_000,
@@ -43,6 +45,13 @@ class NativeDecompiler:
         }
         if concrete_init_regs:
             payload["concreteInitRegs"] = {str(k): v for k, v in concrete_init_regs.items()}
+        if buffer_params:
+            payload["bufferParams"] = list(buffer_params)
+        if known_symbols:
+            payload["knownSymbols"] = {
+                (hex(k) if isinstance(k, int) else str(k)): str(v)
+                for k, v in known_symbols.items()
+            }
         if trace_edges:
             payload["traceEdges"] = [{"fromPc": f, "toPc": t} for f, t in trace_edges]
         return take_json(
@@ -77,6 +86,8 @@ def decompile_trace(
     name: str = "decompiled_fn",
     param_count: int = 4,
     concrete_init_regs: dict[str | int, int] | None = None,
+    buffer_params: list[dict[str, Any]] | None = None,
+    known_symbols: dict[int | str, str] | None = None,
     trace_edges: list[tuple[int, int]] | None = None,
     max_steps: int = 250_000,
     max_nodes: int = 500_000,
@@ -98,6 +109,8 @@ def decompile_trace(
             name=name,
             param_count=param_count,
             concrete_init_regs=concrete_init_regs,
+            buffer_params=buffer_params,
+            known_symbols=known_symbols,
             trace_edges=trace_edges,
             max_steps=max_steps,
             max_nodes=max_nodes,
@@ -111,6 +124,8 @@ def decompile_trace(
         name=name,
         param_count=param_count,
         concrete_init_regs=concrete_init_regs,
+        buffer_params=buffer_params,
+        known_symbols=known_symbols,
         trace_edges=trace_edges,
         max_steps=max_steps,
         max_nodes=max_nodes,

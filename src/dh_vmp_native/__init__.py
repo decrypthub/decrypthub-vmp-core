@@ -1,7 +1,7 @@
 """DecryptHub Native Rust ARM64 Emulation, Observation/Diff/DFA & SSA Decompilation Engine."""
 from __future__ import annotations
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 from ._ffi import (
     ARM64_REGS,
@@ -20,6 +20,7 @@ from ._ffi import (
     UC_PROT_WRITE,
     find_native_library,
     find_unicorn_library,
+    init_dynarmic,
     native_backend_info,
 )
 from .decompiler import NativeDecompiler, decompile_trace
@@ -62,6 +63,7 @@ __all__ = [
     "diff_stages_parallel",
     "find_native_library",
     "find_unicorn_library",
+    "init_dynarmic",
     "native_backend_info",
     "run_dfa",
     "run_heatmap",

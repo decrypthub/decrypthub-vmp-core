@@ -16,6 +16,12 @@
 | `dh-vmp patches list [--json]` | 列出 `~/.decrypthub/vmp-patches/` 下所有已加载补丁及其加载/运行期报错。 |
 | `dh-vmp patches init-template <kind> <name> [--force]` | 在 `<patch_dir>/<kind>/<name>.py` 生成最小补丁模板（`kind` 支持 `syscalls`、`jni`、`ios`、`vfs`、`stubs`、`vmp_rules`）。 |
 | `dh-vmp patches validate [--json]` | 强制重载并校验全部用户补丁的语法与可加载性（全部通过返回退出码 `0`，有错误返回 `1`）。 |
+| `dh-vmp patch list [--json]` | 列出已安装的 AST 安全审计补丁包及内置官方目录（`android-device-profile`、`android-bionic-ext`、`ios-security-cf-ext`）。 |
+| `dh-vmp patch audit <path> [--json]` | 对单个 `.py`、目录或 `.zip` 补丁包执行严格失败关闭 AST 静态安全审计（安全返回 `0`，违规返回 `1`）。 |
+| `dh-vmp patch install <source> [--force]` | 通过强制 AST 与 SHA-256 校验后，安装内置官方包名、本地目录或 `.zip` 补丁包到 `~/.decrypthub/vmp-patches/packs/`。 |
+| `dh-vmp patch uninstall <name>` | 卸载指定已安装补丁包。 |
+| `dh-vmp patch export <src_dir> --out <zip> --name <name>` | 审计、计算 SHA-256 清单并将本地补丁目录打包导出为可分享的 `.zip` 补丁包。 |
+| `dh-vmp install-dynarmic [--dry-run] [--tag TAG]` | 下载并校验 SHA-256 安装可选 `dh_dynarmic` ARM64 JIT 插件到 `~/.decrypthub/native/`。 |
 | `dh-vmp dev-clone [--dir PATH] [--dry-run]` | 克隆 `decrypthub/decrypthub-vmp-core` 并以 PEP 610 可编辑模式安装到当前 Python（`pip install -e "<dir>[dev]"`）。 |
 | `dh-vmp report-issue [options]` | 生成严格脱敏的 Markdown GitHub Issue 报告、`gh issue create` 命令及预填网页链接（支持 `--submit` 一键提交）。 |
 
@@ -108,6 +114,21 @@ register_vfs_file("/proc/sys/kernel/random/boot_id", lambda: b"00000000-0000-000
 
 ```bash
 dh-vmp patches validate
+```
+
+### AST 安全审计社区补丁包（`~/.decrypthub/vmp-patches/packs/`）
+
+除散装本地补丁文件外，`decrypthub-vmp-core 0.6.0` 支持安装与分享带清单校验的**社区补丁包**（位于 `~/.decrypthub/vmp-patches/packs/<pack-name>/`），并在 `export`、`install` 及 `PatchOverlayManager` **加载期**全链路强制执行**失败关闭（fail-closed）AST 静态安全审计**（`audit_patch_source` / `audit_patch_path`）：
+
+- **默认拦截项**：白名单外导入（`subprocess`、`socket`、`os`、`ctypes` 及 `decrypthub_vmp_core.patch_overlay` 以外的内部模块）、危险内置函数（`open`、`eval`、`exec`、`__import__`、`compile`）、双下划线沙盒逃逸（`__builtins__`、`__subclasses__`、`getattr(..., "__...")`）、疑似凭据/密钥明文、非 `.py` 附件、Zip 路径穿越及 SHA-256 清单篡改。
+- **内置官方高频补丁包**：`android-device-profile`、`android-bionic-ext`、`ios-security-cf-ext`。
+- **优先级规则**：`~/.decrypthub/vmp-patches/` 下的用户散装文件始终优先覆盖已安装的社区补丁包。
+
+```bash
+dh-vmp patch list
+dh-vmp patch install android-bionic-ext
+dh-vmp patch export ./my-pack --out ./my-pack.zip --name my-pack --platform android
+dh-vmp patch audit ./my-pack.zip
 ```
 
 ---

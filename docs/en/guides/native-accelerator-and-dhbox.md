@@ -2,7 +2,7 @@
 
 **English** | [简体中文](../../zh-CN/guides/native-accelerator-and-dhbox.md) · [English Index](../README.md)
 
-`decrypthub-vmp-core 0.5.0` introduces an optional zero-QEMU-recompile Rust acceleration layer (`dh_vmp_native`), a modular `chomper`/`unidbg`-inspired Python OS emulation layer (`VirtualFS`, `os/android`, `os/ios`), self-contained `.dhbox` v2 offline blackbox bundles, automated White-Box AES-128 & SM4-128 DFA key recovery, and a native Rust ARM64 SSA decompiler.
+`decrypthub-vmp-core 0.6.0` ships an optional zero-QEMU-recompile Rust acceleration layer (`dh_vmp_native`, plus a runtime-loadable optional `dh_dynarmic` ARM64 JIT plugin), a modular `chomper`/`unidbg`-inspired Python OS emulation layer (`VirtualFS`, `os/android`, `os/ios`), self-contained `.dhbox` v2 offline blackbox bundles, automated White-Box AES-128 & SM4-128 DFA key recovery, and a buffer-driven native Rust ARM64 SSA decompiler.
 
 All capabilities remain **strictly optional at install time**: when `dh_vmp_native` is not installed, `decrypthub-vmp-core` falls back cleanly to the pure-Python Unicorn backend without errors or build requirements.
 
@@ -37,6 +37,24 @@ dh-vmp info
 ```
 
 > You can point `decrypthub-vmp-core` to a local source build of `dh_vmp_native` by setting `DECRYPTHUB_VMP_NATIVE_PATH=/path/to/decrypthub-vmp-native/python`.
+
+### Optional Runtime-Loadable Dynarmic ARM64 JIT Plugin (`dh_dynarmic`)
+
+For ultra-high-throughput bare-metal L0 loops, `dh_vmp_native` implements a 16-function C-ABI (`native/dynarmic_bridge/include/dh_dynarmic.h`, ABI v1) that dynamically discovers and loads `dh_dynarmic.dll` / `libdh_dynarmic.so` / `libdh_dynarmic.dylib` from `DH_DYNARMIC_LIB` or `~/.decrypthub/native/` via `LoadLibraryExW` / `dlopen`:
+
+```bash
+# Preview platform release URL & install destination (or build from native/dynarmic_bridge/)
+dh-vmp install-dynarmic --dry-run
+```
+
+```python
+from dh_vmp_native import NativeEmuSession, native_backend_info
+
+print(native_backend_info()["availableBackends"])
+# "auto" routes pure L0 runs to Dynarmic when installed and falls back transparently to Unicorn 2
+with NativeEmuSession(backend="auto") as sess:
+    ...
+```
 
 ### Zero-Fallback Hybrid Boundary Callbacks (100–1600+ MIPS)
 
@@ -207,6 +225,10 @@ dec = dispatch_vmp_tool(
         "binary": "libvmp_stripped.so",
         "entry_va": "target_sign",
         "param_count": 4,
+        "buffer_specs": [
+            {"arg_index": 0, "len_arg_index": 1, "fixed_len": 16, "direction": "in"},
+            {"arg_index": 3, "fixed_len": 32, "direction": "out"},
+        ],
         "max_nodes": 500000,
         "verify_vectors": 20,
     },
@@ -216,10 +238,11 @@ print(dec.get("cCode", ""))
 ```
 
 ### Inside the Native Decompiler Pipeline
-- **Context-sensitive `Specializer`**: Evaluates the binary along TraceDB-guided edges using a unified byte-addressed `ShadowMem`, eagerly cancelling Tier-3 encrypted VRF accesses, penetrating `BR_COND` / `if-else` diamonds via path-sensitive fork-and-merge, and inlining nested `BL` / `x30` trampolines.
+- **Context-sensitive `Specializer` + Buffer Parameters (`buffer_specs`)**: Evaluates the binary along TraceDB-guided edges using a unified byte-addressed `ShadowMem`, maps pointer arguments (`in` / `out` / `inout`) into symbolic input/output buffers (`const uint8_t *in0`, `uint8_t *out3`), eagerly cancels Tier-3 encrypted VRF accesses, lifts ARM64 NEON/SIMD (`DUP`/`MOVI`/`EOR`/`AND`/`ORR`/`ADD.2D`), penetrates `BR_COND` / `if-else` diamonds via path-sensitive fork-and-merge, and inlines nested `BL` / `x30` trampolines.
+- **Semantic Call Summaries (`summaries.rs`)**: Detects libc helpers (`memcpy`/`memmove`/`memset`/`strlen`/`strcmp`) and both named and **stripped** FIPS 180-4 SHA-256 / RFC 1321 MD5 one-shot routines via constant-table fingerprinting, collapsing 10,000+ compression instructions into readable `dh_sha256(...)` / `dh_md5(...)` statements.
 - **Symbolic Loop Widening**: Prevents unbounded unrolling on counted loops while preserving symbolic induction structure.
 - **Algebraic Deobfuscation Passes**: Constant folding, 64/32-bit VRF width narrowing, OLLVM BCF opaque-predicate elimination, Boolean-lattice Möbius **Linear SiMBA**, arbitrary-degree Ring-DAG **Affine/Polynomial SiMBA & 6-step Hensel bijection cancellation**, backward `DemandedBits`, and DCE.
-- **20-Vector Bit-Exact Self-Verification**: Evaluates the emitted SSA IR against concrete Unicorn executions across `verify_vectors` randomized inputs to confirm exact bit-level equivalence — validated end-to-end against stripped Android NDK Clang Tier 1, Tier 2, and Tier 3 VMP binaries built by `decrypthub-vmp-forge`.
+- **20-Vector Bit-Exact Self-Verification**: Evaluates the emitted SSA IR (including all summary calls and every output buffer byte) against concrete Unicorn executions across `verify_vectors` randomized inputs to confirm exact bit-level equivalence.
 
 ---
 

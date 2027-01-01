@@ -154,6 +154,19 @@ def _bind_prototypes(lib: ctypes.CDLL) -> None:
     lib.dh_native_init.argtypes = [cp]
     lib.dh_native_init.restype = vp
 
+    if hasattr(lib, "dh_native_init_dynarmic"):
+        lib.dh_native_init_dynarmic.argtypes = [cp]
+        lib.dh_native_init_dynarmic.restype = vp
+    if hasattr(lib, "dh_native_unload_dynarmic"):
+        lib.dh_native_unload_dynarmic.argtypes = []
+        lib.dh_native_unload_dynarmic.restype = None
+    if hasattr(lib, "dh_native_backend_info"):
+        lib.dh_native_backend_info.argtypes = []
+        lib.dh_native_backend_info.restype = vp
+    if hasattr(lib, "dh_session_backend_name"):
+        lib.dh_session_backend_name.argtypes = [u64]
+        lib.dh_session_backend_name.restype = vp
+
     lib.dh_session_create.argtypes = [cp]
     lib.dh_session_create.restype = u64
 
@@ -292,7 +305,32 @@ def get_lib(unicorn_path: str | None = None) -> ctypes.CDLL:
     return _LIB_CACHE
 
 
+def init_dynarmic(dynarmic_path: str | None = None) -> dict[str, Any]:
+    """Explicitly load or probe the optional runtime-loadable `dh_dynarmic` ARM64 JIT plugin."""
+    lib = get_lib()
+    if not hasattr(lib, "dh_native_init_dynarmic"):
+        return {
+            "ok": False,
+            "dynarmicAvailable": False,
+            "error": "Current dh_vmp_native shared library does not export dh_native_init_dynarmic",
+        }
+    arg = dynarmic_path.encode("utf-8") if dynarmic_path else None
+    return take_json(lib, lib.dh_native_init_dynarmic(arg))
+
+
+def unload_dynarmic() -> None:
+    """Clear the cached Dynarmic JIT plugin handle in `dh_vmp_native`."""
+    lib = get_lib()
+    if hasattr(lib, "dh_native_unload_dynarmic"):
+        lib.dh_native_unload_dynarmic()
+
+
 def native_backend_info() -> dict[str, Any]:
     lib = get_lib()
     ver = take_json(lib, lib.dh_native_version())
-    return {**ver, **(_INIT_INFO or {}), "nativeLibPath": str(find_native_library())}
+    binfo = (
+        take_json(lib, lib.dh_native_backend_info())
+        if hasattr(lib, "dh_native_backend_info")
+        else {}
+    )
+    return {**ver, **(_INIT_INFO or {}), **binfo, "nativeLibPath": str(find_native_library())}

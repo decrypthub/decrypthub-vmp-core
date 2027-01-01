@@ -113,17 +113,21 @@ class NativeEmuSession:
         stack_size: int = 0x0040_0000,
         quantum_insns: int = 50_000,
         unicorn_path: str | None = None,
+        backend: str = "auto",
+        dynarmic_path: str | None = None,
     ) -> None:
         self._lib = get_lib(unicorn_path)
-        cfg = json.dumps(
-            {
-                "enableMaxCpu": enable_max_cpu,
-                "mapDefaultStack": map_default_stack,
-                "stackBase": stack_base,
-                "stackSize": stack_size,
-                "quantumInsns": quantum_insns,
-            }
-        ).encode("utf-8")
+        cfg_dict: dict[str, Any] = {
+            "enableMaxCpu": enable_max_cpu,
+            "mapDefaultStack": map_default_stack,
+            "stackBase": stack_base,
+            "stackSize": stack_size,
+            "quantumInsns": quantum_insns,
+            "backend": backend,
+        }
+        if dynarmic_path:
+            cfg_dict["dynarmicPath"] = dynarmic_path
+        cfg = json.dumps(cfg_dict).encode("utf-8")
         self._handle: int = int(self._lib.dh_session_create(cfg))
         if not self._handle:
             err = take_string(self._lib, self._lib.dh_last_error())
@@ -135,6 +139,12 @@ class NativeEmuSession:
     @property
     def handle(self) -> int:
         return self._handle
+
+    @property
+    def backend_name(self) -> str:
+        if self._handle and hasattr(self._lib, "dh_session_backend_name"):
+            return take_string(self._lib, self._lib.dh_session_backend_name(self._handle))
+        return "unicorn2-arm64"
 
     def close(self) -> None:
         if getattr(self, "_handle", 0):
@@ -567,6 +577,8 @@ class NativeEmuSession:
         name: str = "decompiled_fn",
         param_count: int = 4,
         concrete_init_regs: dict[str | int, int] | None = None,
+        buffer_params: list[dict[str, Any]] | None = None,
+        known_symbols: dict[int | str, str] | None = None,
         trace_edges: list[tuple[int, int]] | None = None,
         max_steps: int = 250_000,
         max_nodes: int = 500_000,
@@ -584,6 +596,13 @@ class NativeEmuSession:
         }
         if concrete_init_regs:
             payload["concreteInitRegs"] = {str(k): v for k, v in concrete_init_regs.items()}
+        if buffer_params:
+            payload["bufferParams"] = list(buffer_params)
+        if known_symbols:
+            payload["knownSymbols"] = {
+                (hex(k) if isinstance(k, int) else str(k)): str(v)
+                for k, v in known_symbols.items()
+            }
         if trace_edges:
             payload["traceEdges"] = [{"fromPc": f, "toPc": t} for f, t in trace_edges]
         return take_json(
@@ -599,13 +618,15 @@ class NativeEmuSession:
         param_count: int = 4,
         sample_args: list[int] | None = None,
         concrete_init_regs: dict[str | int, int] | None = None,
+        buffer_params: list[dict[str, Any]] | None = None,
+        known_symbols: dict[int | str, str] | None = None,
         max_steps: int = 250_000,
         max_nodes: int = 500_000,
         widening_threshold: int = 2,
         verify_vectors: int = 20,
     ) -> dict[str, Any]:
         """Concrete-guided live function decompiler: captures concrete path edges on `sample_args`,
-        lifts & simplifies through VMP/CFF/BCF/VRF/Hensel-MBA/Mini-VM, and verifies bit-exact."""
+        lifts & simplifies through VMP/CFF/BCF/VRF/Hensel-MBA/Mini-VM + buffer/crypto summaries, and verifies bit-exact."""
         payload: dict[str, Any] = {
             "name": name,
             "entryPc": entry_pc,
@@ -619,6 +640,13 @@ class NativeEmuSession:
             payload["sampleArgs"] = [int(a) & 0xFFFF_FFFF_FFFF_FFFF for a in sample_args]
         if concrete_init_regs:
             payload["concreteInitRegs"] = {str(k): v for k, v in concrete_init_regs.items()}
+        if buffer_params:
+            payload["bufferParams"] = list(buffer_params)
+        if known_symbols:
+            payload["knownSymbols"] = {
+                (hex(k) if isinstance(k, int) else str(k)): str(v)
+                for k, v in known_symbols.items()
+            }
         return take_json(
             self._lib,
             self._lib.dh_decompile_live_function(self._handle, json.dumps(payload).encode("utf-8")),

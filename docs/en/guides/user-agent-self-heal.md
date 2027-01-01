@@ -16,6 +16,12 @@ Installing `decrypthub-vmp-core` registers the `dh-vmp` console command alongsid
 | `dh-vmp patches list [--json]` | List all currently discovered user patches under `~/.decrypthub/vmp-patches/` and any load/runtime errors. |
 | `dh-vmp patches init-template <kind> <name> [--force]` | Scaffold a starter Python patch under `<patch_dir>/<kind>/<name>.py` (`kind` in `syscalls`, `jni`, `ios`, `vfs`, `stubs`, `vmp_rules`). |
 | `dh-vmp patches validate [--json]` | Force-reload and syntax/load-validate all user patches (returns exit code `0` when valid, `1` when errors exist). |
+| `dh-vmp patch list [--json]` | List installed AST-audited community patch packs and the built-in official catalog (`android-device-profile`, `android-bionic-ext`, `ios-security-cf-ext`). |
+| `dh-vmp patch audit <path> [--json]` | Run strict fail-closed AST static security audit on a `.py` file, folder, or `.zip` patch pack (returns `0` if safe, `1` if violations found). |
+| `dh-vmp patch install <source> [--force]` | Install a built-in official pack name, local folder, or `.zip` archive into `~/.decrypthub/vmp-patches/packs/` after mandatory AST & SHA-256 verification. |
+| `dh-vmp patch uninstall <name>` | Remove an installed patch pack. |
+| `dh-vmp patch export <src_dir> --out <zip> --name <name>` | Audit, SHA-256 hash, and bundle a local patch folder into a shareable `.zip` patch pack. |
+| `dh-vmp install-dynarmic [--dry-run] [--tag TAG]` | Download and SHA-256-verify the optional `dh_dynarmic` ARM64 JIT plugin into `~/.decrypthub/native/`. |
 | `dh-vmp dev-clone [--dir PATH] [--dry-run]` | Clone `decrypthub/decrypthub-vmp-core` and install it in PEP 610 editable mode (`pip install -e "<dir>[dev]"`). |
 | `dh-vmp report-issue [options]` | Build a strictly sanitized Markdown GitHub issue report, `gh issue create` command, and pre-filled GitHub URL (with optional `--submit`). |
 
@@ -108,6 +114,21 @@ Validate after saving:
 
 ```bash
 dh-vmp patches validate
+```
+
+### AST-Sandboxed Community Patch Packs (`~/.decrypthub/vmp-patches/packs/`)
+
+In addition to loose user files, `decrypthub-vmp-core 0.6.0` supports shareable, checksum-verified **patch packs** installed under `~/.decrypthub/vmp-patches/packs/<pack-name>/` with mandatory **fail-closed AST security auditing** (`audit_patch_source` / `audit_patch_path`) enforced both on `install`/`export` and at `PatchOverlayManager` load time:
+
+- **Blocked by default**: Disallowed imports (`subprocess`, `socket`, `os`, `ctypes`, internal modules outside `decrypthub_vmp_core.patch_overlay`), dangerous builtins (`open`, `eval`, `exec`, `__import__`, `compile`), dunder sandbox escapes (`__builtins__`, `__subclasses__`, `getattr(..., "__...")`), credential/secret strings, non-`.py` files, zip path traversal, and SHA-256 manifest mismatches.
+- **Built-in official packs**: `android-device-profile`, `android-bionic-ext`, and `ios-security-cf-ext`.
+- **Precedence**: Loose files in `~/.decrypthub/vmp-patches/` always override installed packs.
+
+```bash
+dh-vmp patch list
+dh-vmp patch install android-bionic-ext
+dh-vmp patch export ./my-pack --out ./my-pack.zip --name my-pack --platform android
+dh-vmp patch audit ./my-pack.zip
 ```
 
 ---

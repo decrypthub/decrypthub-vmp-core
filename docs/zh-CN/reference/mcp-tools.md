@@ -203,6 +203,7 @@ PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引�
 | `max_nodes` | `integer`（`1000..5000000`） | 否 | `500000` | `mode="decompile_native"` 的 SSA IR 最大节点数预算。 |
 | `verify_vectors` | `integer`（`0..200`） | 否 | `20` | `mode="decompile_native"` 的 Unicorn 比特精确校验向量数。 |
 | `param_count` | `integer`（`1..8`） | 否 | `4` | `mode="decompile_native"` 的目标函数参数个数。 |
+| `buffer_specs` | `array<object>` | 否 | `[]` | `mode="decompile_native"` 可选指针缓冲区参数描述（`arg_index`、`len_arg_index`、`fixed_len`、`direction`: `"in"\|"out"\|"inout"`），用于完整签名函数反编译与输出缓冲逐字节精确验真。 |
 | `max_handlers` | `integer`（`1..256`） | 否 | `64` | `mode="profile"` ISA 表最大输出 Handler 数。 |
 | `max_pseudo_lines` | `integer`（`16..2000`） | 否 | `160` | `mode="profile"` 返回 `virtualPseudoC` 的最大行数。 |
 | `out_dir` | `string` | 条件必填 | `null` | 输出目录（`export_tracedb` 与 `merge_tracedb` 必填）。 |

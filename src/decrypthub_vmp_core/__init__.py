@@ -56,6 +56,16 @@ from .patch_overlay import (
     register_vfs_file,
     register_vmp_rule,
 )
+from .patch_registry import (
+    ALLOWED_PATCH_IMPORTS,
+    BUILTIN_PATCH_PACKS,
+    audit_patch_path,
+    audit_patch_source,
+    export_patch_pack,
+    install_patch_pack,
+    list_patch_packs,
+    uninstall_patch_pack,
+)
 from .pkg_updater import (
     CORE_PACKAGE_NAME,
     DEFAULT_VERSION_SOURCES,
@@ -93,13 +103,15 @@ from .trace_analysis import (
     slice_trace_rows,
 )
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 __all__ = [
     "__version__",
+    "ALLOWED_PATCH_IMPORTS",
     "AndroidSysrootLinker",
     "AndroidSystemProperties",
     "Arm64EmuWorkbench",
+    "BUILTIN_PATCH_PACKS",
     "BinaryIndexCache",
     "BundleSegment",
     "CORE_PACKAGE_NAME",
@@ -119,6 +131,8 @@ __all__ = [
     "VirtualFS",
     "analyze_binary_vmp",
     "analyze_vmp_rows",
+    "audit_patch_path",
+    "audit_patch_source",
     "build_actionable_error",
     "build_dual_upgrade_commands",
     "build_mcp_update_notice",
@@ -133,6 +147,7 @@ __all__ = [
     "detect_x30_dispatchers",
     "diff_trace_rows",
     "dispatch_vmp_tool",
+    "export_patch_pack",
     "export_tracedb",
     "fetch_latest_package_version",
     "fold_vm_stream",
@@ -140,9 +155,11 @@ __all__ = [
     "get_default_overlay",
     "get_native_status",
     "index_macho_cfstrings",
+    "install_patch_pack",
     "is_newer_version",
     "is_package_editable",
     "lift_trace_slice",
+    "list_patch_packs",
     "load_binary",
     "load_python_candidate",
     "load_trace_file",
@@ -175,6 +192,7 @@ __all__ = [
     "slice_trace_rows",
     "snapshot_bundle_via_reader",
     "strip_arm64_pac",
+    "uninstall_patch_pack",
     "verify_oracle_parity",
     "vmp_tool_definitions",
 ]

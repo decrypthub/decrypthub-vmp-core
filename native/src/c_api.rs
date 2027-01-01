@@ -9,15 +9,20 @@ use std::os::raw::{c_char, c_int, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::backend::{Arm64Gprs, CpuBackend, Unicorn2Backend};
+use std::time::Instant;
+
+use crate::backend::{
+    clear_dynarmic_cache, dynarmic_status, init_dynarmic, try_get_dynarmic, Arm64Gprs, CpuBackend,
+    DynarmicBackend, Unicorn2Backend, DH_DYNARMIC_ABI_VERSION,
+};
 use crate::decompiler::{
-    decompile_bytes, decompile_with_unicorn_verify, specialize_live_function, DecompileConfig,
-    DecompileReport,
+    decompile_bytes, decompile_with_unicorn_verify, specialize_live_function, BufferParamSpec,
+    DecompileConfig, DecompileReport,
 };
 use crate::json::{hex_decode, hex_encode, parse_json, JsonValue};
 use crate::memory::{
-    align_down, LayeredMemory, PageFetcherFn, SharedImage, DEFAULT_STACK_BASE, DEFAULT_STACK_SIZE,
-    PAGE_SIZE,
+    align_down, align_up, LayeredMemory, PageFetcherFn, SharedImage, DEFAULT_STACK_BASE,
+    DEFAULT_STACK_SIZE, PAGE_SIZE,
 };
 use crate::observer::{
     active_callback_ctx, dfa_attack_aes128_live, dfa_attack_sm4_live, diff_stages_parallel,
@@ -35,6 +40,8 @@ use crate::unicorn_ffi::{
 
 pub struct NativeSession {
     pub backend: Unicorn2Backend,
+    pub dynarmic: Option<DynarmicBackend>,
+    pub backend_mode: String,
     pub memory: LayeredMemory,
     pub scheduler: CooperativeScheduler,
     pub boundary: BoundaryManager,
@@ -177,6 +184,7 @@ fn decompile_report_to_json(r: &DecompileReport) -> JsonValue {
     o.insert("stepsSpecialized", r.steps_specialized.into());
     o.insert("loopsWidened", r.loops_widened.into());
     o.insert("irRamBytes", r.ir_ram_bytes.into());
+    o.insert("summariesApplied", r.summaries_applied.into());
     o.insert("unknownInsnsCount", r.unknown_insns_count.into());
     if !r.unknown_insns_sample.is_empty() {
         let mut arr = Vec::with_capacity(r.unknown_insns_sample.len());
@@ -291,13 +299,111 @@ pub extern "C" fn dh_last_error() -> *mut c_char {
 
 #[no_mangle]
 pub extern "C" fn dh_native_version() -> *mut c_char {
+    let (dyn_avail, dyn_path, dyn_abi) = dynarmic_status();
     let mut o = JsonValue::obj();
     o.insert("name", "dh_vmp_native".into());
     o.insert("version", env!("CARGO_PKG_VERSION").into());
     o.insert("arch", "arm64".into());
     o.insert("backend", "unicorn2-dynamic".into());
-    o.insert("dynarmicStub", true.into());
+    o.insert("dynarmicStub", false.into());
+    o.insert("dynarmicAvailable", dyn_avail.into());
+    o.insert("dynarmicAbiVersion", (dyn_abi as u64).into());
+    o.insert("dynarmicExpectedAbiVersion", (DH_DYNARMIC_ABI_VERSION as u64).into());
+    if let Some(p) = dyn_path {
+        o.insert("dynarmicPath", p.into());
+    }
     alloc_c_string(o.to_json_string())
+}
+
+#[no_mangle]
+pub extern "C" fn dh_native_init_dynarmic(dynarmic_lib_path: *const c_char) -> *mut c_char {
+    catch_unwind(|| {
+        let path_opt = unsafe { read_c_str(dynarmic_lib_path) };
+        match init_dynarmic(path_opt.as_deref()) {
+            Ok(api) => {
+                let mut o = JsonValue::obj();
+                o.insert("ok", true.into());
+                o.insert("dynarmicAvailable", true.into());
+                o.insert("dynarmicPath", api.lib_path.clone().into());
+                o.insert("dynarmicAbiVersion", (api.abi_version as u64).into());
+                o.insert("backend", "dynarmic-arm64".into());
+                alloc_c_string(o.to_json_string())
+            }
+            Err(e) => {
+                set_last_error(&e);
+                let mut o = JsonValue::obj();
+                o.insert("ok", false.into());
+                o.insert("dynarmicAvailable", false.into());
+                o.insert("error", e.into());
+                alloc_c_string(o.to_json_string())
+            }
+        }
+    })
+    .unwrap_or_else(|_| json_ok_err(false, "panic in dh_native_init_dynarmic"))
+}
+
+#[no_mangle]
+pub extern "C" fn dh_native_unload_dynarmic() {
+    let _ = catch_unwind(clear_dynarmic_cache);
+}
+
+#[no_mangle]
+pub extern "C" fn dh_native_backend_info() -> *mut c_char {
+    catch_unwind(|| {
+        let (uc_ok, uc_path, uc_maj, uc_min) = match unicorn_ffi::get_unicorn() {
+            Ok(api) => {
+                let (maj, min, _) = api.version();
+                (true, Some(api.lib_path.clone()), maj, min)
+            }
+            Err(_) => (false, None, 0, 0),
+        };
+        let (dyn_ok, dyn_path, dyn_abi) = dynarmic_status();
+        let mut avail = JsonValue::arr();
+        if uc_ok {
+            avail.push("unicorn2-arm64".into());
+        }
+        if dyn_ok {
+            avail.push("dynarmic-arm64".into());
+        }
+        let mut o = JsonValue::obj();
+        o.insert("ok", uc_ok.into());
+        o.insert(
+            "defaultBackend",
+            if dyn_ok { "dynarmic-arm64" } else { "unicorn2-arm64" }.into(),
+        );
+        o.insert("unicornAvailable", uc_ok.into());
+        if let Some(p) = uc_path {
+            o.insert("unicornPath", p.into());
+            o.insert("unicornMajor", (uc_maj as u64).into());
+            o.insert("unicornMinor", (uc_min as u64).into());
+        }
+        o.insert("dynarmicAvailable", dyn_ok.into());
+        o.insert("dynarmicAbiVersion", (dyn_abi as u64).into());
+        o.insert("dynarmicExpectedAbiVersion", (DH_DYNARMIC_ABI_VERSION as u64).into());
+        if let Some(p) = dyn_path {
+            o.insert("dynarmicPath", p.into());
+        }
+        o.insert("availableBackends", avail);
+        alloc_c_string(o.to_json_string())
+    })
+    .unwrap_or_else(|_| json_ok_err(false, "panic in dh_native_backend_info"))
+}
+
+#[no_mangle]
+pub extern "C" fn dh_session_backend_name(handle: u64) -> *mut c_char {
+    catch_unwind(|| {
+        let guard = reg().lock().unwrap();
+        let Some(sess) = guard.sessions.get(&handle) else {
+            return alloc_c_string("invalid".to_string());
+        };
+        let name = if sess.dynarmic.is_some() {
+            "dynarmic-arm64"
+        } else {
+            sess.backend.backend_name()
+        };
+        alloc_c_string(name.to_string())
+    })
+    .unwrap_or_else(|_| alloc_c_string("error".to_string()))
 }
 
 #[no_mangle]
@@ -340,6 +446,40 @@ pub extern "C" fn dh_session_create(config_json: *const c_char) -> u64 {
         let stack_base = cfg.get_u64("stackBase").unwrap_or(DEFAULT_STACK_BASE);
         let stack_size = cfg.get_u64("stackSize").unwrap_or(DEFAULT_STACK_SIZE);
         let quantum = cfg.get_u64("quantumInsns").unwrap_or(50_000) as usize;
+        let backend_mode = cfg
+            .get_str("backend")
+            .unwrap_or("auto")
+            .trim()
+            .to_ascii_lowercase();
+        let dynarmic_path = cfg.get_str("dynarmicPath").map(|s| s.to_string());
+
+        let mut dynarmic: Option<DynarmicBackend> = match backend_mode.as_str() {
+            "unicorn" | "unicorn2" => None,
+            "dynarmic" => match DynarmicBackend::new(dynarmic_path.as_deref()) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    set_last_error(format!(
+                        "Dynarmic JIT backend requested, but dh_dynarmic is unavailable: {}. Run `dh-vmp install-dynarmic` or set DH_DYNARMIC_LIB.",
+                        e
+                    ));
+                    return 0;
+                }
+            },
+            "auto" => {
+                if let Some(ref p) = dynarmic_path {
+                    DynarmicBackend::new(Some(p)).ok()
+                } else {
+                    try_get_dynarmic().and_then(|api| DynarmicBackend::from_api(api).ok())
+                }
+            }
+            other => {
+                set_last_error(format!(
+                    "Unsupported backend '{}'; expected 'auto', 'unicorn', or 'dynarmic'",
+                    other
+                ));
+                return 0;
+            }
+        };
 
         let mut backend = match Unicorn2Backend::new_arm64(enable_max) {
             Ok(b) => b,
@@ -360,12 +500,19 @@ pub extern "C" fn dh_session_create(config_json: *const c_char) -> u64 {
                 set_last_error(e.to_string());
                 return 0;
             }
-            let _ = backend.reg_write_u64(UC_ARM64_REG_SP, stack_base + stack_size - 0x1000);
+            let init_sp = stack_base + stack_size - 0x1000;
+            let _ = backend.reg_write_u64(UC_ARM64_REG_SP, init_sp);
+            if let Some(ref mut d) = dynarmic {
+                let _ = d.mem_map(stack_base, stack_size, UC_PROT_READ | UC_PROT_WRITE);
+                let _ = d.reg_write_u64(UC_ARM64_REG_SP, init_sp);
+            }
         }
 
         let boundary = BoundaryManager::new(backend.api());
         let session = NativeSession {
             backend,
+            dynarmic,
+            backend_mode,
             memory,
             scheduler: CooperativeScheduler::new(quantum),
             boundary,
@@ -416,7 +563,24 @@ pub extern "C" fn dh_session_map_segment(
             .memory
             .map_static_segment(&mut sess.backend, base, size, perms, slice)
         {
-            Ok(()) => 0,
+            Ok(()) => {
+                if let Some(ref mut d) = sess.dynarmic {
+                    let aligned_base = align_down(base);
+                    let delta = base - aligned_base;
+                    let aligned_size = align_up(size.max(delta + slice.len() as u64));
+                    if let Err(e) = d.mem_map(aligned_base, aligned_size, perms) {
+                        set_last_error(e.to_string());
+                        return -2;
+                    }
+                    if !slice.is_empty() {
+                        if let Err(e) = d.mem_write(base, slice) {
+                            set_last_error(e.to_string());
+                            return -2;
+                        }
+                    }
+                }
+                0
+            }
             Err(e) => {
                 set_last_error(e.to_string());
                 -2
@@ -498,7 +662,14 @@ pub extern "C" fn dh_session_mem_write(
             unsafe { std::slice::from_raw_parts(data, len) }
         };
         match sess.memory.mem_write(&mut sess.backend, addr, slice) {
-            Ok(()) => 0,
+            Ok(()) => {
+                if let Some(ref mut d) = sess.dynarmic {
+                    if !slice.is_empty() {
+                        let _ = d.mem_write(addr, slice);
+                    }
+                }
+                0
+            }
             Err(e) => {
                 set_last_error(e.to_string());
                 -2
@@ -537,7 +708,12 @@ pub extern "C" fn dh_session_mmap(
             .mmap
             .mmap(&mut sess.backend, hint, size, prot, fixed != 0)
         {
-            Ok(addr) => addr,
+            Ok(addr) => {
+                if let Some(ref mut d) = sess.dynarmic {
+                    let _ = d.mem_map(align_down(addr), align_up(size), prot);
+                }
+                addr
+            }
             Err(e) => {
                 set_last_error(e.to_string());
                 0
@@ -571,7 +747,12 @@ pub extern "C" fn dh_session_munmap(handle: u64, addr: u64, size: u64) -> c_int 
             return -1;
         };
         match sess.memory.mmap.munmap(&mut sess.backend, addr, size) {
-            Ok(()) => 0,
+            Ok(()) => {
+                if let Some(ref mut d) = sess.dynarmic {
+                    let _ = d.mem_unmap(align_down(addr), align_up(size));
+                }
+                0
+            }
             Err(e) => {
                 set_last_error(e.to_string());
                 -2
@@ -605,7 +786,12 @@ pub extern "C" fn dh_session_mprotect(handle: u64, addr: u64, size: u64, prot: u
             return -1;
         };
         match sess.memory.mmap.mprotect(&mut sess.backend, addr, size, prot) {
-            Ok(()) => 0,
+            Ok(()) => {
+                if let Some(ref mut d) = sess.dynarmic {
+                    let _ = d.mem_protect(align_down(addr), align_up(size), prot);
+                }
+                0
+            }
             Err(e) => {
                 set_last_error(e.to_string());
                 -2
@@ -764,7 +950,12 @@ pub extern "C" fn dh_session_reg_write(handle: u64, reg_id: c_int, val: u64) -> 
             return -1;
         };
         match sess.backend.reg_write_u64(reg_id, val) {
-            Ok(()) => 0,
+            Ok(()) => {
+                if let Some(ref mut d) = sess.dynarmic {
+                    let _ = d.reg_write_u64(reg_id, val);
+                }
+                0
+            }
             Err(e) => {
                 set_last_error(e.to_string());
                 -2
@@ -949,6 +1140,67 @@ pub extern "C" fn dh_session_run_l0(
         let Some(sess) = guard.sessions.get_mut(&handle) else {
             return json_ok_err(false, "invalid session handle");
         };
+
+        let use_dynarmic = sess.dynarmic.is_some()
+            && (sess.backend_mode == "dynarmic" || !sess.boundary.has_any());
+
+        if use_dynarmic {
+            if let Ok(gprs) = sess.backend.read_gprs() {
+                if let Some(ref mut d) = sess.dynarmic {
+                    let _ = d.write_gprs(&gprs);
+                }
+            }
+            let t0 = Instant::now();
+            let (run_res, final_gprs, dirty_pages) = {
+                let d = sess.dynarmic.as_mut().unwrap();
+                let res = d.run_with_count(entry, until, max_insns);
+                let gprs = d.read_gprs().unwrap_or_default();
+                let mut synced: Vec<(u64, Vec<u8>)> = Vec::new();
+                if let Ok(regions) = d.mem_regions() {
+                    let mut buf = vec![0u8; PAGE_SIZE as usize];
+                    for r in regions {
+                        if (r.perms & UC_PROT_WRITE) == 0 {
+                            continue;
+                        }
+                        let mut p = align_down(r.begin);
+                        while p <= r.end {
+                            if d.mem_read(p, &mut buf).is_ok() && buf.iter().any(|&b| b != 0) {
+                                synced.push((p, buf.clone()));
+                            }
+                            match p.checked_add(PAGE_SIZE) {
+                                Some(nxt) => p = nxt,
+                                None => break,
+                            }
+                        }
+                    }
+                }
+                (res, gprs, synced)
+            };
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let _ = sess.backend.write_gprs(&final_gprs);
+            for (p, page_bytes) in dirty_pages {
+                let _ = sess.memory.mem_write(&mut sess.backend, p, &page_bytes);
+            }
+            let mut o = JsonValue::obj();
+            o.insert("backend", "dynarmic-arm64".into());
+            o.insert("finalPc", final_gprs.pc.into());
+            o.insert("returnX0", final_gprs.x[0].into());
+            o.insert("elapsedMs", elapsed_ms.into());
+            o.insert("syscallCallbacksInvoked", 0u64.into());
+            o.insert("stubCallbacksInvoked", 0u64.into());
+            match run_res {
+                Ok(executed) => {
+                    o.insert("ok", true.into());
+                    o.insert("executedInsns", executed.into());
+                }
+                Err(e) => {
+                    o.insert("ok", false.into());
+                    o.insert("error", e.to_string().into());
+                }
+            }
+            return alloc_c_string(o.to_json_string());
+        }
+
         let mem_ptr: *mut LayeredMemory = &mut sess.memory;
         sess.boundary.begin_run(handle, mem_ptr, until);
         let r = run_l0_with_boundary(
@@ -962,6 +1214,7 @@ pub extern "C" fn dh_session_run_l0(
         let _ = sess.boundary.end_run();
         let mut o = JsonValue::obj();
         o.insert("ok", r.ok.into());
+        o.insert("backend", "unicorn2-arm64".into());
         o.insert("finalPc", r.final_pc.into());
         o.insert("returnX0", r.return_x0.into());
         o.insert("elapsedMs", r.elapsed_ms.into());
@@ -1662,6 +1915,8 @@ fn parse_decompile_config(j: &JsonValue, default_edges: Option<&HashMap<u64, Vec
         base_va: j.get_u64("baseVa").unwrap_or(0),
         param_count: j.get_u64("paramCount").unwrap_or(4) as u16,
         concrete_init_regs: HashMap::new(),
+        buffer_params: Vec::new(),
+        known_symbols: HashMap::new(),
         trace_edges: default_edges.cloned().unwrap_or_default(),
         max_steps: j.get_u64("maxSteps").unwrap_or(250_000) as usize,
         max_nodes: j.get_u64("maxNodes").unwrap_or(500_000) as usize,
@@ -1673,6 +1928,39 @@ fn parse_decompile_config(j: &JsonValue, default_edges: Option<&HashMap<u64, Vec
             let idx_str = k.trim_start_matches('x').trim_start_matches('X');
             if let (Ok(r), Some(val)) = (idx_str.parse::<u8>(), v.as_u64()) {
                 cfg.concrete_init_regs.insert(r, val);
+            }
+        }
+    }
+    if let Some(bufs) = j.get_arr("bufferParams") {
+        for (idx, b) in bufs.iter().enumerate() {
+            if let Some(reg) = b.get_u64("reg") {
+                let len = b.get_u64("len").unwrap_or(16).clamp(1, 4096) as usize;
+                let base_va = b
+                    .get_u64("baseVa")
+                    .unwrap_or(0x6000_0000u64.wrapping_add((idx as u64) * 0x10000));
+                let is_output = b.get_bool("isOutput").unwrap_or(false);
+                let len_reg = b.get_u64("lenReg").map(|v| v as u8);
+                let fixed_bytes = b.get_str("fixedHex").and_then(|s| hex_decode(s).ok());
+                cfg.buffer_params.push(BufferParamSpec {
+                    reg: reg as u8,
+                    base_va,
+                    len,
+                    is_output,
+                    len_reg,
+                    fixed_bytes,
+                });
+            }
+        }
+    }
+    if let Some(syms) = j.get("knownSymbols").and_then(|v| v.as_obj()) {
+        for (k, v) in syms {
+            let parsed_va = if let Some(h) = k.strip_prefix("0x").or_else(|| k.strip_prefix("0X")) {
+                u64::from_str_radix(h, 16).ok()
+            } else {
+                k.parse::<u64>().ok()
+            };
+            if let (Some(va), Some(name)) = (parsed_va, v.as_str()) {
+                cfg.known_symbols.insert(va, name.to_string());
             }
         }
     }

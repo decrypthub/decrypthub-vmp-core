@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_pypi:
-        description: "Upload wheels/sdist to PyPI (requires PYPI_API_TOKEN secret)"
+        description: "Upload wheels/sdist to PyPI (OIDC Trusted Publisher or PYPI_API_TOKEN)"
         required: false
         type: boolean
         default: false
@@ -40,6 +40,12 @@ jobs:
             lib_name: libdh_vmp_native.so
             plat_tag: manylinux_2_35_x86_64
             run_native_tests: true
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            lib_name: libdh_vmp_native.so
+            plat_tag: manylinux_2_39_aarch64
+            run_native_tests: true
           - name: macos-arm64
             os: macos-latest
             target: aarch64-apple-darwin
@@ -56,11 +62,11 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install build & test tools
@@ -121,18 +127,20 @@ jobs:
           print("RETAGGED_WHEEL:", dst.name)
           PY
           python -m twine check dist-platform/*.whl
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: wheel-${{ matrix.name }}
           path: dist-platform/*.whl
 
   build-and-publish:
-    name: Build pure-Python fallback, verify & publish
+    name: Build pure-Python fallback, verify & GitHub Release
     needs: build-native-wheels
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install dev and packaging tools
@@ -175,7 +183,7 @@ jobs:
           rm -rf dist
           python -m build
       - name: Download platform wheels with bundled native accelerator
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: wheel-*
           path: dist
@@ -184,7 +192,7 @@ jobs:
         run: |
           ls -la dist
           python -m twine check dist/decrypthub_vmp_core-*.whl dist/decrypthub_vmp_core-*.tar.gz
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: decrypthub-vmp-core-${{ steps.meta.outputs.version }}
           path: |
@@ -208,16 +216,38 @@ jobs:
               --title "decrypthub-vmp-core ${TAG}" \
               --generate-notes
           fi
-      - name: Publish to PyPI (when PYPI_API_TOKEN is configured)
-        if: github.ref_type == 'tag' || inputs.publish_pypi == true
+
+  publish-pypi:
+    name: Publish to PyPI (OIDC Trusted Publisher / Token)
+    needs: build-and-publish
+    if: github.ref_type == 'tag' || inputs.publish_pypi == true
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: decrypthub-vmp-core-${{ needs.build-and-publish.outputs.version }}
+          path: dist
+      - name: Publish via PyPI OIDC Trusted Publisher
+        id: oidc_pub
+        continue-on-error: true
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          skip-existing: true
+      - name: Fallback to PYPI_API_TOKEN (when OIDC is not yet bound)
+        if: steps.oidc_pub.outcome != 'success'
         env:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
           PYTHONUTF8: "1"
         run: |
           if [ -z "${TWINE_PASSWORD}" ]; then
-            echo "PYPI_API_TOKEN secret is not set; skipping PyPI upload."
+            echo "Neither PyPI OIDC Trusted Publisher nor PYPI_API_TOKEN is configured yet; skipping automated PyPI upload."
             exit 0
           fi
+          python -m pip install -q twine
           python -m twine upload --skip-existing --non-interactive --disable-progress-bar \
             dist/decrypthub_vmp_core-*.whl dist/decrypthub_vmp_core-*.tar.gz

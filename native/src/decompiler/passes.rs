@@ -192,7 +192,7 @@ fn rewrite_const_alg(
     let mask = width_mask(bits);
 
     let out = match node.op {
-        IrOp::Const(_) | IrOp::Param(_) => id,
+        IrOp::Const(_) | IrOp::Param(_) | IrOp::SummaryOut { .. } => id,
         IrOp::Phi {
             loop_id,
             reg,
@@ -1317,7 +1317,7 @@ fn expr_size(arena: &IrArena, id: NodeId, visited: &mut HashSet<NodeId>) -> usiz
         return 0;
     }
     match &arena.get(id).op {
-        IrOp::Const(_) | IrOp::Param(_) | IrOp::Phi { .. } => 1,
+        IrOp::Const(_) | IrOp::Param(_) | IrOp::Phi { .. } | IrOp::SummaryOut { .. } => 1,
         IrOp::Un { arg, .. } => 1 + expr_size(arena, *arg, visited),
         IrOp::Bin { lhs, rhs, .. } => {
             1 + expr_size(arena, *lhs, visited) + expr_size(arena, *rhs, visited)
@@ -1832,7 +1832,7 @@ fn rewrite_simba(
 
     // First simplify children bottom-up
     let rebuilt = match node.op {
-        IrOp::Const(_) | IrOp::Param(_) => id,
+        IrOp::Const(_) | IrOp::Param(_) | IrOp::SummaryOut { .. } => id,
         IrOp::Phi {
             loop_id,
             reg,
@@ -1993,6 +1993,11 @@ pub fn run_all_passes(func: &mut SsaFunction) -> Result<PassStats, IrBudgetExcee
             st.addr = rewrite_const_alg(&mut func.arena, st.addr, &mut memo, &mut stats)?;
             st.val = rewrite_const_alg(&mut func.arena, st.val, &mut memo, &mut stats)?;
         }
+        for sc in &mut func.summary_calls {
+            for b in &mut sc.input_bytes {
+                *b = rewrite_const_alg(&mut func.arena, *b, &mut memo, &mut stats)?;
+            }
+        }
         for lp in &mut func.loops {
             lp.continue_cond =
                 rewrite_const_alg(&mut func.arena, lp.continue_cond, &mut memo, &mut stats)?;
@@ -2018,6 +2023,11 @@ pub fn run_all_passes(func: &mut SsaFunction) -> Result<PassStats, IrBudgetExcee
             let vm = width_mask((st.size_bytes * 8).min(64));
             st.val = simplify_demanded_bits(&mut func.arena, st.val, vm, &mut db_memo, &mut stats)?;
         }
+        for sc in &mut func.summary_calls {
+            for b in &mut sc.input_bytes {
+                *b = simplify_demanded_bits(&mut func.arena, *b, 0xFF, &mut db_memo, &mut stats)?;
+            }
+        }
 
         // 3. Linear + Affine + Polynomial/Hensel SiMBA
         if round < 3 {
@@ -2029,6 +2039,11 @@ pub fn run_all_passes(func: &mut SsaFunction) -> Result<PassStats, IrBudgetExcee
             for st in &mut func.stores {
                 st.addr = rewrite_simba(&mut func.arena, st.addr, &mut sm_memo, &mut stats)?;
                 st.val = rewrite_simba(&mut func.arena, st.val, &mut sm_memo, &mut stats)?;
+            }
+            for sc in &mut func.summary_calls {
+                for b in &mut sc.input_bytes {
+                    *b = rewrite_simba(&mut func.arena, *b, &mut sm_memo, &mut stats)?;
+                }
             }
             for lp in &mut func.loops {
                 lp.continue_cond =
@@ -2057,7 +2072,7 @@ pub fn run_all_passes(func: &mut SsaFunction) -> Result<PassStats, IrBudgetExcee
             return;
         }
         match &arena.get(id).op {
-            IrOp::Const(_) | IrOp::Param(_) => {}
+            IrOp::Const(_) | IrOp::Param(_) | IrOp::SummaryOut { .. } => {}
             IrOp::Phi { init, next, .. } => {
                 mark_live(arena, *init, live);
                 if let Some(nx) = next {
@@ -2098,6 +2113,11 @@ pub fn run_all_passes(func: &mut SsaFunction) -> Result<PassStats, IrBudgetExcee
     for st in &func.stores {
         mark_live(&func.arena, st.addr, &mut live);
         mark_live(&func.arena, st.val, &mut live);
+    }
+    for sc in &func.summary_calls {
+        for &b in &sc.input_bytes {
+            mark_live(&func.arena, b, &mut live);
+        }
     }
     for lp in &func.loops {
         mark_live(&func.arena, lp.continue_cond, &mut live);

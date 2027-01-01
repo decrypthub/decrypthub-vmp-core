@@ -10,12 +10,15 @@ use std::sync::Arc;
 use crate::backend::{CpuBackend, Unicorn2Backend};
 use crate::decompiler::arm64_decode::{
     decode_arm64, Arm64Cond, Arm64Op, BitfieldOp, BranchRegKind, CselOp, ExtendType, LogicOp,
-    MemIndexMode, ShiftType, UnaryBitOp,
+    MemIndexMode, NeonCryptoOp, ShiftType, UnaryBitOp,
 };
 use crate::decompiler::passes::{eval_binop, eval_unop, run_all_passes, PassStats};
 use crate::decompiler::ssa_ir::{
-    sign_ext_u64, width_mask, BinOp, IrArena, IrBudgetExceeded, IrOp, MemStoreStmt, NodeId,
-    SsaFunction, UnOp, WidenedLoop, DEFAULT_MAX_IR_NODES,
+    sign_ext_u64, width_mask, BinOp, BufferParamSpec, IrArena, IrBudgetExceeded, IrOp,
+    MemStoreStmt, NodeId, SsaFunction, SummaryCallStmt, UnOp, WidenedLoop, DEFAULT_MAX_IR_NODES,
+};
+use crate::decompiler::summaries::{
+    detect_stripped_callee_summary, eval_crypto_summary, SummaryKind,
 };
 use crate::memory::{align_down, align_up, SharedImage, PAGE_SIZE};
 use crate::unicorn_ffi::{
@@ -66,6 +69,10 @@ pub struct DecompileConfig {
     pub param_count: u16,
     /// Optional concrete initial register overrides (e.g., bytecode pointer `vpc`, table base).
     pub concrete_init_regs: HashMap<u8, u64>,
+    /// Optional typed input/output buffer parameter specs for buffer-driven signature decompilation.
+    pub buffer_params: Vec<BufferParamSpec>,
+    /// Optional known symbol table (`guest_va -> symbol_name`) for libc/crypto function summaries.
+    pub known_symbols: HashMap<u64, String>,
     /// Compact TraceDB concrete edges (`from_pc -> Vec<to_pc>`).
     pub trace_edges: HashMap<u64, Vec<u64>>,
     pub max_steps: usize,
@@ -83,6 +90,8 @@ impl Default for DecompileConfig {
             base_va: 0,
             param_count: 4,
             concrete_init_regs: HashMap::new(),
+            buffer_params: Vec::new(),
+            known_symbols: HashMap::new(),
             trace_edges: HashMap::new(),
             max_steps: 250_000,
             max_nodes: DEFAULT_MAX_IR_NODES,
@@ -109,6 +118,7 @@ pub struct DecompileReport {
     pub pass_stats: PassStats,
     pub verify: Option<VerifyReport>,
     pub ir_ram_bytes: usize,
+    pub summaries_applied: usize,
     pub unknown_insns_count: usize,
     pub unknown_insns_sample: Vec<(u64, u32)>,
     pub error: Option<String>,
@@ -368,6 +378,7 @@ impl EvalState {
         arena: &mut IrArena,
         param_count: u16,
         concrete_init: &HashMap<u8, u64>,
+        buffer_params: &[BufferParamSpec],
     ) -> Result<Self, IrBudgetExceeded> {
         let mut regs = [SymVal::Concrete(0); 31];
         for i in 0..param_count.min(8) {
@@ -403,6 +414,66 @@ impl EvalState {
             8,
             SymVal::Concrete(SPECIALIZER_TLS_BASE + 0x2000),
         )?;
+        // Seed declared input/output buffer parameter regions into ShadowMem
+        for bp in buffer_params {
+            if (bp.reg as usize) < 31 {
+                regs[bp.reg as usize] = SymVal::Concrete(bp.base_va);
+            }
+            if let Some(lr) = bp.len_reg {
+                if (lr as usize) < 31 {
+                    regs[lr as usize] = SymVal::Concrete(bp.len as u64);
+                }
+            }
+            if bp.is_output {
+                for i in 0..bp.len.min(4096) {
+                    shadow.write_concrete(
+                        arena,
+                        bp.base_va.wrapping_add(i as u64),
+                        1,
+                        SymVal::Concrete(0),
+                    )?;
+                }
+            } else if let Some(ref fb) = bp.fixed_bytes {
+                for (i, &b) in fb.iter().take(4096).enumerate() {
+                    shadow.write_concrete(
+                        arena,
+                        bp.base_va.wrapping_add(i as u64),
+                        1,
+                        SymVal::Concrete(b as u64),
+                    )?;
+                }
+                shadow.write_concrete(
+                    arena,
+                    bp.base_va.wrapping_add(fb.len().min(4096) as u64),
+                    1,
+                    SymVal::Concrete(0),
+                )?;
+            } else {
+                let p_base = arena.param(64, bp.reg as u16)?;
+                for i in 0..bp.len.min(4096) {
+                    let addr_node = if i == 0 {
+                        p_base
+                    } else {
+                        let off = arena.konst(64, i as u64)?;
+                        arena.bin(64, BinOp::Add, p_base, off)?
+                    };
+                    let bnode = arena.intern(
+                        8,
+                        IrOp::Load {
+                            addr: addr_node,
+                            size_bytes: 1,
+                            mem_ver: 0,
+                        },
+                    )?;
+                    shadow.write_concrete(
+                        arena,
+                        bp.base_va.wrapping_add(i as u64),
+                        1,
+                        SymVal::Symbolic(bnode),
+                    )?;
+                }
+            }
+        }
         Ok(Self {
             regs,
             sp: SymVal::Concrete(sp_val),
@@ -468,6 +539,9 @@ pub struct Specializer {
     cfg: DecompileConfig,
     arena: IrArena,
     stores: Vec<MemStoreStmt>,
+    summary_calls: Vec<SummaryCallStmt>,
+    next_summary_id: u32,
+    summaries_applied: usize,
     loops: Vec<WidenedLoop>,
     next_loop_id: u32,
     unknown_insns_count: usize,
@@ -482,10 +556,184 @@ impl Specializer {
             cfg,
             arena: IrArena::new(max_nodes),
             stores: Vec::new(),
+            summary_calls: Vec::new(),
+            next_summary_id: 0,
+            summaries_applied: 0,
             loops: Vec::new(),
             next_loop_id: 0,
             unknown_insns_count: 0,
             unknown_insns_sample: Vec::new(),
+        }
+    }
+
+    /// Apply a high-level libc or unmodified crypto function summary when stepping a `BL`/`BLR`.
+    fn try_apply_call_summary(
+        &mut self,
+        target: u64,
+        st: &mut EvalState,
+    ) -> Result<bool, IrBudgetExceeded> {
+        let Some(kind) =
+            detect_stripped_callee_summary(&self.image, target, &self.cfg.known_symbols)
+        else {
+            return Ok(false);
+        };
+        match kind {
+            SummaryKind::Memcpy | SummaryKind::Memmove => {
+                if let (SymVal::Concrete(dst), SymVal::Concrete(src), SymVal::Concrete(n)) = (
+                    st.get_reg(0, false),
+                    st.get_reg(1, false),
+                    st.get_reg(2, false),
+                ) {
+                    if dst >= 0x1000 && src >= 0x1000 && n <= 4096 {
+                        let mut tmp = Vec::with_capacity(n as usize);
+                        for i in 0..n {
+                            tmp.push(st.shadow.read_single_byte(
+                                src.wrapping_add(i),
+                                &self.image,
+                                &mut self.arena,
+                            )?);
+                        }
+                        for (i, bv) in tmp.into_iter().enumerate() {
+                            st.shadow.write_concrete(
+                                &mut self.arena,
+                                dst.wrapping_add(i as u64),
+                                1,
+                                bv,
+                            )?;
+                        }
+                        st.set_reg(0, SymVal::Concrete(dst), false);
+                        self.summaries_applied += 1;
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            SummaryKind::Memset => {
+                if let (SymVal::Concrete(dst), ch_v, SymVal::Concrete(n)) = (
+                    st.get_reg(0, false),
+                    st.get_reg(1, false),
+                    st.get_reg(2, false),
+                ) {
+                    if dst >= 0x1000 && n <= 4096 {
+                        let bval = self.mask_sym(ch_v, 8)?;
+                        for i in 0..n {
+                            st.shadow.write_concrete(
+                                &mut self.arena,
+                                dst.wrapping_add(i),
+                                1,
+                                bval,
+                            )?;
+                        }
+                        st.set_reg(0, SymVal::Concrete(dst), false);
+                        self.summaries_applied += 1;
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            SummaryKind::Strlen => {
+                if let SymVal::Concrete(s) = st.get_reg(0, false) {
+                    if s >= 0x1000 {
+                        for i in 0..1024u64 {
+                            let bv = st.shadow.read_single_byte(
+                                s.wrapping_add(i),
+                                &self.image,
+                                &mut self.arena,
+                            )?;
+                            match bv {
+                                SymVal::Concrete(0) => {
+                                    st.set_reg(0, SymVal::Concrete(i), false);
+                                    self.summaries_applied += 1;
+                                    return Ok(true);
+                                }
+                                SymVal::Concrete(_) => {}
+                                SymVal::Symbolic(_) => return Ok(false),
+                            }
+                        }
+                    }
+                }
+                Ok(false)
+            }
+            SummaryKind::Strcmp => {
+                if let (SymVal::Concrete(a), SymVal::Concrete(b)) =
+                    (st.get_reg(0, false), st.get_reg(1, false))
+                {
+                    if a >= 0x1000 && b >= 0x1000 {
+                        for i in 0..1024u64 {
+                            let ba = st.shadow.read_single_byte(
+                                a.wrapping_add(i),
+                                &self.image,
+                                &mut self.arena,
+                            )?;
+                            let bb = st.shadow.read_single_byte(
+                                b.wrapping_add(i),
+                                &self.image,
+                                &mut self.arena,
+                            )?;
+                            match (ba, bb) {
+                                (SymVal::Concrete(ca), SymVal::Concrete(cb)) => {
+                                    if ca != cb || ca == 0 {
+                                        let diff = (ca as i64 - cb as i64) as u64;
+                                        st.set_reg(0, SymVal::Concrete(diff), false);
+                                        self.summaries_applied += 1;
+                                        return Ok(true);
+                                    }
+                                }
+                                _ => return Ok(false),
+                            }
+                        }
+                    }
+                }
+                Ok(false)
+            }
+            SummaryKind::Sha256OneShot | SummaryKind::Md5OneShot => {
+                if let (SymVal::Concrete(in_ptr), SymVal::Concrete(len), SymVal::Concrete(out_ptr)) = (
+                    st.get_reg(0, false),
+                    st.get_reg(1, false),
+                    st.get_reg(2, false),
+                ) {
+                    if in_ptr >= 0x1000 && out_ptr >= 0x1000 && len <= 4096 {
+                        let mut input_bytes = Vec::with_capacity(len as usize);
+                        for i in 0..len {
+                            let bv = st.shadow.read_single_byte(
+                                in_ptr.wrapping_add(i),
+                                &self.image,
+                                &mut self.arena,
+                            )?;
+                            input_bytes.push(self.to_node(bv, 8)?);
+                        }
+                        let call_id = self.next_summary_id;
+                        self.next_summary_id += 1;
+                        let out_len = kind.output_len();
+                        self.summary_calls.push(SummaryCallStmt {
+                            call_id,
+                            kind_name: kind.c_name().to_string(),
+                            input_bytes,
+                            out_len,
+                        });
+                        for j in 0..out_len {
+                            let out_node = self.arena.intern(
+                                8,
+                                IrOp::SummaryOut {
+                                    call_id,
+                                    byte_idx: j as u16,
+                                },
+                            )?;
+                            st.shadow.write_concrete(
+                                &mut self.arena,
+                                out_ptr.wrapping_add(j as u64),
+                                1,
+                                SymVal::Symbolic(out_node),
+                            )?;
+                        }
+                        st.set_reg(0, SymVal::Concrete(out_ptr), false);
+                        self.summaries_applied += 1;
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            _ => Ok(false),
         }
     }
 
@@ -1204,6 +1452,61 @@ impl Specializer {
             }
             Arm64Op::NeonMoviZero { vd } => {
                 st.vregs[vd as usize] = (SymVal::Concrete(0), SymVal::Concrete(0));
+                Ok(StepOutcome::Next(next_pc))
+            }
+            Arm64Op::NeonMovi16B { vd, imm8, is_128 } => {
+                let lane64 = (imm8 as u64).wrapping_mul(0x0101_0101_0101_0101u64);
+                st.vregs[vd as usize] = (
+                    SymVal::Concrete(lane64),
+                    SymVal::Concrete(if is_128 { lane64 } else { 0 }),
+                );
+                Ok(StepOutcome::Next(next_pc))
+            }
+            Arm64Op::NeonDupGpr {
+                vd,
+                rn,
+                elem_bytes,
+                is_128,
+            } => {
+                let src = st.get_reg(rn, false);
+                let lane64 = if elem_bytes == 1 {
+                    let b = self.mask_sym(src, 8)?;
+                    self.eval_bin(BinOp::Mul, 64, b, SymVal::Concrete(0x0101_0101_0101_0101u64))?
+                } else {
+                    src
+                };
+                st.vregs[vd as usize] = (lane64, if is_128 { lane64 } else { SymVal::Concrete(0) });
+                Ok(StepOutcome::Next(next_pc))
+            }
+            Arm64Op::NeonAdd2D { vd, vn, vm } => {
+                let (a_lo, a_hi) = st.vregs[vn as usize];
+                let (b_lo, b_hi) = st.vregs[vm as usize];
+                let lo = self.eval_bin(BinOp::Add, 64, a_lo, b_lo)?;
+                let hi = self.eval_bin(BinOp::Add, 64, a_hi, b_hi)?;
+                st.vregs[vd as usize] = (lo, hi);
+                Ok(StepOutcome::Next(next_pc))
+            }
+            Arm64Op::NeonCrypto { op, vd, vn, vm } => {
+                let (a_lo, a_hi) = st.vregs[vn as usize];
+                let (b_lo, b_hi) = st.vregs[vm as usize];
+                match op {
+                    NeonCryptoOp::Eor16B => {
+                        let lo = self.eval_bin(BinOp::Xor, 64, a_lo, b_lo)?;
+                        let hi = self.eval_bin(BinOp::Xor, 64, a_hi, b_hi)?;
+                        st.vregs[vd as usize] = (lo, hi);
+                    }
+                    NeonCryptoOp::And16B => {
+                        let lo = self.eval_bin(BinOp::And, 64, a_lo, b_lo)?;
+                        let hi = self.eval_bin(BinOp::And, 64, a_hi, b_hi)?;
+                        st.vregs[vd as usize] = (lo, hi);
+                    }
+                    NeonCryptoOp::Orr16B => {
+                        let lo = self.eval_bin(BinOp::Or, 64, a_lo, b_lo)?;
+                        let hi = self.eval_bin(BinOp::Or, 64, a_hi, b_hi)?;
+                        st.vregs[vd as usize] = (lo, hi);
+                    }
+                    _ => {}
+                }
                 Ok(StepOutcome::Next(next_pc))
             }
             Arm64Op::FmovGpr {
@@ -2152,6 +2455,9 @@ impl Specializer {
             }
             Arm64Op::B { target, is_link } => {
                 if is_link {
+                    if self.try_apply_call_summary(target, st)? {
+                        return Ok(StepOutcome::Next(next_pc));
+                    }
                     st.set_reg(30, SymVal::Concrete(next_pc), false);
                 }
                 Ok(StepOutcome::Next(target))
@@ -2168,6 +2474,11 @@ impl Specializer {
                 }
                 BranchRegKind::Br | BranchRegKind::Blr => {
                     if kind == BranchRegKind::Blr {
+                        if let SymVal::Concrete(tgt) = st.get_reg(rn, false) {
+                            if self.try_apply_call_summary(tgt, st)? {
+                                return Ok(StepOutcome::Next(next_pc));
+                            }
+                        }
                         st.set_reg(30, SymVal::Concrete(next_pc), false);
                     }
                     match st.get_reg(rn, false) {
@@ -2579,17 +2890,18 @@ impl Specializer {
 
     /// Run trace-guided partial evaluation with unified ShadowMem, fork-and-merge, and symbolic-only Loop Widening.
     pub fn specialize(self) -> Result<(SsaFunction, usize), IrBudgetExceeded> {
-        let (func, steps, _, _) = self.specialize_with_diag()?;
+        let (func, steps, _, _, _) = self.specialize_with_diag()?;
         Ok((func, steps))
     }
 
     pub fn specialize_with_diag(
         mut self,
-    ) -> Result<(SsaFunction, usize, usize, Vec<(u64, u32)>), IrBudgetExceeded> {
+    ) -> Result<(SsaFunction, usize, usize, usize, Vec<(u64, u32)>), IrBudgetExceeded> {
         let mut st = EvalState::new(
             &mut self.arena,
             self.cfg.param_count,
             &self.cfg.concrete_init_regs,
+            &self.cfg.buffer_params,
         )?;
         let mut pc = self.cfg.entry_pc;
         let mut steps = 0usize;
@@ -2699,6 +3011,38 @@ impl Specializer {
         let ret_node = self.to_node(st.get_reg(0, false), 64)?;
         self.stores.extend(stores);
 
+        // Snapshot final symbolic/concrete bytes of every declared output buffer into `self.stores`
+        let out_bufs: Vec<BufferParamSpec> = self
+            .cfg
+            .buffer_params
+            .iter()
+            .filter(|bp| bp.is_output)
+            .cloned()
+            .collect();
+        for bp in &out_bufs {
+            let p_base = self.arena.param(64, bp.reg as u16)?;
+            for i in 0..bp.len.min(4096) {
+                let bv = st.shadow.read_single_byte(
+                    bp.base_va.wrapping_add(i as u64),
+                    &self.image,
+                    &mut self.arena,
+                )?;
+                let vn = self.to_node(bv, 8)?;
+                let an = if i == 0 {
+                    p_base
+                } else {
+                    let off = self.arena.konst(64, i as u64)?;
+                    self.arena.bin(64, BinOp::Add, p_base, off)?
+                };
+                self.stores.push(MemStoreStmt {
+                    addr: an,
+                    val: vn,
+                    size_bytes: 1,
+                    mem_ver: st.mem_ver,
+                });
+            }
+        }
+
         let func = SsaFunction {
             name: self.cfg.name.clone(),
             entry_pc: self.cfg.entry_pc,
@@ -2707,10 +3051,18 @@ impl Specializer {
             blocks: Vec::new(),
             loops: self.loops,
             stores: self.stores,
+            buffer_params: self.cfg.buffer_params.clone(),
+            summary_calls: self.summary_calls,
             return_val: Some(ret_node),
             structured: Vec::new(),
         };
-        Ok((func, steps, self.unknown_insns_count, self.unknown_insns_sample))
+        Ok((
+            func,
+            steps,
+            self.summaries_applied,
+            self.unknown_insns_count,
+            self.unknown_insns_sample,
+        ))
     }
 
     /// Lift ONE symbolic iteration of a widened loop starting at `header_pc`:
@@ -2899,6 +3251,7 @@ fn eval_node_env(
     args: &[u64],
     phi_env: &HashMap<NodeId, u64>,
     mem: &HashMap<u64, u8>,
+    summary_outs: &HashMap<(u32, u16), u8>,
     memo: &mut HashMap<NodeId, u64>,
 ) -> u64 {
     if let Some(&v) = phi_env.get(&id) {
@@ -2918,14 +3271,16 @@ fn eval_node_env(
                 args.get(*idx as usize).copied().unwrap_or(0) & m
             }
         }
-        IrOp::Phi { init, .. } => eval_node_env(arena, *init, args, phi_env, mem, memo) & m,
+        IrOp::Phi { init, .. } => {
+            eval_node_env(arena, *init, args, phi_env, mem, summary_outs, memo) & m
+        }
         IrOp::Bin { op, lhs, rhs } => {
-            let l = eval_node_env(arena, *lhs, args, phi_env, mem, memo);
-            let r = eval_node_env(arena, *rhs, args, phi_env, mem, memo);
+            let l = eval_node_env(arena, *lhs, args, phi_env, mem, summary_outs, memo);
+            let r = eval_node_env(arena, *rhs, args, phi_env, mem, summary_outs, memo);
             eval_binop(*op, node.bits, l, r)
         }
         IrOp::Un { op, arg } => {
-            let a = eval_node_env(arena, *arg, args, phi_env, mem, memo);
+            let a = eval_node_env(arena, *arg, args, phi_env, mem, summary_outs, memo);
             eval_unop(*op, node.bits, a, arena.bits_of(*arg))
         }
         IrOp::Select {
@@ -2933,21 +3288,21 @@ fn eval_node_env(
             then_val,
             else_val,
         } => {
-            let c = eval_node_env(arena, *cond, args, phi_env, mem, memo);
+            let c = eval_node_env(arena, *cond, args, phi_env, mem, summary_outs, memo);
             if c != 0 {
-                eval_node_env(arena, *then_val, args, phi_env, mem, memo) & m
+                eval_node_env(arena, *then_val, args, phi_env, mem, summary_outs, memo) & m
             } else {
-                eval_node_env(arena, *else_val, args, phi_env, mem, memo) & m
+                eval_node_env(arena, *else_val, args, phi_env, mem, summary_outs, memo) & m
             }
         }
         IrOp::Extract { val, lsb, width } => {
-            let v = eval_node_env(arena, *val, args, phi_env, mem, memo);
+            let v = eval_node_env(arena, *val, args, phi_env, mem, summary_outs, memo);
             (v.wrapping_shr(*lsb as u32)) & width_mask(*width) & m
         }
         IrOp::Load {
             addr, size_bytes, ..
         } => {
-            let a = eval_node_env(arena, *addr, args, phi_env, mem, memo);
+            let a = eval_node_env(arena, *addr, args, phi_env, mem, summary_outs, memo);
             let mut v = 0u64;
             for i in 0..(*size_bytes as u64).min(8) {
                 let b = mem.get(&(a.wrapping_add(i))).copied().unwrap_or(0);
@@ -2955,25 +3310,50 @@ fn eval_node_env(
             }
             v & m
         }
+        IrOp::SummaryOut { call_id, byte_idx } => {
+            summary_outs.get(&(*call_id, *byte_idx)).copied().unwrap_or(0) as u64 & m
+        }
         IrOp::AesE { .. } | IrOp::AesMc { .. } | IrOp::Call { .. } => 0,
     };
     memo.insert(id, val);
     val
 }
 
-/// Built-in SSA IL Interpreter: executes simplified SSA IR (including widened Phi loops and memory stores)
-/// on concrete input register arguments `args`.
+/// Built-in SSA IL Interpreter: executes simplified SSA IR (including summarized crypto calls,
+/// widened Phi loops, and memory stores) on concrete input register arguments `args`.
 pub fn eval_ssa_function(
     func: &SsaFunction,
     args: &[u64],
     mem: &mut HashMap<u64, u8>,
 ) -> Result<u64, String> {
     let mut phi_env: HashMap<NodeId, u64> = HashMap::new();
+    let mut summary_outs: HashMap<(u32, u16), u8> = HashMap::new();
+
+    // 1. Evaluate summarized cryptographic/library calls in execution order
+    if !func.summary_calls.is_empty() {
+        let mut sum_memo = HashMap::new();
+        for sc in &func.summary_calls {
+            let mut in_bytes = Vec::with_capacity(sc.input_bytes.len());
+            for &bid in &sc.input_bytes {
+                let v = eval_node_env(&func.arena, bid, args, &phi_env, mem, &summary_outs, &mut sum_memo);
+                in_bytes.push((v & 0xFF) as u8);
+            }
+            let kind = match sc.kind_name.as_str() {
+                "dh_sha256" => SummaryKind::Sha256OneShot,
+                "dh_md5" => SummaryKind::Md5OneShot,
+                _ => continue,
+            };
+            let out_bytes = eval_crypto_summary(kind, &in_bytes);
+            for (j, &b) in out_bytes.iter().enumerate() {
+                summary_outs.insert((sc.call_id, j as u16), b);
+            }
+        }
+    }
 
     for lp in &func.loops {
         let mut init_memo = HashMap::new();
         for &(_, phi_id, init, _) in &lp.phis {
-            let v = eval_node_env(&func.arena, init, args, &phi_env, mem, &mut init_memo);
+            let v = eval_node_env(&func.arena, init, args, &phi_env, mem, &summary_outs, &mut init_memo);
             phi_env.insert(phi_id, v);
         }
 
@@ -2987,6 +3367,7 @@ pub fn eval_ssa_function(
                 args,
                 &phi_env,
                 mem,
+                &summary_outs,
                 &mut cond_memo,
             );
             if !lp.is_do_while && c == 0 {
@@ -3001,8 +3382,8 @@ pub fn eval_ssa_function(
             iters += 1;
 
             for st in &lp.body_stores {
-                let a = eval_node_env(&func.arena, st.addr, args, &phi_env, mem, &mut cond_memo);
-                let v = eval_node_env(&func.arena, st.val, args, &phi_env, mem, &mut cond_memo);
+                let a = eval_node_env(&func.arena, st.addr, args, &phi_env, mem, &summary_outs, &mut cond_memo);
+                let v = eval_node_env(&func.arena, st.val, args, &phi_env, mem, &summary_outs, &mut cond_memo);
                 for i in 0..(st.size_bytes as u64).min(8) {
                     mem.insert(a.wrapping_add(i), ((v >> (i * 8)) & 0xFF) as u8);
                 }
@@ -3010,7 +3391,7 @@ pub fn eval_ssa_function(
 
             let mut next_vals = Vec::with_capacity(lp.phis.len());
             for &(_, phi_id, _, next) in &lp.phis {
-                let nv = eval_node_env(&func.arena, next, args, &phi_env, mem, &mut cond_memo);
+                let nv = eval_node_env(&func.arena, next, args, &phi_env, mem, &summary_outs, &mut cond_memo);
                 next_vals.push((phi_id, nv));
             }
             for (phi_id, nv) in next_vals {
@@ -3024,8 +3405,8 @@ pub fn eval_ssa_function(
 
     let mut final_memo = HashMap::new();
     for st in &func.stores {
-        let a = eval_node_env(&func.arena, st.addr, args, &phi_env, mem, &mut final_memo);
-        let v = eval_node_env(&func.arena, st.val, args, &phi_env, mem, &mut final_memo);
+        let a = eval_node_env(&func.arena, st.addr, args, &phi_env, mem, &summary_outs, &mut final_memo);
+        let v = eval_node_env(&func.arena, st.val, args, &phi_env, mem, &summary_outs, &mut final_memo);
         for i in 0..(st.size_bytes as u64).min(8) {
             mem.insert(a.wrapping_add(i), ((v >> (i * 8)) & 0xFF) as u8);
         }
@@ -3038,6 +3419,7 @@ pub fn eval_ssa_function(
             args,
             &phi_env,
             mem,
+            &summary_outs,
             &mut final_memo,
         ))
     } else {
@@ -3174,25 +3556,28 @@ pub fn decompile_with_unicorn_verify(
     let verify_n = cfg.verify_vectors;
     let entry_pc = cfg.entry_pc;
     let init_regs = cfg.concrete_init_regs.clone();
+    let buf_params = cfg.buffer_params.clone();
 
     let spec = Specializer::new(Arc::clone(&image), cfg);
-    let (mut func, steps, unknown_insns_count, unknown_insns_sample) = match spec.specialize_with_diag() {
-        Ok(res) => res,
-        Err(e) => {
-            return DecompileReport {
-                ok: false,
-                c_code: String::new(),
-                steps_specialized: 0,
-                loops_widened: 0,
-                pass_stats: PassStats::default(),
-                verify: None,
-                ir_ram_bytes: 0,
-                unknown_insns_count: 0,
-                unknown_insns_sample: Vec::new(),
-                error: Some(format!("IR node budget exceeded ({})", e.limit)),
-            };
-        }
-    };
+    let (mut func, steps, summaries_applied, unknown_insns_count, unknown_insns_sample) =
+        match spec.specialize_with_diag() {
+            Ok(res) => res,
+            Err(e) => {
+                return DecompileReport {
+                    ok: false,
+                    c_code: String::new(),
+                    steps_specialized: 0,
+                    loops_widened: 0,
+                    pass_stats: PassStats::default(),
+                    verify: None,
+                    ir_ram_bytes: 0,
+                    summaries_applied: 0,
+                    unknown_insns_count: 0,
+                    unknown_insns_sample: Vec::new(),
+                    error: Some(format!("IR node budget exceeded ({})", e.limit)),
+                };
+            }
+        };
 
     let pass_stats = match run_all_passes(&mut func) {
         Ok(s) => s,
@@ -3205,6 +3590,7 @@ pub fn decompile_with_unicorn_verify(
                 pass_stats: PassStats::default(),
                 verify: None,
                 ir_ram_bytes: func.arena.approx_ram_bytes(),
+                summaries_applied,
                 unknown_insns_count,
                 unknown_insns_sample,
                 error: Some(format!("Pass IR budget exceeded ({})", e.limit)),
@@ -3234,36 +3620,177 @@ pub fn decompile_with_unicorn_verify(
                     SPECIALIZER_TLS_BASE - 0x08,
                     &(SPECIALIZER_TLS_BASE + 0x2000).to_le_bytes(),
                 );
+                // Map all declared buffer parameter regions into Unicorn
+                for bp in &buf_params {
+                    let lo = align_down(bp.base_va);
+                    let hi = align_up(bp.base_va.saturating_add(bp.len.max(64) as u64 + 64));
+                    let _ = uc.mem_map(lo, hi.saturating_sub(lo).max(PAGE_SIZE), UC_PROT_READ | UC_PROT_WRITE);
+                }
 
-                let rep = verify_bit_exact(&func, verify_n, u64::MAX, |args| {
-                    let _ = uc.reg_write_u64(UC_ARM64_REG_SP, stack_base + stack_size - 0x1000);
-                    let _ = uc.reg_write_u64(UC_ARM64_REG_X30, sentinel);
-                    let _ = uc.reg_write_u64(UC_ARM64_REG_TPIDR_EL0, SPECIALIZER_TLS_BASE);
-                    let _ = uc.reg_write_u64(
-                        UC_ARM64_REG_TPIDRRO_EL0,
-                        SPECIALIZER_TLS_BASE + PAGE_SIZE,
-                    );
-                    for i in 0..30 {
-                        let _ = uc.reg_write_u64(arm64_x_reg(i), 0);
-                    }
-                    for (&r, &v) in &init_regs {
-                        if (r as usize) < 31 {
-                            let _ = uc.reg_write_u64(arm64_x_reg(r as usize), v);
+                let rep = if buf_params.is_empty() {
+                    verify_bit_exact(&func, verify_n, u64::MAX, |args| {
+                        let _ = uc.reg_write_u64(UC_ARM64_REG_SP, stack_base + stack_size - 0x1000);
+                        let _ = uc.reg_write_u64(UC_ARM64_REG_X30, sentinel);
+                        let _ = uc.reg_write_u64(UC_ARM64_REG_TPIDR_EL0, SPECIALIZER_TLS_BASE);
+                        let _ = uc.reg_write_u64(
+                            UC_ARM64_REG_TPIDRRO_EL0,
+                            SPECIALIZER_TLS_BASE + PAGE_SIZE,
+                        );
+                        for i in 0..30 {
+                            let _ = uc.reg_write_u64(arm64_x_reg(i), 0);
+                        }
+                        for (&r, &v) in &init_regs {
+                            if (r as usize) < 31 {
+                                let _ = uc.reg_write_u64(arm64_x_reg(r as usize), v);
+                            }
+                        }
+                        for (i, &v) in args.iter().enumerate() {
+                            if !init_regs.contains_key(&(i as u8)) {
+                                let _ = uc.reg_write_u64(arm64_x_reg(i), v);
+                            }
+                        }
+                        uc.emu_start(entry_pc, sentinel, 0, 5_000_000)
+                            .map_err(|e| e.to_string())?;
+                        let pc_after = uc.reg_read_u64(UC_ARM64_REG_PC).map_err(|e| e.to_string())?;
+                        if pc_after != sentinel {
+                            return Err(format!("did not reach return sentinel (pc={:#x})", pc_after));
+                        }
+                        uc.reg_read_u64(UC_ARM64_REG_X0).map_err(|e| e.to_string())
+                    })
+                } else {
+                    // Buffer-aware 20-vector verification: checks BOTH return X0 AND every byte of every output buffer!
+                    let n = verify_n.max(1);
+                    let mut rng = 0xA24B_AED4_963E_E407u64;
+                    let mut passed = 0usize;
+                    let mut first_mismatch = None;
+                    for vec_idx in 0..n {
+                        let mut args = vec![0u64; func.param_count.max(8) as usize];
+                        for p_idx in 0..func.param_count as usize {
+                            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                            let mut z = rng;
+                            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                            args[p_idx] = z ^ (z >> 31);
+                        }
+                        let mut mem: HashMap<u64, u8> = HashMap::new();
+                        for bp in &buf_params {
+                            if (bp.reg as usize) < args.len() {
+                                args[bp.reg as usize] = bp.base_va;
+                            }
+                            if let Some(lr) = bp.len_reg {
+                                if (lr as usize) < args.len() {
+                                    args[lr as usize] = bp.len as u64;
+                                }
+                            }
+                            if bp.is_output {
+                                let zeros = vec![0u8; bp.len];
+                                let _ = uc.mem_write(bp.base_va, &zeros);
+                            } else if let Some(ref fb) = bp.fixed_bytes {
+                                let mut raw = fb.clone();
+                                raw.push(0);
+                                let _ = uc.mem_write(bp.base_va, &raw);
+                                for (i, &b) in raw.iter().enumerate() {
+                                    mem.insert(bp.base_va.wrapping_add(i as u64), b);
+                                }
+                            } else {
+                                let mut raw = Vec::with_capacity(bp.len);
+                                for i in 0..bp.len {
+                                    rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                                    let b = ((rng ^ (rng >> 29)) & 0xFF) as u8;
+                                    raw.push(b);
+                                    mem.insert(bp.base_va.wrapping_add(i as u64), b);
+                                }
+                                let _ = uc.mem_write(bp.base_va, &raw);
+                            }
+                        }
+
+                        // Run SSA interpreter
+                        let ssa_res = eval_ssa_function(&func, &args[..func.param_count as usize], &mut mem);
+
+                        // Run concrete Unicorn oracle
+                        let _ = uc.reg_write_u64(UC_ARM64_REG_SP, stack_base + stack_size - 0x1000);
+                        let _ = uc.reg_write_u64(UC_ARM64_REG_X30, sentinel);
+                        let _ = uc.reg_write_u64(UC_ARM64_REG_TPIDR_EL0, SPECIALIZER_TLS_BASE);
+                        let _ = uc.reg_write_u64(UC_ARM64_REG_TPIDRRO_EL0, SPECIALIZER_TLS_BASE + PAGE_SIZE);
+                        for i in 0..30 {
+                            let _ = uc.reg_write_u64(arm64_x_reg(i), 0);
+                        }
+                        for (&r, &v) in &init_regs {
+                            if (r as usize) < 31 {
+                                let _ = uc.reg_write_u64(arm64_x_reg(r as usize), v);
+                            }
+                        }
+                        for i in 0..func.param_count.min(8) as usize {
+                            if !init_regs.contains_key(&(i as u8)) {
+                                let _ = uc.reg_write_u64(arm64_x_reg(i), args[i]);
+                            }
+                        }
+                        let uc_run = uc
+                            .emu_start(entry_pc, sentinel, 0, 5_000_000)
+                            .map_err(|e| e.to_string())
+                            .and_then(|_| {
+                                let pc_after = uc.reg_read_u64(UC_ARM64_REG_PC).map_err(|e| e.to_string())?;
+                                if pc_after != sentinel {
+                                    return Err(format!("did not reach return sentinel (pc={:#x})", pc_after));
+                                }
+                                uc.reg_read_u64(UC_ARM64_REG_X0).map_err(|e| e.to_string())
+                            });
+
+                        match (ssa_res, uc_run) {
+                            (Ok(sv), Ok(ov)) if sv == ov => {
+                                let mut all_bufs_ok = true;
+                                for bp in &buf_params {
+                                    if !bp.is_output {
+                                        continue;
+                                    }
+                                    let mut uc_out = vec![0u8; bp.len];
+                                    let _ = uc.mem_read(bp.base_va, &mut uc_out);
+                                    let ssa_out: Vec<u8> = (0..bp.len)
+                                        .map(|i| mem.get(&bp.base_va.wrapping_add(i as u64)).copied().unwrap_or(0))
+                                        .collect();
+                                    if uc_out != ssa_out {
+                                        all_bufs_ok = false;
+                                        if first_mismatch.is_none() {
+                                            first_mismatch = Some(format!(
+                                                "vec#{vec_idx} out{} mismatch: ssa={:02x?} vs oracle={:02x?}",
+                                                bp.reg,
+                                                &ssa_out[..ssa_out.len().min(16)],
+                                                &uc_out[..uc_out.len().min(16)]
+                                            ));
+                                        }
+                                        break;
+                                    }
+                                }
+                                if all_bufs_ok {
+                                    passed += 1;
+                                }
+                            }
+                            (Ok(sv), Ok(ov)) => {
+                                if first_mismatch.is_none() {
+                                    first_mismatch = Some(format!(
+                                        "vec#{vec_idx} retX0 mismatch: ssa={sv:#x} vs oracle={ov:#x}"
+                                    ));
+                                }
+                            }
+                            (Err(e), _) => {
+                                if first_mismatch.is_none() {
+                                    first_mismatch = Some(format!("vec#{vec_idx} ssa err: {e}"));
+                                }
+                            }
+                            (_, Err(e)) => {
+                                if first_mismatch.is_none() {
+                                    first_mismatch = Some(format!("vec#{vec_idx} oracle err: {e}"));
+                                }
+                            }
                         }
                     }
-                    for (i, &v) in args.iter().enumerate() {
-                        if !init_regs.contains_key(&(i as u8)) {
-                            let _ = uc.reg_write_u64(arm64_x_reg(i), v);
-                        }
+                    VerifyReport {
+                        vectors_tested: n,
+                        vectors_passed: passed,
+                        bit_exact: passed == n,
+                        first_mismatch,
                     }
-                    uc.emu_start(entry_pc, sentinel, 0, 5_000_000)
-                        .map_err(|e| e.to_string())?;
-                    let pc_after = uc.reg_read_u64(UC_ARM64_REG_PC).map_err(|e| e.to_string())?;
-                    if pc_after != sentinel {
-                        return Err(format!("did not reach return sentinel (pc={:#x})", pc_after));
-                    }
-                    uc.reg_read_u64(UC_ARM64_REG_X0).map_err(|e| e.to_string())
-                });
+                };
                 Some(rep)
             }
             Err(_) => None,
@@ -3284,6 +3811,7 @@ pub fn decompile_with_unicorn_verify(
         pass_stats,
         verify,
         ir_ram_bytes,
+        summaries_applied,
         unknown_insns_count,
         unknown_insns_sample,
         error: None,
@@ -3348,6 +3876,21 @@ pub fn specialize_live_function(
             UC_ARM64_REG_TPIDRRO_EL0,
             SPECIALIZER_TLS_BASE + PAGE_SIZE,
         );
+        for bp in &cfg.buffer_params {
+            let lo = align_down(bp.base_va);
+            let hi = align_up(bp.base_va.saturating_add(bp.len.max(64) as u64 + 64));
+            let _ = uc.mem_map(lo, hi.saturating_sub(lo).max(PAGE_SIZE), UC_PROT_READ | UC_PROT_WRITE);
+            if bp.is_output {
+                let _ = uc.mem_write(bp.base_va, &vec![0u8; bp.len]);
+            } else if let Some(ref fb) = bp.fixed_bytes {
+                let mut raw = fb.clone();
+                raw.push(0);
+                let _ = uc.mem_write(bp.base_va, &raw);
+            } else {
+                let sample: Vec<u8> = (0..bp.len).map(|i| ((i * 17 + 0x41) & 0xFF) as u8).collect();
+                let _ = uc.mem_write(bp.base_va, &sample);
+            }
+        }
         for (&r, &v) in &cfg.concrete_init_regs {
             if (r as usize) < 31 {
                 let _ = uc.reg_write_u64(arm64_x_reg(r as usize), v);
@@ -3360,6 +3903,16 @@ pub fn specialize_live_function(
                     .copied()
                     .unwrap_or(0x1111_2222_3333_4444u64.wrapping_add(i as u64 * 0x1337));
                 let _ = uc.reg_write_u64(arm64_x_reg(i), v);
+            }
+        }
+        for bp in &cfg.buffer_params {
+            if (bp.reg as usize) < 31 {
+                let _ = uc.reg_write_u64(arm64_x_reg(bp.reg as usize), bp.base_va);
+            }
+            if let Some(lr) = bp.len_reg {
+                if (lr as usize) < 31 {
+                    let _ = uc.reg_write_u64(arm64_x_reg(lr as usize), bp.len as u64);
+                }
             }
         }
         let mut lt = Box::new(LiveTraceState {
