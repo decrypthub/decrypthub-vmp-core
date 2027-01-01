@@ -198,11 +198,18 @@ class DhBox(EmuBundle):
         for (cls_k, meth_k, sig_k), v in getattr(wb, "_jni_typed_mocks", {}).items():
             if not callable(v) and isinstance(v, (str, int, float, bool)):
                 jni_mocks[f"{cls_k}.{meth_k}{sig_k or ''}"] = v
+        # Merge Live RPC auto-recorded JNI responses so offline replay works without a phone!
+        for k, v in getattr(wb, "_recorded_rpc_jni_mocks", {}).items():
+            if k not in jni_mocks and (isinstance(v, (str, int, float, bool, dict)) or v is None):
+                jni_mocks[k] = v
         objc_mocks = {
             f"{c}.{s}": v
             for (c, s), v in (getattr(wb.objc, "_custom_mocks", {}) if hasattr(wb, "objc") else {}).items()
             if not callable(v)
         }
+        for k, v in getattr(wb, "_recorded_rpc_objc_mocks", {}).items():
+            if k not in objc_mocks and (isinstance(v, (str, int, float, bool)) or v is None):
+                objc_mocks[k] = v
         sysroot_paths = [ex_img.path for ex_img, _ in getattr(wb, "extra_images", ()) if getattr(ex_img, "path", None)]
 
         # Preserve initialized writable `.data`/`.bss` segments (e.g. post-`.init_array` decrypted tables!)

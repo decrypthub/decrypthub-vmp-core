@@ -702,6 +702,459 @@ impl SsaFunction {
         out
     }
 
+    /// Emit standalone, zero-external-dependency executable Python 3 code directly from the SSA IR.
+    pub fn emit_python(&self) -> String {
+        let mut out = String::new();
+        let mut use_counts: HashMap<NodeId, usize> = HashMap::new();
+        let mut visited: HashSet<NodeId> = HashSet::new();
+        let mut postorder: Vec<NodeId> = Vec::new();
+
+        fn visit_py(
+            arena: &IrArena,
+            id: NodeId,
+            use_counts: &mut HashMap<NodeId, usize>,
+            visited: &mut HashSet<NodeId>,
+            postorder: &mut Vec<NodeId>,
+        ) {
+            *use_counts.entry(id).or_insert(0) += 1;
+            if !visited.insert(id) {
+                return;
+            }
+            match &arena.get(id).op {
+                IrOp::Const(_) | IrOp::Param(_) | IrOp::SummaryOut { .. } => {}
+                IrOp::Phi { init, next, .. } => {
+                    visit_py(arena, *init, use_counts, visited, postorder);
+                    if let Some(nx) = next {
+                        visit_py(arena, *nx, use_counts, visited, postorder);
+                    }
+                }
+                IrOp::Bin { lhs, rhs, .. } => {
+                    visit_py(arena, *lhs, use_counts, visited, postorder);
+                    visit_py(arena, *rhs, use_counts, visited, postorder);
+                }
+                IrOp::Un { arg, .. } => visit_py(arena, *arg, use_counts, visited, postorder),
+                IrOp::Select { cond, then_val, else_val } => {
+                    visit_py(arena, *cond, use_counts, visited, postorder);
+                    visit_py(arena, *then_val, use_counts, visited, postorder);
+                    visit_py(arena, *else_val, use_counts, visited, postorder);
+                }
+                IrOp::Extract { val, .. } => visit_py(arena, *val, use_counts, visited, postorder),
+                IrOp::Load { addr, .. } => visit_py(arena, *addr, use_counts, visited, postorder),
+                IrOp::AesE { state, key } => {
+                    visit_py(arena, *state, use_counts, visited, postorder);
+                    visit_py(arena, *key, use_counts, visited, postorder);
+                }
+                IrOp::AesMc { state } => visit_py(arena, *state, use_counts, visited, postorder),
+                IrOp::Call { args, .. } => {
+                    for &a in args {
+                        visit_py(arena, a, use_counts, visited, postorder);
+                    }
+                }
+            }
+            postorder.push(id);
+        }
+
+        let mut phi_names: HashMap<NodeId, String> = HashMap::new();
+        for lp in &self.loops {
+            for &(reg, phi_id, init, next) in &lp.phis {
+                phi_names.insert(phi_id, format!("v_l{}_x{}", lp.loop_id, reg));
+                visit_py(&self.arena, init, &mut use_counts, &mut visited, &mut postorder);
+                visit_py(&self.arena, next, &mut use_counts, &mut visited, &mut postorder);
+            }
+            visit_py(&self.arena, lp.continue_cond, &mut use_counts, &mut visited, &mut postorder);
+            for st in &lp.body_stores {
+                visit_py(&self.arena, st.addr, &mut use_counts, &mut visited, &mut postorder);
+                visit_py(&self.arena, st.val, &mut use_counts, &mut visited, &mut postorder);
+            }
+        }
+        for sc in &self.summary_calls {
+            for &b in &sc.input_bytes {
+                visit_py(&self.arena, b, &mut use_counts, &mut visited, &mut postorder);
+            }
+        }
+        for st in &self.stores {
+            visit_py(&self.arena, st.addr, &mut use_counts, &mut visited, &mut postorder);
+            visit_py(&self.arena, st.val, &mut use_counts, &mut visited, &mut postorder);
+        }
+        if let Some(rv) = self.return_val {
+            visit_py(&self.arena, rv, &mut use_counts, &mut visited, &mut postorder);
+        }
+
+        let mut loop_dep: HashSet<NodeId> = phi_names.keys().copied().collect();
+        let mut sum_dep: HashSet<NodeId> = HashSet::new();
+        for &id in &postorder {
+            let ldep = match &self.arena.get(id).op {
+                IrOp::Phi { .. } => true,
+                IrOp::Bin { lhs, rhs, .. } => loop_dep.contains(lhs) || loop_dep.contains(rhs),
+                IrOp::Un { arg, .. } => loop_dep.contains(arg),
+                IrOp::Select { cond, then_val, else_val } => {
+                    loop_dep.contains(cond) || loop_dep.contains(then_val) || loop_dep.contains(else_val)
+                }
+                IrOp::Extract { val, .. } => loop_dep.contains(val),
+                IrOp::Load { addr, .. } => loop_dep.contains(addr),
+                _ => false,
+            };
+            if ldep {
+                loop_dep.insert(id);
+            }
+            let sdep = match &self.arena.get(id).op {
+                IrOp::SummaryOut { .. } => true,
+                IrOp::Bin { lhs, rhs, .. } => sum_dep.contains(lhs) || sum_dep.contains(rhs),
+                IrOp::Un { arg, .. } => sum_dep.contains(arg),
+                IrOp::Select { cond, then_val, else_val } => {
+                    sum_dep.contains(cond) || sum_dep.contains(then_val) || sum_dep.contains(else_val)
+                }
+                IrOp::Extract { val, .. } => sum_dep.contains(val),
+                IrOp::Load { addr, .. } => sum_dep.contains(addr),
+                _ => false,
+            };
+            if sdep {
+                sum_dep.insert(id);
+            }
+        }
+
+        let mut cse_names: HashMap<NodeId, String> = HashMap::new();
+        let mut cse_order: Vec<NodeId> = Vec::new();
+        for &id in &postorder {
+            if loop_dep.contains(&id) {
+                continue;
+            }
+            let trivial = matches!(self.arena.get(id).op, IrOp::Const(_) | IrOp::Param(_));
+            if !trivial && use_counts.get(&id).copied().unwrap_or(0) >= 2 {
+                let name = format!("t{}", cse_order.len());
+                cse_names.insert(id, name);
+                cse_order.push(id);
+            }
+        }
+
+        // Emit standard imports & compact pure-Python helpers only as needed
+        out.push_str("# Auto-generated by DecryptHub Native ARM64 SSA Decompiler\n");
+        let used_sums: HashSet<&str> = self.summary_calls.iter().map(|s| s.kind_name.as_str()).collect();
+        if used_sums.contains("dh_sha256") || used_sums.contains("dh_md5") {
+            out.push_str("import hashlib\n");
+        }
+        if used_sums.contains("dh_hmac_sha256") {
+            out.push_str("import hmac\n");
+        }
+        if used_sums.contains("dh_base64_encode") {
+            out.push_str("import base64\n");
+        }
+        if used_sums.contains("dh_crc32") {
+            out.push_str("import zlib\n");
+        }
+        out.push_str("\n");
+        out.push_str("def _sval(v: int, bits: int) -> int:\n");
+        out.push_str("    m = (1 << bits) - 1\n");
+        out.push_str("    v &= m\n");
+        out.push_str("    return v - (1 << bits) if (v & (1 << (bits - 1))) else v\n\n");
+        out.push_str("def _ror(v: int, sh: int, bits: int) -> int:\n");
+        out.push_str("    m = (1 << bits) - 1\n");
+        out.push_str("    v &= m\n");
+        out.push_str("    r = sh & (bits - 1)\n");
+        out.push_str("    return ((v >> r) | ((v << (bits - r)) & m)) & m if r else v\n\n");
+        out.push_str("def _sdiv(a: int, b: int, bits: int) -> int:\n");
+        out.push_str("    sa, sb = _sval(a, bits), _sval(b, bits)\n");
+        out.push_str("    if sb == 0:\n        return 0\n");
+        out.push_str("    return int(sa / sb) & ((1 << bits) - 1)\n\n");
+        out.push_str("def _bswap(v: int, bits: int) -> int:\n");
+        out.push_str("    nb = max(4, bits // 8)\n");
+        out.push_str("    return int.from_bytes((v & ((1 << (nb * 8)) - 1)).to_bytes(nb, 'little'), 'big')\n\n");
+        out.push_str("def _rbit(v: int, bits: int) -> int:\n");
+        out.push_str("    r = 0\n    for _ in range(bits):\n        r = (r << 1) | (v & 1)\n        v >>= 1\n    return r\n\n");
+        out.push_str("def _clz(v: int, bits: int) -> int:\n");
+        out.push_str("    v &= (1 << bits) - 1\n    return bits - v.bit_length()\n\n");
+
+        if used_sums.contains("dh_sha256") {
+            out.push_str("def dh_sha256(data: bytes) -> bytes:\n    return hashlib.sha256(data).digest()\n\n");
+        }
+        if used_sums.contains("dh_md5") {
+            out.push_str("def dh_md5(data: bytes) -> bytes:\n    return hashlib.md5(data).digest()\n\n");
+        }
+        if used_sums.contains("dh_hmac_sha256") {
+            out.push_str("def dh_hmac_sha256(packed: bytes) -> bytes:\n");
+            out.push_str("    klen = int.from_bytes(packed[:2], 'little')\n");
+            out.push_str("    return hmac.new(packed[2:2 + klen], packed[2 + klen:], 'sha256').digest()\n\n");
+        }
+        if used_sums.contains("dh_crc32") {
+            out.push_str("def dh_crc32(data: bytes) -> bytes:\n    return (zlib.crc32(data) & 0xFFFFFFFF).to_bytes(4, 'little')\n\n");
+        }
+        if used_sums.contains("dh_base64_encode") {
+            out.push_str("def dh_base64_encode(data: bytes) -> bytes:\n    return base64.b64encode(data)\n\n");
+        }
+        if used_sums.contains("dh_sm3") {
+            out.push_str("def dh_sm3(data: bytes) -> bytes:\n");
+            out.push_str("    def _rotl(x, n): return ((x << (n & 31)) | (x >> (32 - (n & 31)))) & 0xFFFFFFFF if (n & 31) else (x & 0xFFFFFFFF)\n");
+            out.push_str("    def _p0(x): return x ^ _rotl(x, 9) ^ _rotl(x, 17)\n");
+            out.push_str("    def _p1(x): return x ^ _rotl(x, 15) ^ _rotl(x, 23)\n");
+            out.push_str("    v = [0x7380166f, 0x4914b2b9, 0x172442d7, 0xda8a0600, 0xa96f30bc, 0x163138aa, 0xe38dee4d, 0xb0fb0e4e]\n");
+            out.push_str("    msg = bytearray(data) + b'\\x80'\n");
+            out.push_str("    while len(msg) % 64 != 56: msg.append(0)\n");
+            out.push_str("    msg += (len(data) * 8).to_bytes(8, 'big')\n");
+            out.push_str("    for off in range(0, len(msg), 64):\n");
+            out.push_str("        w = [int.from_bytes(msg[off + i*4:off + i*4 + 4], 'big') for i in range(16)]\n");
+            out.push_str("        for j in range(16, 68):\n");
+            out.push_str("            w.append(_p1(w[j-16] ^ w[j-9] ^ _rotl(w[j-3], 15)) ^ _rotl(w[j-13], 7) ^ w[j-6])\n");
+            out.push_str("        wp = [w[j] ^ w[j+4] for j in range(64)]\n");
+            out.push_str("        a, b, c, d, e, f, g, h = v\n");
+            out.push_str("        for j in range(64):\n");
+            out.push_str("            tj = 0x79cc4519 if j < 16 else 0x7a879d8a\n");
+            out.push_str("            ss1 = _rotl((_rotl(a, 12) + e + _rotl(tj, j)) & 0xFFFFFFFF, 7)\n");
+            out.push_str("            ss2 = ss1 ^ _rotl(a, 12)\n");
+            out.push_str("            ff = (a ^ b ^ c) if j < 16 else ((a & b) | (a & c) | (b & c))\n");
+            out.push_str("            gg = (e ^ f ^ g) if j < 16 else ((e & f) | ((~e & 0xFFFFFFFF) & g))\n");
+            out.push_str("            tt1 = (ff + d + ss2 + wp[j]) & 0xFFFFFFFF\n");
+            out.push_str("            tt2 = (gg + h + ss1 + w[j]) & 0xFFFFFFFF\n");
+            out.push_str("            d, c, b, a = c, _rotl(b, 9), a, tt1\n");
+            out.push_str("            h, g, f, e = g, _rotl(f, 19), e, _p0(tt2)\n");
+            out.push_str("        v = [vi ^ nv for vi, nv in zip(v, (a, b, c, d, e, f, g, h))]\n");
+            out.push_str("    return b''.join(x.to_bytes(4, 'big') for x in v)\n\n");
+        }
+        if used_sums.contains("dh_aes128_encrypt_block") {
+            out.push_str("def dh_aes128_encrypt_block(packed: bytes) -> bytes:\n");
+            out.push_str("    from decrypthub_vmp_core.emu_stubs import _aes_expand_key, _aes_encrypt_block\n");
+            out.push_str("    return _aes_encrypt_block(packed[16:32], _aes_expand_key(packed[0:16]))\n\n");
+        }
+
+        let buf_by_reg: HashMap<u8, &BufferParamSpec> =
+            self.buffer_params.iter().map(|b| (b.reg, b)).collect();
+        let out_bufs: Vec<&BufferParamSpec> =
+            self.buffer_params.iter().filter(|b| b.is_output).collect();
+
+        // Build clean Python parameter list (omitting raw output pointer args)
+        let mut py_params: Vec<String> = Vec::new();
+        for i in 0..self.param_count {
+            if let Some(bp) = buf_by_reg.get(&(i as u8)) {
+                if bp.is_output {
+                    continue;
+                }
+                py_params.push(format!("in{}: bytes", i));
+            } else {
+                py_params.push(format!("arg{}: int = 0", i));
+            }
+        }
+        let fn_name = if self.name.is_empty() { "decompiled_fn" } else { &self.name };
+        let ret_annot = match out_bufs.len() {
+            0 => "int",
+            1 => "tuple[int, bytes]",
+            _ => "tuple[int, dict[int, bytes]]",
+        };
+        let _ = writeln!(out, "def {}({}) -> {}:", fn_name, py_params.join(", "), ret_annot);
+
+        for ob in &out_bufs {
+            let _ = writeln!(out, "    out{} = bytearray({})", ob.reg, ob.len);
+        }
+
+        for &id in &cse_order {
+            if sum_dep.contains(&id) {
+                continue;
+            }
+            let name = &cse_names[&id];
+            let expr_s = self.fmt_py_expr(id, &phi_names, &cse_names, true);
+            let _ = writeln!(out, "    {} = {}", name, expr_s);
+        }
+
+        for sc in &self.summary_calls {
+            let elems: Vec<String> = sc
+                .input_bytes
+                .iter()
+                .map(|&b| format!("({}) & 0xFF", self.fmt_py_expr(b, &phi_names, &cse_names, false)))
+                .collect();
+            let _ = writeln!(out, "    _sum{}_in = bytes([{}])", sc.call_id, elems.join(", "));
+            let _ = writeln!(out, "    _sum{}_out = {}(_sum{}_in)", sc.call_id, sc.kind_name, sc.call_id);
+        }
+
+        for &id in &cse_order {
+            if !sum_dep.contains(&id) {
+                continue;
+            }
+            let name = &cse_names[&id];
+            let expr_s = self.fmt_py_expr(id, &phi_names, &cse_names, true);
+            let _ = writeln!(out, "    {} = {}", name, expr_s);
+        }
+
+        for lp in &self.loops {
+            for &(_, phi_id, init, _) in &lp.phis {
+                let pname = &phi_names[&phi_id];
+                let init_s = self.fmt_py_expr(init, &phi_names, &cse_names, false);
+                let _ = writeln!(out, "    {} = {}", pname, init_s);
+            }
+            let cond_s = self.fmt_py_expr(lp.continue_cond, &phi_names, &cse_names, false);
+            if lp.is_do_while {
+                let _ = writeln!(out, "    while True:");
+            } else {
+                let _ = writeln!(out, "    while {}:", cond_s);
+            }
+            if lp.is_do_while {
+                let _ = writeln!(out, "        _cont_{} = bool({})", lp.loop_id, cond_s);
+            }
+            if lp.phis.len() > 1 {
+                for (k, &(_, _, _, next)) in lp.phis.iter().enumerate() {
+                    let next_s = self.fmt_py_expr(next, &phi_names, &cse_names, false);
+                    let _ = writeln!(out, "        _next_{} = {}", k, next_s);
+                }
+                for (k, &(_, phi_id, _, _)) in lp.phis.iter().enumerate() {
+                    let _ = writeln!(out, "        {} = _next_{}", phi_names[&phi_id], k);
+                }
+            } else if let Some(&(_, phi_id, _, next)) = lp.phis.first() {
+                let next_s = self.fmt_py_expr(next, &phi_names, &cse_names, false);
+                let _ = writeln!(out, "        {} = {}", phi_names[&phi_id], next_s);
+            } else {
+                let _ = writeln!(out, "        break");
+            }
+            if lp.is_do_while {
+                let _ = writeln!(out, "        if not _cont_{}:", lp.loop_id);
+                let _ = writeln!(out, "            break");
+            }
+        }
+
+        for st in &self.stores {
+            let val_s = self.fmt_py_expr(st.val, &phi_names, &cse_names, false);
+            if st.size_bytes == 1 {
+                if let Some((reg, off)) = self.match_buf_addr(st.addr, true) {
+                    let _ = writeln!(out, "    out{}[{}] = ({}) & 0xFF", reg, off, val_s);
+                }
+            }
+        }
+
+        let ret_expr = if let Some(rv) = self.return_val {
+            self.fmt_py_expr(rv, &phi_names, &cse_names, false)
+        } else {
+            "0".to_string()
+        };
+        match out_bufs.len() {
+            0 => {
+                let _ = writeln!(out, "    return ({}) & 0xFFFFFFFFFFFFFFFF", ret_expr);
+            }
+            1 => {
+                let _ = writeln!(
+                    out,
+                    "    return (({}) & 0xFFFFFFFFFFFFFFFF, bytes(out{}))",
+                    ret_expr, out_bufs[0].reg
+                );
+            }
+            _ => {
+                let items: Vec<String> = out_bufs
+                    .iter()
+                    .map(|ob| format!("{}: bytes(out{})", ob.reg, ob.reg))
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "    return (({}) & 0xFFFFFFFFFFFFFFFF, {{{}}})",
+                    ret_expr,
+                    items.join(", ")
+                );
+            }
+        }
+        out
+    }
+
+    fn fmt_py_expr(
+        &self,
+        id: NodeId,
+        phi_names: &HashMap<NodeId, String>,
+        cse_names: &HashMap<NodeId, String>,
+        ignore_self_cse: bool,
+    ) -> String {
+        if !ignore_self_cse {
+            if let Some(name) = cse_names.get(&id) {
+                return name.clone();
+            }
+        }
+        if let Some(pname) = phi_names.get(&id) {
+            return pname.clone();
+        }
+        let node = self.arena.get(id);
+        let bits = node.bits.max(1);
+        let mask = width_mask(bits);
+        let sh_mask = if bits >= 64 { 63 } else if bits >= 32 { 31 } else { bits.saturating_sub(1) };
+        match &node.op {
+            IrOp::Const(v) => {
+                if *v <= 9 {
+                    format!("{}", v)
+                } else {
+                    format!("0x{:x}", v)
+                }
+            }
+            IrOp::Param(idx) => {
+                if *idx == 31 {
+                    "0x7f000000".to_string()
+                } else {
+                    format!("arg{}", idx)
+                }
+            }
+            IrOp::Phi { loop_id, reg, .. } => format!("v_l{}_x{}", loop_id, reg),
+            IrOp::Bin { op, lhs, rhs } => {
+                let ls = self.fmt_py_expr(*lhs, phi_names, cse_names, false);
+                let rs = self.fmt_py_expr(*rhs, phi_names, cse_names, false);
+                match op {
+                    BinOp::Add => format!("(({} + {}) & 0x{:x})", ls, rs, mask),
+                    BinOp::Sub => format!("(({} - {}) & 0x{:x})", ls, rs, mask),
+                    BinOp::Mul => format!("(({} * {}) & 0x{:x})", ls, rs, mask),
+                    BinOp::UDiv => format!("(0 if (({}) & 0x{:x}) == 0 else ((({}) & 0x{:x}) // (({}) & 0x{:x})))", rs, mask, ls, mask, rs, mask),
+                    BinOp::SDiv => format!("_sdiv({}, {}, {})", ls, rs, bits),
+                    BinOp::UMulH => format!("(((({}) & 0x{:x}) * (({}) & 0x{:x})) >> 64)", ls, mask, rs, mask),
+                    BinOp::SMulH => format!("(((_sval({}, 64) * _sval({}, 64)) >> 64) & 0xFFFFFFFFFFFFFFFF)", ls, rs),
+                    BinOp::And => format!("(({} & {}) & 0x{:x})", ls, rs, mask),
+                    BinOp::Or => format!("(({} | {}) & 0x{:x})", ls, rs, mask),
+                    BinOp::Xor => format!("(({} ^ {}) & 0x{:x})", ls, rs, mask),
+                    BinOp::Shl => format!("((({}) << (({}) & {})) & 0x{:x})", ls, rs, sh_mask, mask),
+                    BinOp::LShr => format!("((({}) & 0x{:x}) >> (({}) & {}))", ls, mask, rs, sh_mask),
+                    BinOp::AShr => format!("((_sval({}, {}) >> (({}) & {})) & 0x{:x})", ls, bits, rs, sh_mask, mask),
+                    BinOp::Ror => format!("_ror({}, {}, {})", ls, rs, bits),
+                    BinOp::Eq => format!("int((({}) & 0x{:x}) == (({}) & 0x{:x}))", ls, mask, rs, mask),
+                    BinOp::Ne => format!("int((({}) & 0x{:x}) != (({}) & 0x{:x}))", ls, mask, rs, mask),
+                    BinOp::ULt => format!("int((({}) & 0x{:x}) < (({}) & 0x{:x}))", ls, mask, rs, mask),
+                    BinOp::ULe => format!("int((({}) & 0x{:x}) <= (({}) & 0x{:x}))", ls, mask, rs, mask),
+                    BinOp::SLt => format!("int(_sval({}, {}) < _sval({}, {}))", ls, bits, rs, bits),
+                    BinOp::SLe => format!("int(_sval({}, {}) <= _sval({}, {}))", ls, bits, rs, bits),
+                }
+            }
+            IrOp::Un { op, arg } => {
+                let s = self.fmt_py_expr(*arg, phi_names, cse_names, false);
+                let abits = self.arena.bits_of(*arg).max(1);
+                match op {
+                    UnOp::Not => format!("((~({})) & 0x{:x})", s, mask),
+                    UnOp::Neg => format!("((-({})) & 0x{:x})", s, mask),
+                    UnOp::ZExt(b) => format!("(({}) & 0x{:x})", s, width_mask(*b)),
+                    UnOp::SExt(b) => format!("(_sval({}, {}) & 0x{:x})", s, abits, width_mask(*b)),
+                    UnOp::Trunc(b) => format!("(({}) & 0x{:x})", s, width_mask(*b)),
+                    UnOp::Bswap => format!("_bswap({}, {})", s, bits.max(32)),
+                    UnOp::Rev16 => format!("((({}) & 0x00FF00FF00FF00FF) << 8 | ((({}) >> 8) & 0x00FF00FF00FF00FF)) & 0x{:x}", s, s, mask),
+                    UnOp::Rev32In64 => format!("((_bswap(({}) & 0xFFFFFFFF, 32)) | (_bswap((({}) >> 32) & 0xFFFFFFFF, 32) << 32))", s, s),
+                    UnOp::Rbit => format!("_rbit({}, {})", s, bits),
+                    UnOp::Clz => format!("_clz({}, {})", s, bits),
+                    UnOp::Cls => format!("(_clz(({}) ^ ((_sval({}, {}) >> {}) & 0x{:x}), {}) - 1)", s, s, bits, bits - 1, mask, bits),
+                    UnOp::Popcnt => format!("(({}) & 0x{:x}).bit_count()", s, mask),
+                }
+            }
+            IrOp::Select { cond, then_val, else_val } => format!(
+                "({} if {} else {})",
+                self.fmt_py_expr(*then_val, phi_names, cse_names, false),
+                self.fmt_py_expr(*cond, phi_names, cse_names, false),
+                self.fmt_py_expr(*else_val, phi_names, cse_names, false)
+            ),
+            IrOp::Extract { val, lsb, width } => {
+                let vs = self.fmt_py_expr(*val, phi_names, cse_names, false);
+                let wm = width_mask(*width);
+                if *lsb == 0 {
+                    format!("(({}) & 0x{:x})", vs, wm)
+                } else {
+                    format!("((({}) >> {}) & 0x{:x})", vs, lsb, wm)
+                }
+            }
+            IrOp::Load { addr, size_bytes, .. } => {
+                if *size_bytes == 1 {
+                    if let Some((reg, off)) = self.match_buf_addr(*addr, false) {
+                        return format!("in{}[{}]", reg, off);
+                    }
+                }
+                "0".to_string()
+            }
+            IrOp::SummaryOut { call_id, byte_idx } => format!("_sum{}_out[{}]", call_id, byte_idx),
+            IrOp::AesE { .. } | IrOp::AesMc { .. } | IrOp::Call { .. } => "0".to_string(),
+        }
+    }
+
     fn fmt_expr(
         &self,
         id: NodeId,

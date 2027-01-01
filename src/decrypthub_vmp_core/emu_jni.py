@@ -215,7 +215,10 @@ class JniEnvMixin:
                 elif isinstance(target_obj, dict) and fname in target_obj:
                     val = target_obj[fname]
                 else:
-                    val = None
+                    from .os.android.java_stdlib import dispatch_java_stdlib_field
+
+                    f_ok, f_val = dispatch_java_stdlib_field(self, cname, fname, target_h)
+                    val = f_val if f_ok else None
                 if kind in ("GetIntField", "GetStaticIntField", "GetLongField", "GetStaticLongField"):
                     uc.reg_write(A.UC_ARM64_REG_X0, int(val or 0) & 0xFFFFFFFFFFFFFFFF)
                 else:

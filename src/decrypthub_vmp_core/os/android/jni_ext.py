@@ -24,6 +24,7 @@ except ImportError:  # pragma: no cover
     _XREGS = []
 
 from ...emu_jni import _s32
+from .java_stdlib import dispatch_java_stdlib, dispatch_java_stdlib_ctor
 
 if TYPE_CHECKING:
     from ...emu_workbench import Arm64EmuWorkbench
@@ -156,6 +157,13 @@ def resolve_jni_invocation(
         _marshal_return_value(wb, kind, val)
         return
 
+    # 3.5 Built-in offline Standard Java / Android JNI class library
+    std_ok, std_val = dispatch_java_stdlib(wb, kind, cname, mname, msig, target_h, raw_args)
+    if std_ok:
+        call_rec["resolvedVia"] = "java-stdlib"
+        _marshal_return_value(wb, kind, std_val)
+        return
+
     # 4. Automatic Live RPC fallback when LiveBridge.rpc_call is attached
     rpc_fn = getattr(wb, "_live_rpc_call", None)
     if callable(rpc_fn):
@@ -171,7 +179,13 @@ def resolve_jni_invocation(
             })
             if isinstance(rpc_resp, dict) and rpc_resp.get("ok", True):
                 call_rec["resolvedVia"] = "live-rpc"
-                _marshal_return_value(wb, kind, rpc_resp.get("result"))
+                rpc_val = rpc_resp.get("result")
+                if isinstance(rpc_val, (str, int, float, bool, dict)) or rpc_val is None:
+                    if not hasattr(wb, "_recorded_rpc_jni_mocks"):
+                        wb._recorded_rpc_jni_mocks = {}
+                    wb._recorded_rpc_jni_mocks[f"{cname}.{mname}{msig}" if msig else f"{cname}.{mname}"] = rpc_val
+                    wb._recorded_rpc_jni_mocks.setdefault(f"{cname}.{mname}", rpc_val)
+                _marshal_return_value(wb, kind, rpc_val)
                 return
         except Exception as exc:  # noqa: BLE001
             call_rec["rpcError"] = str(exc)
@@ -221,12 +235,16 @@ def install_extended_jni_slots(
             else:
                 raw_args = _read_jvalue_array(wb, int(uc.reg_read(A.UC_ARM64_REG_X3)))
             wb._jni_calls.append({"op": f"NewObject({mode})", "class": cname, "ctorId": mid})
-            # Check custom <init> mock first
+            # Check custom <init> mock first, then built-in Java stdlib ctors
             typed_mocks: dict[tuple[str, str, str | None], Any] = getattr(wb, "_jni_typed_mocks", {})
             handler = typed_mocks.get((cname, "<init>", None)) or wb._jni_callbacks.get(f"{cname}.<init>")
             if handler is not None:
                 val = handler(wb, cls_h, raw_args) if callable(handler) else handler
                 _marshal_return_value(wb, "NewObject", val)
+                return
+            std_ok, std_val = dispatch_java_stdlib_ctor(wb, cname, raw_args)
+            if std_ok:
+                _marshal_return_value(wb, "NewObject", std_val)
                 return
             inst = {"__class__": cname, "__ctor_args__": raw_args}
             uc.reg_write(A.UC_ARM64_REG_X0, wb.jni_register_object(inst))

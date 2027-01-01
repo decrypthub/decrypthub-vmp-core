@@ -112,6 +112,8 @@ PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引�
 | `skip_insns` | `integer`（`>=0`） | 否 | `0` | 开始录制前跳过的前置指令条数。 |
 | `trace_out` | `string` | 否 | `null` | 将录制轨迹写入本地 JSONL 的路径。 |
 | `export_tracedb_dir` | `string` | 否 | `null` | 直接导出 `adh-tracedb/v6-compat` TraceDB 的目录路径。 |
+| `export_dhbox_dir` | `string` | 否 | `null` | 一键将本次执行后的完整工作台（含执行期间自动录制的全部真机 Live-RPC JNI/ObjC 返回值、VFS 挂载、系统属性与镜像）导出为自包含 `.dhbox` v2 离线包目录。 |
+| `export_harness_py` | `string` | 否 | `null` | 可选 `.py` 输出路径，基于 `export_dhbox_dir` 同步生成零真机可运行的独立 CLI / 本地 HTTP 黑盒脚本。 |
 | `lazy_live_fetch` | `boolean` | 否 | `false` | 命中未映射数据页或代码页（`UC_HOOK_MEM_FETCH_UNMAPPED`）时通过 `LiveBridge.read_mem` 按需拉取 4 KiB 页。 |
 | `max_lazy_pages` | `integer`（`0..65536`） | 否 | `2048` | `lazy_live_fetch` 单次调用允许按需拉取的 4 KiB 数据/代码页上限。 |
 | `session_id` | `string` | 否 | `null` | 跨 MCP 调用持久工作台会话 ID（缓存于 `SessionManager` LRU，复用已加载镜像与初始化状态）。 |
@@ -203,7 +205,8 @@ PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引�
 | `max_nodes` | `integer`（`1000..5000000`） | 否 | `500000` | `mode="decompile_native"` 的 SSA IR 最大节点数预算。 |
 | `verify_vectors` | `integer`（`0..200`） | 否 | `20` | `mode="decompile_native"` 的 Unicorn 比特精确校验向量数。 |
 | `param_count` | `integer`（`1..8`） | 否 | `4` | `mode="decompile_native"` 的目标函数参数个数。 |
-| `buffer_specs` | `array<object>` | 否 | `[]` | `mode="decompile_native"` 可选指针缓冲区参数描述（`arg_index`、`len_arg_index`、`fixed_len`、`direction`: `"in"\|"out"\|"inout"`），用于完整签名函数反编译与输出缓冲逐字节精确验真。 |
+| `buffer_specs` | `array<object>` | 否 | `[]` | `mode="decompile_native"` 可选指针缓冲区参数描述（`reg`、`len`、`lenReg`、`isOutput`、`fixedStr`/`fixedHex`），用于完整签名函数反编译与输出缓冲逐字节精确验真。 |
+| `emit_python_path` | `string` | 否 | `null` | `mode="decompile_native"` 可选 `.py` 输出路径，将简化 SSA IR 直接生成的零依赖可执行纯 Python 算法（`pythonCode`）落盘。 |
 | `max_handlers` | `integer`（`1..256`） | 否 | `64` | `mode="profile"` ISA 表最大输出 Handler 数。 |
 | `max_pseudo_lines` | `integer`（`16..2000`） | 否 | `160` | `mode="profile"` 返回 `virtualPseudoC` 的最大行数。 |
 | `out_dir` | `string` | 条件必填 | `null` | 输出目录（`export_tracedb` 与 `merge_tracedb` 必填）。 |

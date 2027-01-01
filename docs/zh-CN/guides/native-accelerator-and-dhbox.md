@@ -2,7 +2,7 @@
 
 [English](../../en/guides/native-accelerator-and-dhbox.md) | **简体中文** · [中文文档索引](../README.md)
 
-`decrypthub-vmp-core 0.6.0` 提供可选的零重编译 Rust 原生加速层（`dh_vmp_native`，并支持运行时动态加载可选 `dh_dynarmic` ARM64 JIT 插件）、借鉴 `chomper`/`unidbg` 设计的模块化 Python OS 补环境层（`VirtualFS`、`os/android`、`os/ios`）、自包含 `.dhbox` v2 离线黑盒包、自动化白盒 AES-128 与 SM4-128 DFA 主密钥恢复，以及缓冲区级原生 Rust ARM64 SSA 反编译引擎。
+`decrypthub-vmp-core 0.7.0` 提供可选的零重编译 Rust 原生加速层（`dh_vmp_native`，并支持运行时动态加载四平台预编译 `dh_dynarmic` ARM64 JIT 插件）、借鉴 `chomper`/`unidbg` 设计的模块化 Python OS 补环境层（`VirtualFS`、含内置离线 `java_stdlib.py` 的 `os/android` 与 `os/ios`）、支持真机 Live-RPC 自动录制的一键自包含 `.dhbox` v2 离线黑盒包、自动化白盒 AES-128 与 SM4-128 DFA 主密钥恢复，以及内置商业密码摘要与零依赖纯 Python 代码直出的缓冲区级原生 Rust ARM64 SSA 反编译引擎。
 
 所有加速能力在安装期**完全可选**：未安装 `dh_vmp_native` 时，`decrypthub-vmp-core` 自动平滑回退到纯 Python Unicorn 后端，零构建依赖、零报错。
 
@@ -23,7 +23,7 @@ print(get_native_status())
 # {
 #   "available": True,
 #   "backend": "dh-vmp-native",
-#   "version": "0.5.0",
+#   "version": "0.7.0",
 #   "unicornVersion": "2.1",
 #   "capabilities": ["run_heatmap", "capture_checkpoint", "diff_runs", "run_dfa", "decompile_trace"],
 #   ...
@@ -77,7 +77,7 @@ with NativeEmuSession(backend="auto") as sess:
 
 ## 2. 模块化 Python OS 补环境层（`os/`）
 
-借鉴 `chomper` 与 `unidbg` 的分层思想，`decrypthub-vmp-core 0.5.0` 将操作系统环境模拟拆分为清晰、易扩展的 Python 模块，并默认挂接到 `Arm64EmuWorkbench`：
+借鉴 `chomper` 与 `unidbg` 的分层思想，`decrypthub-vmp-core` 将操作系统环境模拟拆分为清晰、易扩展的 Python 模块，并默认挂接到 `Arm64EmuWorkbench`：
 
 ### 可编程虚拟文件系统 `VirtualFS`（`os/vfs.py`）
 
@@ -101,7 +101,7 @@ wb.vfs.mount_dir("/data/data/com.example.app/files", "./extracted_app_files")
 - **`LinuxSyscallDispatcher`（`os/android/syscalls.py`）**：表驱动 Linux ARM64 `svc #0` 分发器，覆盖 60+ 高频系统调用，并优先对接 `VirtualFS` 与 `PatchOverlayManager`。
 - **`AndroidSystemProperties`（`os/android/properties.py`）**：可定制系统属性库（`ro.build.version.sdk`、`ro.product.model`、`ro.debuggable=0`、`ro.secure=1`、`ro.boot.verifiedbootstate=green` 等），完整挂接 `__system_property_get`、`property_get`、`__system_property_find`、`__system_property_read` 及零重入跳板版 `__system_property_read_callback`。
 - **`AndroidSysrootLinker` 与 `setup_bionic_tls`（`os/android/linker.py`）**：从 `~/.decrypthub/sysroot/android-api-<N>/`（或自定义 `sysroot_dir`，支持联动 `LiveBridge.pull_module` 自动缓存）递归解析并挂载 `DT_NEEDED` 依赖库，初始化标准 Bionic ARM64 `TPIDR_EL0` TLS 槽位（`TLS_SLOT_SELF`、`THREAD_ID`、`ERRNO`、`STACK_GUARD`）以及 ELF `PT_TLS` / `R_AARCH64_TLS_TPREL64` / `R_AARCH64_TLSDESC` 重定位。
-- **扩展 JNI 与流式基础库钩子（`os/android/jni_ext.py`、`os/android/hooks.py`）**：补齐 `Call*MethodV/A`、`CallStatic*MethodV/A`、`NewObject*`、`IntArray`/`ObjectArray`、`Exception*`/`ThrowNew`、`Push/PopLocalFrame`、`dl_iterate_phdr`（零重入跳板）、`dladdr`、流式 OpenSSL/BoringSSL（`SHA*`/`MD5`/`EVP_MD_CTX_*`/`EVP_CIPHER_CTX_*` 并自动捕获 AES 密钥）、流式 `zlib`（`deflate*`/`inflate*`）及基于 `VirtualFS` 的 `FILE*` 标准 I/O 流。
+- **扩展 JNI、内置离线 Java/Android 标准库与流式基础库钩子（`os/android/jni_ext.py`、`os/android/java_stdlib.py`、`os/android/hooks.py`）**：补齐 `Call*MethodV/A`、`CallStatic*MethodV/A`、`NewObject*`、`IntArray`/`ObjectArray`、`Exception*`/`ThrowNew`、`Push/PopLocalFrame`，内置零真机离线 Java/Android 标准类（`MessageDigest` MD5/SHA-1/SHA-256/SHA-384/SHA-512、`Mac` HMAC、`Cipher` AES/ECB|CBC 并自动捕获密钥、`android/util/Base64`、`CRC32`、`String`/`StringBuilder`/`System`/`File`、`Context`/`PackageManager`/`PackageInfo`/`Signature`/`ApplicationInfo`、`Settings$Secure`、`Build`/`Build$VERSION`），并附带 `dl_iterate_phdr`（零重入跳板）、`dladdr`、流式 OpenSSL/BoringSSL（`SHA*`/`MD5`/`EVP_MD_CTX_*`/`EVP_CIPHER_CTX_*` 并自动捕获 AES 密钥）、流式 `zlib`（`deflate*`/`inflate*`）及基于 `VirtualFS` 的 `FILE*` 标准 I/O 流。
 
 ### iOS 运行环境（`os/ios/`）
 
@@ -116,9 +116,11 @@ wb.vfs.mount_dir("/data/data/com.example.app/files", "./extracted_app_files")
 `.dhbox` v2 在 `EmuBundle` v1 基础上升级为 `schemaVersion: 2`，且对 v1 加载器保持 **100% 向后兼容**。除内存段、寄存器与边界日志外，`.dhbox` 目录完整打包离线复现所需的全部运行环境：
 
 - `image/<binary>` — 可选随包复制的目标 ELF/Mach-O 镜像（跨机器迁移无绝对路径依赖）；
-- `env.json` — 平台标识、`tracerPid`、`fixedTimeSec`、`randomSeed`、Android 系统属性、JNI/ObjC Mock、`sysrootFiles`、`targetSymbol` 与 `defaultArgs`；
+- `env.json` — 平台标识、`tracerPid`、`fixedTimeSec`、`randomSeed`、Android 系统属性、JNI/ObjC Mock（自动合并本次执行期间录制到的全部真机 Live-RPC 返回值）、`sysrootFiles`、`targetSymbol` 与 `defaultArgs`；
 - `vfs/` — `vfs_manifest.json` 及带 SHA-256 校验的 VirtualFS 静态文件快照；
 - `sysroot/` — 可选随包复制的伴生/系统 `.so`/`.dylib` 依赖库。
+
+> **MCP 一键真机 Live-RPC 自动录制**：连接真机执行 `vmp_emu_run` 时直接传入 `export_dhbox_dir="out/sign.dhbox"` 及可选 `export_harness_py="out/run_sign_offline.py"`，执行期间经过 `LiveBridge` 的全部 JNI/ObjC RPC 响应都会自动落盘到 `env.json`，下次无需手机即可全离线复现。
 
 ### 从工作台导出并生成独立离线黑盒脚本
 
@@ -226,22 +228,25 @@ dec = dispatch_vmp_tool(
         "entry_va": "target_sign",
         "param_count": 4,
         "buffer_specs": [
-            {"arg_index": 0, "len_arg_index": 1, "fixed_len": 16, "direction": "in"},
-            {"arg_index": 3, "fixed_len": 32, "direction": "out"},
+            {"reg": 0, "lenReg": 1, "len": 16, "isOutput": False},
+            {"reg": 3, "len": 32, "isOutput": True},
         ],
+        "emit_python_path": "out/decompiled_sign.py",
         "max_nodes": 500000,
         "verify_vectors": 20,
     },
 )
 print("比特精确验真:", dec.get("verified"), dec.get("verifyPassed"), "/", dec.get("verifyTotal"))
 print(dec.get("cCode", ""))
+print(dec.get("pythonCode", ""))
 ```
 
 ### 反编译管线核心阶段
-- **上下文敏感特化器（`Specializer`）+ 缓冲区参数（`buffer_specs`）**：基于 TraceDB 边引导与统一字节寻址 `ShadowMem` 做部分求值，将指针参数（`in` / `out` / `inout`）映射为符号输入/输出缓冲（`const uint8_t *in0`、`uint8_t *out3`），即时抵消 Tier 3 加密 VRF 编解码，支持 ARM64 NEON/SIMD 向量提升（`DUP`/`MOVI`/`EOR`/`AND`/`ORR`/`ADD.2D`），通过路径敏感分支分叉与汇合穿透 VMP `BR_COND` / `if-else` 菱形结构，并内联展开嵌套 `BL` 与 `x30` 跳板。
-- **语义函数摘要（`summaries.rs`）**：识别常见 libc 辅助函数（`memcpy`/`memmove`/`memset`/`strlen`/`strcmp`）以及具名或**去符号** FIPS 180-4 SHA-256 / RFC 1321 MD5 单次哈希函数（基于常量表指纹），将上万条压缩循环节点折叠为可读的 `dh_sha256(...)` / `dh_md5(...)` 调用。
+- **上下文敏感特化器（`Specializer`）+ 缓冲区参数（`buffer_specs`）**：基于 TraceDB 边引导与统一字节寻址 `ShadowMem` 做部分求值，将指针参数（`in` / `out` / `inout`）映射为符号输入/输出缓冲（`const uint8_t *in0`、`uint8_t *out3`），即时抵消 Tier 3 加密 VRF 编解码，穷举式提升 ARM64 NEON/Crypto 向量与密码指令（`LD1`/`ST1`、`EXT`、`TBL`/`TBX`、`REV64`/`REV32`/`REV16`、`DUP`/`MOVI`/`EOR`/`AND`/`ORR`/`ADD.2D`、`AESE`/`AESD`/`AESMC`/`AESIMC`），通过路径敏感分支分叉与汇合穿透 VMP `BR_COND` / `if-else` 菱形结构，并内联展开嵌套 `BL` 与 `x30` 跳板。
+- **商业密码与 libc 语义摘要（`summaries.rs`）**：通过指令模式与 `.rodata` 常量表指纹自动识别常见 libc 辅助函数（`memcpy`/`memmove`/`memset`/`strlen`/`strcmp`）以及具名或**去符号** FIPS 180-4 SHA-256、RFC 1321 MD5、国密 GB/T 32905-2016 **SM3**、RFC 4648 **Base64**、RFC 2104 **HMAC-SHA256**、IEEE **CRC32** 与 FIPS-197 **AES-128** 例程，将上万条压缩循环节点折叠为可读的 `dh_sm3(...)` / `dh_sha256(...)` / `dh_base64_encode(...)` 调用。
 - **符号循环加宽（Loop Widening）**：防止计数循环无界展开，保留干净的符号归纳循环结构。
 - **代数反混淆 Pass**：常量折叠、64/32 位 VRF 位宽收窄、OLLVM BCF 不透明谓词消除、布尔格 Möbius **线性 SiMBA**、任意阶环 DAG **仿射/多项式 SiMBA 与 6 步 Hensel 双射消去**、反向 `DemandedBits` 位需求分析与死代码消除。
+- **结构化 C + 零依赖可执行纯 Python 3 双输出（`cCode` 与 `pythonCode`）**：直接由简化 SSA IR 同步生成可读 C 代码（`cCode`）与内联纯 Python 密码辅助函数的独立可执行 Python 3 算法（`pythonCode`，可经 `emit_python_path` 落盘），无缝对接 `vmp_verify_oracle`。
 - **20 向量比特精确自验真**：将反编译得到的 SSA IR（含全部语义摘要与每一个输出缓冲字节）在内置解释器上与真实 Unicorn 执行结果比对 `verify_vectors` 组随机输入，确保字节级完全等价。
 
 ---

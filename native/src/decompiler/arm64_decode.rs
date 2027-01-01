@@ -386,6 +386,7 @@ pub enum Arm64Op {
         rn: u8,
         count: u8,
         post_inc: bool,
+        is_128: bool,
     },
     NeonMoviZero {
         vd: u8,
@@ -416,6 +417,28 @@ pub enum Arm64Op {
         vd: u8,
         vn: u8,
         is_uaddlv: bool,
+    },
+    NeonExt {
+        vd: u8,
+        vn: u8,
+        vm: u8,
+        imm4: u8,
+        is_128: bool,
+    },
+    NeonTbl {
+        vd: u8,
+        vn: u8,
+        vm: u8,
+        len_regs: u8,
+        is_tbx: bool,
+        is_128: bool,
+    },
+    NeonRev {
+        vd: u8,
+        vn: u8,
+        rev_bits: u8,  // 16, 32, or 64
+        elem_bits: u8, // 8, 16, or 32
+        is_128: bool,
     },
     Unknown(u32),
 }
@@ -787,6 +810,7 @@ fn decode_arm64_op(pc: u64, insn: u32) -> Arm64Op {
 
         // NEON LD1 / ST1 (multiple structures): [31]=0, [29:24]=001100
         if (insn >> 31) == 0 && ((insn >> 24) & 0x3F) == 0b00_1100 {
+            let is_128 = ((insn >> 30) & 1) != 0;
             let is_load = ((insn >> 22) & 1) != 0;
             let post_inc = ((insn >> 23) & 1) != 0;
             let opcode = (insn >> 12) & 0xF;
@@ -803,6 +827,7 @@ fn decode_arm64_op(pc: u64, insn: u32) -> Arm64Op {
                 rn,
                 count,
                 post_inc,
+                is_128,
             };
         }
 
@@ -1317,6 +1342,40 @@ fn decode_arm64_op(pc: u64, insn: u32) -> Arm64Op {
         }
         if (insn & 0xBFFF_FC00) == 0x2E30_3800 {
             return Arm64Op::NeonPopcntStep { vd, vn, is_uaddlv: true };
+        }
+        // EXT Vd.8B/16B, Vn, Vm, #imm4
+        if (insn & 0xBFE0_8400) == 0x2E00_0000 {
+            let is_128 = ((insn >> 30) & 1) != 0;
+            let imm4 = ((insn >> 11) & 0xF) as u8;
+            if is_128 || imm4 < 8 {
+                return Arm64Op::NeonExt { vd, vn, vm, imm4, is_128 };
+            }
+        }
+        // TBL / TBX Vd.8B/16B, {Vn..}, Vm
+        if (insn & 0xBFE0_8C00) == 0x0E00_0000 {
+            let is_128 = ((insn >> 30) & 1) != 0;
+            let len_regs = (((insn >> 13) & 0x3) + 1) as u8;
+            let is_tbx = ((insn >> 12) & 1) != 0;
+            return Arm64Op::NeonTbl { vd, vn, vm, len_regs, is_tbx, is_128 };
+        }
+        // NEON REV64 / REV32 / REV16
+        if (insn & 0xBF3F_FC00) == 0x0E20_0800
+            || (insn & 0xBF3F_FC00) == 0x2E20_0800
+            || (insn & 0xBF3F_FC00) == 0x0E20_1800
+        {
+            let is_128 = ((insn >> 30) & 1) != 0;
+            let size_enc = ((insn >> 22) & 0x3) as u8;
+            let elem_bits = 8u8 << size_enc;
+            let rev_bits = if (insn & 0xBF3F_FC00) == 0x0E20_1800 {
+                16
+            } else if (insn & 0xBF3F_FC00) == 0x2E20_0800 {
+                32
+            } else {
+                64
+            };
+            if elem_bits < rev_bits {
+                return Arm64Op::NeonRev { vd, vn, rev_bits, elem_bits, is_128 };
+            }
         }
     }
 

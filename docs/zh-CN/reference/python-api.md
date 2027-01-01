@@ -135,5 +135,5 @@
 | `vm_devirt.py` | `reconstruct_virtual_cfg_and_format`、`build_virtual_disasm_and_pseudo_c`（支持变长与加密滚动字节码） |
 | `vm_handler_lifter.py` | 分发器前导位域解码器与符号化 Handler 提升器 |
 | `os/vfs.py` | `VirtualFS`、`DeterministicPrng`、Linux/Darwin `stat` 打包器 |
-| `os/android/*` | `syscalls.py`（`LinuxSyscallDispatcher`）、`properties.py`（`AndroidSystemProperties`）、`linker.py`（`AndroidSysrootLinker`、`setup_bionic_tls`）、`jni_ext.py`、`hooks.py`（OpenSSL/zlib/`FILE*`/`dl_iterate_phdr`） |
+| `os/android/*` | `syscalls.py`（`LinuxSyscallDispatcher`）、`properties.py`（`AndroidSystemProperties`）、`linker.py`（`AndroidSysrootLinker`、`setup_bionic_tls`）、`jni_ext.py`、`java_stdlib.py`（离线 `MessageDigest`/`Mac`/`Cipher`/`Base64`/`CRC32`/`Context`/`PackageManager`/`Build`）、`hooks.py`（OpenSSL/zlib/`FILE*`/`dl_iterate_phdr`） |
 | `os/ios/*` | `syscalls.py`（`DarwinSyscallDispatcher`）、`objc.py`（`ObjcRuntime`）、`frameworks.py`（`IOSFrameworks` 流式 `CCCryptor*`/Keychain/`MGCopyAnswer`/`sysctl`） |

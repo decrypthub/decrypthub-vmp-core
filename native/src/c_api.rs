@@ -181,6 +181,7 @@ fn decompile_report_to_json(r: &DecompileReport) -> JsonValue {
     let mut o = JsonValue::obj();
     o.insert("ok", r.ok.into());
     o.insert("cCode", r.c_code.clone().into());
+    o.insert("pythonCode", r.python_code.clone().into());
     o.insert("stepsSpecialized", r.steps_specialized.into());
     o.insert("loopsWidened", r.loops_widened.into());
     o.insert("irRamBytes", r.ir_ram_bytes.into());

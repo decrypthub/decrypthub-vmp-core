@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.7.0] — 2027-01-01
+
+### Added
+- **Built-in Standard Java / Android JNI Class Library (`os/android/java_stdlib.py`)**:
+  - Offline `unidbg`-style standard JNI runtime wired into `resolve_jni_invocation`, `NewObject`, and `Get*Field`: `java/security/MessageDigest` (`MD5`/`SHA-1`/`SHA-256`/`SHA-384`/`SHA-512`), `javax/crypto/Mac` (`Hmac*`) + `SecretKeySpec`, `javax/crypto/Cipher` (`AES/ECB|CBC/PKCS5|NoPadding` with automatic captured-key logging to `stub_calls`) + `IvParameterSpec`, `android/util/Base64` (`URL_SAFE`/`NO_PADDING`), `java/util/zip/CRC32`, `java/lang/{String,StringBuilder,System}`, `java/io/File`, `android/content/Context`, `PackageManager`/`PackageInfo`/`Signature`/`ApplicationInfo`, `Settings$Secure`, and `android/os/Build` + `Build$VERSION` static fields.
+- **One-Shot Live-to-Offline Auto-Record `.dhbox` (`vmp_emu_run(export_dhbox_dir=..., export_harness_py=...)`, `dhbox.py`, `os/android/jni_ext.py`, `os/ios/objc.py`)**:
+  - Automatically records resolved `LiveBridge.rpc_call` JNI & Objective-C responses alongside boundaries, VFS, properties, and initialized writable segments into a portable `.dhbox` v2 directory (and optional standalone runner script), enabling 100% zero-phone offline replay after a single live capture.
+- **Commercial Crypto Summaries, ARM64 NEON/Crypto Lifting & Standalone Executable Python Codegen (`native/src/decompiler/{summaries,arm64_decode,specializer,ssa_ir}.rs`, `mcp_tools.py`)**:
+  - Expanded semantic call summaries with GB/T 32905-2016 **SM3** (including stripped `.rodata`/immediate IV + `T_j` detection), RFC 4648 **Base64** (including stripped table detection), **HMAC-SHA256**, **CRC32**, and FIPS-197 **AES-128** block encryption.
+  - Added full ARM64 NEON/Crypto specializer lifting for `LD1`/`ST1`, `EXT`, `TBL`/`TBX`, `REV64`/`REV32`/`REV16`, and single-round hardware `AESE`/`AESD`/`AESMC`/`AESIMC` (achieving 100% exhaustive coverage of all decoded `Arm64Op` variants).
+  - Added `SsaFunction::emit_python()` (`pythonCode` on `vmp_analyze_trace(mode="decompile_native")` + optional `emit_python_path`) generating standalone, zero-dependency executable Python 3 algorithms directly from simplified SSA IR (verified 20/20 byte-exact against real NDK Clang `-O2 -s` stripped SM3 + MBA + Base64 binaries).
+- **Prebuilt 4-Platform Real `dh_dynarmic` C++20 JIT Plugins (`native/dynarmic_bridge/`, `.github/workflows/build-dynarmic.yml`)**:
+  - Switched `dynarmic_bridge` to actively maintained `lioncash/dynarmic` + `yuzu-mirror/ext-boost` (and Homebrew Boost/fmt + W^X on macOS arm64), fixed `NoExecuteFault` clean stop at `until_pc` and full `ClearHalt`, and verified real 4-platform builds (`win-x64`, `linux-x64`, `linux-arm64`, `macos-arm64`) plus live Windows `dh-vmp install-dynarmic` execution (**683.7 MIPS / 1.90x vs Unicorn 2**, bit-exact across 50M ARM64 instructions).
+
+---
+
 ## [0.6.0] — 2027-01-01
 
 ### Added

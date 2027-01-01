@@ -112,6 +112,8 @@ Executes an ARM64 function inside `Arm64EmuWorkbench` (or optional Rust `dh_vmp_
 | `skip_insns` | `integer` (`>=0`) | No | `0` | Skip initial N instructions before recording rows. |
 | `trace_out` | `string` | No | `null` | Local JSONL output path for recorded trace rows. |
 | `export_tracedb_dir` | `string` | No | `null` | Directly export an `adh-tracedb/v6-compat` TraceDB directory. |
+| `export_dhbox_dir` | `string` | No | `null` | One-shot export of the executed workbench (including any Live-RPC JNI/ObjC responses auto-recorded during the run, VFS mounts, properties, and image) into a portable `.dhbox` v2 directory. |
+| `export_harness_py` | `string` | No | `null` | Optional `.py` path to emit a standalone offline CLI / local HTTP blackbox harness from `export_dhbox_dir`. |
 | `lazy_live_fetch` | `boolean` | No | `false` | Fetch unmapped 4 KiB data and code (`UC_HOOK_MEM_FETCH_UNMAPPED`) pages on-demand from `LiveBridge.read_mem`. |
 | `max_lazy_pages` | `integer` (`0..65536`) | No | `2048` | Maximum demand-paged 4 KiB data/code pages fetched via `lazy_live_fetch`. |
 | `session_id` | `string` | No | `null` | Persistent cross-call workbench session ID cached in `SessionManager` LRU so loaded images and init state survive across MCP calls. |
@@ -203,7 +205,8 @@ Million-scale offline trace analyzer supporting eight specialized modes.
 | `max_nodes` | `integer` (`1000..5000000`) | No | `500000` | Maximum SSA IR nodes for `mode="decompile_native"`. |
 | `verify_vectors` | `integer` (`0..200`) | No | `20` | Number of concrete Unicorn bit-exact verification vectors for `mode="decompile_native"`. |
 | `param_count` | `integer` (`1..8`) | No | `4` | Parameter count of the target function for `mode="decompile_native"`. |
-| `buffer_specs` | `array<object>` | No | `[]` | Optional pointer buffer specs (`arg_index`, `len_arg_index`, `fixed_len`, `direction`: `"in"\|"out"\|"inout"`) for buffer-driven full signature decompilation & byte-exact output buffer verification (`mode="decompile_native"`). |
+| `buffer_specs` | `array<object>` | No | `[]` | Optional pointer buffer specs (`reg`, `len`, `lenReg`, `isOutput`, `fixedStr`/`fixedHex`) for buffer-driven full signature decompilation & byte-exact output buffer verification (`mode="decompile_native"`). |
+| `emit_python_path` | `string` | No | `null` | Optional `.py` path to write the standalone executable pure-Python algorithm (`pythonCode`) emitted directly from simplified SSA IR (`mode="decompile_native"`). |
 | `max_handlers` | `integer` (`1..256`) | No | `64` | Maximum handlers included in `mode="profile"` ISA table. |
 | `max_pseudo_lines` | `integer` (`16..2000`) | No | `160` | Maximum returned lines of `virtualPseudoC` in `mode="profile"`. |
 | `out_dir` | `string` | Conditional | `null` | Output directory (required for `export_tracedb` and `merge_tracedb`). |

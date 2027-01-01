@@ -228,7 +228,12 @@ class ObjcRuntime:
                 })
                 if isinstance(rpc_resp, dict) and rpc_resp.get("ok", True):
                     rec["resolvedVia"] = "live-rpc"
-                    return self.wrap_python(rpc_resp.get("result"))
+                    rpc_val = rpc_resp.get("result")
+                    if isinstance(rpc_val, (str, int, float, bool)) or rpc_val is None:
+                        if not hasattr(self.wb, "_recorded_rpc_objc_mocks"):
+                            self.wb._recorded_rpc_objc_mocks = {}
+                        self.wb._recorded_rpc_objc_mocks[f"{cls_name}.{sel_name}"] = rpc_val
+                    return self.wrap_python(rpc_val)
             except Exception as exc:  # noqa: BLE001
                 rec["rpcError"] = str(exc)
 

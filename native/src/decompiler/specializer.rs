@@ -18,7 +18,8 @@ use crate::decompiler::ssa_ir::{
     MemStoreStmt, NodeId, SsaFunction, SummaryCallStmt, UnOp, WidenedLoop, DEFAULT_MAX_IR_NODES,
 };
 use crate::decompiler::summaries::{
-    detect_stripped_callee_summary, eval_crypto_summary, SummaryKind,
+    arm64_aesd, arm64_aese, arm64_aesimc, arm64_aesmc, detect_stripped_callee_summary,
+    eval_crypto_summary, SummaryKind,
 };
 use crate::memory::{align_down, align_up, SharedImage, PAGE_SIZE};
 use crate::unicorn_ffi::{
@@ -113,6 +114,7 @@ pub struct VerifyReport {
 pub struct DecompileReport {
     pub ok: bool,
     pub c_code: String,
+    pub python_code: String,
     pub steps_specialized: usize,
     pub loops_widened: usize,
     pub pass_stats: PassStats,
@@ -686,7 +688,10 @@ impl Specializer {
                 }
                 Ok(false)
             }
-            SummaryKind::Sha256OneShot | SummaryKind::Md5OneShot => {
+            SummaryKind::Sha256OneShot
+            | SummaryKind::Md5OneShot
+            | SummaryKind::Sm3OneShot
+            | SummaryKind::Base64Encode => {
                 if let (SymVal::Concrete(in_ptr), SymVal::Concrete(len), SymVal::Concrete(out_ptr)) = (
                     st.get_reg(0, false),
                     st.get_reg(1, false),
@@ -704,7 +709,11 @@ impl Specializer {
                         }
                         let call_id = self.next_summary_id;
                         self.next_summary_id += 1;
-                        let out_len = kind.output_len();
+                        let out_len = if kind == SummaryKind::Base64Encode {
+                            ((len as usize + 2) / 3) * 4
+                        } else {
+                            kind.output_len()
+                        };
                         self.summary_calls.push(SummaryCallStmt {
                             call_id,
                             kind_name: kind.c_name().to_string(),
@@ -712,6 +721,179 @@ impl Specializer {
                             out_len,
                         });
                         for j in 0..out_len {
+                            let out_node = self.arena.intern(
+                                8,
+                                IrOp::SummaryOut {
+                                    call_id,
+                                    byte_idx: j as u16,
+                                },
+                            )?;
+                            st.shadow.write_concrete(
+                                &mut self.arena,
+                                out_ptr.wrapping_add(j as u64),
+                                1,
+                                SymVal::Symbolic(out_node),
+                            )?;
+                        }
+                        let ret_val = if kind == SummaryKind::Base64Encode {
+                            out_len as u64
+                        } else {
+                            out_ptr
+                        };
+                        st.set_reg(0, SymVal::Concrete(ret_val), false);
+                        self.summaries_applied += 1;
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            SummaryKind::HmacSha256OneShot => {
+                // Signature: hmac_sha256(key, key_len, msg, msg_len, out32)
+                if let (
+                    SymVal::Concrete(k_ptr),
+                    SymVal::Concrete(k_len),
+                    SymVal::Concrete(m_ptr),
+                    SymVal::Concrete(m_len),
+                    SymVal::Concrete(out_ptr),
+                ) = (
+                    st.get_reg(0, false),
+                    st.get_reg(1, false),
+                    st.get_reg(2, false),
+                    st.get_reg(3, false),
+                    st.get_reg(4, false),
+                ) {
+                    if k_ptr >= 0x1000
+                        && m_ptr >= 0x1000
+                        && out_ptr >= 0x1000
+                        && k_len <= 1024
+                        && m_len <= 4096
+                    {
+                        let mut input_bytes = Vec::with_capacity(2 + (k_len + m_len) as usize);
+                        let kl_le = (k_len as u16).to_le_bytes();
+                        input_bytes.push(self.to_node(SymVal::Concrete(kl_le[0] as u64), 8)?);
+                        input_bytes.push(self.to_node(SymVal::Concrete(kl_le[1] as u64), 8)?);
+                        for i in 0..k_len {
+                            let bv = st.shadow.read_single_byte(
+                                k_ptr.wrapping_add(i),
+                                &self.image,
+                                &mut self.arena,
+                            )?;
+                            input_bytes.push(self.to_node(bv, 8)?);
+                        }
+                        for i in 0..m_len {
+                            let bv = st.shadow.read_single_byte(
+                                m_ptr.wrapping_add(i),
+                                &self.image,
+                                &mut self.arena,
+                            )?;
+                            input_bytes.push(self.to_node(bv, 8)?);
+                        }
+                        let call_id = self.next_summary_id;
+                        self.next_summary_id += 1;
+                        self.summary_calls.push(SummaryCallStmt {
+                            call_id,
+                            kind_name: kind.c_name().to_string(),
+                            input_bytes,
+                            out_len: 32,
+                        });
+                        for j in 0..32usize {
+                            let out_node = self.arena.intern(
+                                8,
+                                IrOp::SummaryOut {
+                                    call_id,
+                                    byte_idx: j as u16,
+                                },
+                            )?;
+                            st.shadow.write_concrete(
+                                &mut self.arena,
+                                out_ptr.wrapping_add(j as u64),
+                                1,
+                                SymVal::Symbolic(out_node),
+                            )?;
+                        }
+                        st.set_reg(0, SymVal::Concrete(out_ptr), false);
+                        self.summaries_applied += 1;
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            SummaryKind::Crc32OneShot => {
+                // Signature: uint32_t dh_crc32(const uint8_t *in, size_t len)
+                if let (SymVal::Concrete(in_ptr), SymVal::Concrete(len)) =
+                    (st.get_reg(0, false), st.get_reg(1, false))
+                {
+                    if in_ptr >= 0x1000 && len <= 4096 {
+                        let mut input_bytes = Vec::with_capacity(len as usize);
+                        for i in 0..len {
+                            let bv = st.shadow.read_single_byte(
+                                in_ptr.wrapping_add(i),
+                                &self.image,
+                                &mut self.arena,
+                            )?;
+                            input_bytes.push(self.to_node(bv, 8)?);
+                        }
+                        let call_id = self.next_summary_id;
+                        self.next_summary_id += 1;
+                        self.summary_calls.push(SummaryCallStmt {
+                            call_id,
+                            kind_name: kind.c_name().to_string(),
+                            input_bytes,
+                            out_len: 4,
+                        });
+                        let mut acc = SymVal::Concrete(0);
+                        for j in 0..4u16 {
+                            let bn = self.arena.intern(8, IrOp::SummaryOut { call_id, byte_idx: j })?;
+                            let bz = self.eval_un(UnOp::ZExt(32), 32, SymVal::Symbolic(bn), 8)?;
+                            let sh = if j == 0 {
+                                bz
+                            } else {
+                                self.eval_bin(BinOp::Shl, 32, bz, SymVal::Concrete((j as u64) * 8))?
+                            };
+                            acc = self.eval_bin(BinOp::Or, 32, acc, sh)?;
+                        }
+                        let res64 = self.eval_un(UnOp::ZExt(64), 64, acc, 32)?;
+                        st.set_reg(0, res64, false);
+                        self.summaries_applied += 1;
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            SummaryKind::Aes128Block => {
+                // Signature: dh_aes128_encrypt_block(key16, in16, out16)
+                if let (SymVal::Concrete(k_ptr), SymVal::Concrete(in_ptr), SymVal::Concrete(out_ptr)) = (
+                    st.get_reg(0, false),
+                    st.get_reg(1, false),
+                    st.get_reg(2, false),
+                ) {
+                    if k_ptr >= 0x1000 && in_ptr >= 0x1000 && out_ptr >= 0x1000 {
+                        let mut input_bytes = Vec::with_capacity(32);
+                        for i in 0..16u64 {
+                            let bv = st.shadow.read_single_byte(
+                                k_ptr.wrapping_add(i),
+                                &self.image,
+                                &mut self.arena,
+                            )?;
+                            input_bytes.push(self.to_node(bv, 8)?);
+                        }
+                        for i in 0..16u64 {
+                            let bv = st.shadow.read_single_byte(
+                                in_ptr.wrapping_add(i),
+                                &self.image,
+                                &mut self.arena,
+                            )?;
+                            input_bytes.push(self.to_node(bv, 8)?);
+                        }
+                        let call_id = self.next_summary_id;
+                        self.next_summary_id += 1;
+                        self.summary_calls.push(SummaryCallStmt {
+                            call_id,
+                            kind_name: kind.c_name().to_string(),
+                            input_bytes,
+                            out_len: 16,
+                        });
+                        for j in 0..16usize {
                             let out_node = self.arena.intern(
                                 8,
                                 IrOp::SummaryOut {
@@ -753,6 +935,73 @@ impl Specializer {
 
     fn to_node(&mut self, v: SymVal, bits: u8) -> Result<NodeId, IrBudgetExceeded> {
         sym_to_node_raw(&mut self.arena, v, bits)
+    }
+
+    fn extract_byte(&mut self, v: SymVal, byte_idx: u8) -> Result<SymVal, IrBudgetExceeded> {
+        let shift = (byte_idx as u64) * 8;
+        match v {
+            SymVal::Concrete(c) => Ok(SymVal::Concrete((c >> shift) & 0xFF)),
+            SymVal::Symbolic(id) => {
+                let ex = self.arena.intern(
+                    8,
+                    IrOp::Extract {
+                        val: id,
+                        lsb: shift as u8,
+                        width: 8,
+                    },
+                )?;
+                Ok(SymVal::Symbolic(ex))
+            }
+        }
+    }
+
+    fn pack_bytes_u64(&mut self, bytes: &[SymVal]) -> Result<SymVal, IrBudgetExceeded> {
+        let mut acc = SymVal::Concrete(0);
+        for (i, &bv) in bytes.iter().take(8).enumerate() {
+            let z = self.eval_un(UnOp::ZExt(64), 64, bv, 8)?;
+            let sh = if i == 0 {
+                z
+            } else {
+                self.eval_bin(BinOp::Shl, 64, z, SymVal::Concrete((i as u64) * 8))?
+            };
+            acc = self.eval_bin(BinOp::Or, 64, acc, sh)?;
+        }
+        Ok(acc)
+    }
+
+    fn eval_select(
+        &mut self,
+        bits: u8,
+        cond: SymVal,
+        then_v: SymVal,
+        else_v: SymVal,
+    ) -> Result<SymVal, IrBudgetExceeded> {
+        let m = width_mask(bits);
+        match cond {
+            SymVal::Concrete(c) => {
+                let chosen = if c != 0 { then_v } else { else_v };
+                match chosen {
+                    SymVal::Concrete(v) => Ok(SymVal::Concrete(v & m)),
+                    SymVal::Symbolic(_) => self.mask_sym(chosen, bits),
+                }
+            }
+            SymVal::Symbolic(cid) => {
+                if then_v == else_v {
+                    return self.mask_sym(then_v, bits);
+                }
+                let tn = self.to_node(then_v, bits)?;
+                let en = self.to_node(else_v, bits)?;
+                let sel = self.arena.intern(
+                    bits,
+                    IrOp::Select {
+                        cond: cid,
+                        then_val: tn,
+                        else_val: en,
+                    },
+                )?;
+                Ok(SymVal::Symbolic(sel))
+            }
+        }
     }
 
     /// Evaluate binary operation with O(1) eager algebraic & Tier-3 VRF cancellation!
@@ -1505,7 +1754,241 @@ impl Specializer {
                         let hi = self.eval_bin(BinOp::Or, 64, a_hi, b_hi)?;
                         st.vregs[vd as usize] = (lo, hi);
                     }
-                    _ => {}
+                    NeonCryptoOp::Aese | NeonCryptoOp::Aesd => {
+                        let (d_lo, d_hi) = st.vregs[vd as usize];
+                        if let (
+                            SymVal::Concrete(sl),
+                            SymVal::Concrete(sh),
+                            SymVal::Concrete(kl),
+                            SymVal::Concrete(kh),
+                        ) = (d_lo, d_hi, a_lo, a_hi)
+                        {
+                            let mut s = [0u8; 16];
+                            let mut k = [0u8; 16];
+                            s[0..8].copy_from_slice(&sl.to_le_bytes());
+                            s[8..16].copy_from_slice(&sh.to_le_bytes());
+                            k[0..8].copy_from_slice(&kl.to_le_bytes());
+                            k[8..16].copy_from_slice(&kh.to_le_bytes());
+                            let r = if op == NeonCryptoOp::Aese {
+                                arm64_aese(s, k)
+                            } else {
+                                arm64_aesd(s, k)
+                            };
+                            st.vregs[vd as usize] = (
+                                SymVal::Concrete(u64::from_le_bytes(r[0..8].try_into().unwrap())),
+                                SymVal::Concrete(u64::from_le_bytes(r[8..16].try_into().unwrap())),
+                            );
+                        }
+                    }
+                    NeonCryptoOp::Aesmc | NeonCryptoOp::Aesimc => {
+                        if let (SymVal::Concrete(sl), SymVal::Concrete(sh)) = (a_lo, a_hi) {
+                            let mut s = [0u8; 16];
+                            s[0..8].copy_from_slice(&sl.to_le_bytes());
+                            s[8..16].copy_from_slice(&sh.to_le_bytes());
+                            let r = if op == NeonCryptoOp::Aesmc {
+                                arm64_aesmc(s)
+                            } else {
+                                arm64_aesimc(s)
+                            };
+                            st.vregs[vd as usize] = (
+                                SymVal::Concrete(u64::from_le_bytes(r[0..8].try_into().unwrap())),
+                                SymVal::Concrete(u64::from_le_bytes(r[8..16].try_into().unwrap())),
+                            );
+                        }
+                    }
+                }
+                Ok(StepOutcome::Next(next_pc))
+            }
+            Arm64Op::NeonExt {
+                vd,
+                vn,
+                vm,
+                imm4,
+                is_128,
+            } => {
+                let nbytes = if is_128 { 16usize } else { 8usize };
+                let shift = (imm4 as usize).min(nbytes);
+                let mut src = Vec::with_capacity(nbytes * 2);
+                for reg_i in [vn, vm] {
+                    let (lo, hi) = st.vregs[reg_i as usize];
+                    for b in 0..8usize {
+                        let bv = self.extract_byte(lo, b as u8)?;
+                        src.push(bv);
+                    }
+                    if is_128 {
+                        for b in 0..8usize {
+                            let bv = self.extract_byte(hi, b as u8)?;
+                            src.push(bv);
+                        }
+                    }
+                }
+                let lo = self.pack_bytes_u64(&src[shift..shift + 8])?;
+                let hi = if is_128 {
+                    self.pack_bytes_u64(&src[shift + 8..shift + 16])?
+                } else {
+                    SymVal::Concrete(0)
+                };
+                st.vregs[vd as usize] = (lo, hi);
+                Ok(StepOutcome::Next(next_pc))
+            }
+            Arm64Op::NeonTbl {
+                vd,
+                vn,
+                vm,
+                len_regs,
+                is_tbx,
+                is_128,
+            } => {
+                let tbl_len = (len_regs as usize) * 16;
+                let mut tbl_bytes: Vec<SymVal> = Vec::with_capacity(tbl_len);
+                for r in 0..len_regs {
+                    let (lo, hi) = st.vregs[((vn + r) & 31) as usize];
+                    for b in 0..8u8 {
+                        tbl_bytes.push(self.extract_byte(lo, b)?);
+                    }
+                    for b in 0..8u8 {
+                        tbl_bytes.push(self.extract_byte(hi, b)?);
+                    }
+                }
+                let nbytes = if is_128 { 16usize } else { 8usize };
+                let (idx_lo, idx_hi) = st.vregs[vm as usize];
+                let (orig_lo, orig_hi) = st.vregs[vd as usize];
+                let mut out_bytes = Vec::with_capacity(nbytes);
+                for i in 0..nbytes {
+                    let idx_v = if i < 8 {
+                        self.extract_byte(idx_lo, i as u8)?
+                    } else {
+                        self.extract_byte(idx_hi, (i - 8) as u8)?
+                    };
+                    let fallback = if is_tbx {
+                        if i < 8 {
+                            self.extract_byte(orig_lo, i as u8)?
+                        } else {
+                            self.extract_byte(orig_hi, (i - 8) as u8)?
+                        }
+                    } else {
+                        SymVal::Concrete(0)
+                    };
+                    match idx_v {
+                        SymVal::Concrete(c) => {
+                            if (c as usize) < tbl_len {
+                                out_bytes.push(tbl_bytes[c as usize]);
+                            } else {
+                                out_bytes.push(fallback);
+                            }
+                        }
+                        SymVal::Symbolic(_) => {
+                            // Symbolic index over small concrete table -> ITE chain (when <= 16 entries)
+                            let mut acc = fallback;
+                            if tbl_len <= 16 {
+                                for ti in (0..tbl_len).rev() {
+                                    let cond = self.eval_bin(
+                                        BinOp::Eq,
+                                        8,
+                                        idx_v,
+                                        SymVal::Concrete(ti as u64),
+                                    )?;
+                                    acc = self.eval_select(8, cond, tbl_bytes[ti], acc)?;
+                                }
+                            }
+                            out_bytes.push(acc);
+                        }
+                    }
+                }
+                let lo = self.pack_bytes_u64(&out_bytes[0..8])?;
+                let hi = if is_128 {
+                    self.pack_bytes_u64(&out_bytes[8..16])?
+                } else {
+                    SymVal::Concrete(0)
+                };
+                st.vregs[vd as usize] = (lo, hi);
+                Ok(StepOutcome::Next(next_pc))
+            }
+            Arm64Op::NeonRev {
+                vd,
+                vn,
+                rev_bits,
+                elem_bits,
+                is_128,
+            } => {
+                let nbytes = if is_128 { 16usize } else { 8usize };
+                let (v_lo, v_hi) = st.vregs[vn as usize];
+                let mut bytes = Vec::with_capacity(nbytes);
+                for b in 0..8u8 {
+                    bytes.push(self.extract_byte(v_lo, b)?);
+                }
+                if is_128 {
+                    for b in 0..8u8 {
+                        bytes.push(self.extract_byte(v_hi, b)?);
+                    }
+                }
+                let grp = (rev_bits / 8) as usize;
+                let esz = (elem_bits / 8) as usize;
+                let mut out = bytes.clone();
+                if grp >= esz && esz > 0 {
+                    let elems_per_grp = grp / esz;
+                    for g in (0..nbytes).step_by(grp) {
+                        for e in 0..elems_per_grp {
+                            let src_off = g + (elems_per_grp - 1 - e) * esz;
+                            let dst_off = g + e * esz;
+                            for k in 0..esz {
+                                out[dst_off + k] = bytes[src_off + k];
+                            }
+                        }
+                    }
+                }
+                let lo = self.pack_bytes_u64(&out[0..8])?;
+                let hi = if is_128 {
+                    self.pack_bytes_u64(&out[8..16])?
+                } else {
+                    SymVal::Concrete(0)
+                };
+                st.vregs[vd as usize] = (lo, hi);
+                Ok(StepOutcome::Next(next_pc))
+            }
+            Arm64Op::NeonLdSt1 {
+                is_load,
+                vt,
+                rn,
+                count,
+                post_inc,
+                is_128,
+            } => {
+                let base_v = st.get_reg(rn, true);
+                let stride: u64 = if is_128 { 16 } else { 8 };
+                if let SymVal::Concrete(mut addr) = base_v {
+                    for r in 0..count {
+                        let vreg = ((vt + r) & 31) as usize;
+                        if is_load {
+                            let lo = st
+                                .shadow
+                                .read_concrete(addr, 8, &self.image, &mut self.arena)?
+                                .map(|(v, _)| v)
+                                .unwrap_or(SymVal::Concrete(0));
+                            let hi = if is_128 {
+                                st.shadow
+                                    .read_concrete(addr.wrapping_add(8), 8, &self.image, &mut self.arena)?
+                                    .map(|(v, _)| v)
+                                    .unwrap_or(SymVal::Concrete(0))
+                            } else {
+                                SymVal::Concrete(0)
+                            };
+                            st.vregs[vreg] = (lo, hi);
+                        } else {
+                            let (lo, hi) = st.vregs[vreg];
+                            st.shadow.write_concrete(&mut self.arena, addr, 8, lo)?;
+                            if is_128 {
+                                st.shadow.write_concrete(&mut self.arena, addr.wrapping_add(8), 8, hi)?;
+                            }
+                        }
+                        addr = addr.wrapping_add(stride);
+                    }
+                    if post_inc {
+                        let delta = (count as u64) * stride;
+                        let new_base =
+                            self.eval_bin(BinOp::Add, 64, base_v, SymVal::Concrete(delta))?;
+                        st.set_reg(rn, new_base, true);
+                    }
                 }
                 Ok(StepOutcome::Next(next_pc))
             }
@@ -2585,7 +3068,6 @@ impl Specializer {
                 }
                 Ok(StepOutcome::Next(next_pc))
             }
-            _ => Ok(StepOutcome::Next(next_pc)),
         }
     }
 
@@ -3338,10 +3820,8 @@ pub fn eval_ssa_function(
                 let v = eval_node_env(&func.arena, bid, args, &phi_env, mem, &summary_outs, &mut sum_memo);
                 in_bytes.push((v & 0xFF) as u8);
             }
-            let kind = match sc.kind_name.as_str() {
-                "dh_sha256" => SummaryKind::Sha256OneShot,
-                "dh_md5" => SummaryKind::Md5OneShot,
-                _ => continue,
+            let Some(kind) = SummaryKind::from_c_name(&sc.kind_name) else {
+                continue;
             };
             let out_bytes = eval_crypto_summary(kind, &in_bytes);
             for (j, &b) in out_bytes.iter().enumerate() {
@@ -3566,6 +4046,7 @@ pub fn decompile_with_unicorn_verify(
                 return DecompileReport {
                     ok: false,
                     c_code: String::new(),
+                    python_code: String::new(),
                     steps_specialized: 0,
                     loops_widened: 0,
                     pass_stats: PassStats::default(),
@@ -3585,6 +4066,7 @@ pub fn decompile_with_unicorn_verify(
             return DecompileReport {
                 ok: false,
                 c_code: String::new(),
+                python_code: String::new(),
                 steps_specialized: steps,
                 loops_widened: func.loops.len(),
                 pass_stats: PassStats::default(),
@@ -3800,12 +4282,14 @@ pub fn decompile_with_unicorn_verify(
     };
 
     let c_code = func.emit_c();
+    let python_code = func.emit_python();
     let ir_ram_bytes = func.arena.approx_ram_bytes();
     let loops_widened = func.loops.len();
 
     DecompileReport {
         ok: true,
         c_code,
+        python_code,
         steps_specialized: steps,
         loops_widened,
         pass_stats,

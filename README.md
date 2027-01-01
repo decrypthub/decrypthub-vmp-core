@@ -21,9 +21,9 @@
 
 `decrypthub-vmp-core` is the platform-agnostic, single-source-of-truth Python engine powering PC-side ARM64 VMP and OLLVM reverse engineering across the DecryptHub ecosystem — shared by both [AndroidDecryptHub (ADH)](https://github.com/decrypthub/AndroidDecryptHub) and [IOSDecryptHub (IDH)](https://github.com/decrypthub/IOSDecryptHub), and usable standalone as a Python library, an offline stdio MCP server (`decrypthub-vmp-mcp`), or via the `dh-vmp` self-heal diagnostics CLI.
 
-In **`v0.6.0`**, `decrypthub-vmp-core` ships as a unified Python + Rust reverse-engineering repository:
-- **Python Platform, Patch Packs & Self-Heal Layer (`src/decrypthub_vmp_core/`)**: Zero-mandatory-native-build core with modular `os/android`, `os/ios`, and `VirtualFS` emulation, `.dhbox` v2 offline blackbox bundles, `LiveBridge v2`, persistent `SessionManager`, hot-reload user patch overlay (`~/.decrypthub/vmp-patches/`), AST-sandboxed community patch packs (`dh-vmp patch`), and `dh-vmp` CLI.
-- **In-Repo Rust Accelerator, Optional Dynarmic JIT Bridge & Buffer Decompiler (`native/` + `src/dh_vmp_native/`)**: Zero-external-Cargo-dependency Rust + Unicorn 2 C-ABI engine (plus runtime-loadable optional `dh_dynarmic` ARM64 JIT plugin via `LoadLibraryExW`/`dlopen`) with low-frequency hybrid syscall/stub callbacks (100–1600+ MIPS), `< 0.1 ms` 4 KiB COW checkpoints, cooperative multi-threading + ARM64 signals, compact `DHDB`, parallel diff stages, automated White-Box AES-128 & SM4-128 DFA, and `xdec`-inspired native ARM64/ARM64e SSA decompilation (with buffer-driven `in[]`/`out[]` signature recovery, stripped SHA-256/MD5/libc summaries, NEON SIMD lifting, stack-protector folding, iOS PAC support, and 20-vector byte-exact verification). Bundled into platform-tagged wheels (`win_amd64`, `manylinux_x86_64`, `manylinux_aarch64`, `macos_arm64`, `macos_x86_64`) and falls back transparently to pure Python when absent.
+In **`v0.7.0`**, `decrypthub-vmp-core` ships as a unified Python + Rust reverse-engineering repository:
+- **Python Platform, Standard JNI Library, Patch Packs & Self-Heal Layer (`src/decrypthub_vmp_core/`)**: Zero-mandatory-native-build core with modular `os/android` (including built-in offline Java/Android JNI stdlib: `MessageDigest`/`Mac`/`Cipher`/`Base64`/`CRC32`/`Context`/`PackageManager`/`Build`), `os/ios`, and `VirtualFS` emulation, one-shot Live-RPC auto-recorded `.dhbox` v2 offline blackbox bundles (`export_dhbox_dir`), `LiveBridge v2`, persistent `SessionManager`, hot-reload user patch overlay (`~/.decrypthub/vmp-patches/`), AST-sandboxed community patch packs (`dh-vmp patch`), and `dh-vmp` CLI.
+- **In-Repo Rust Accelerator, Prebuilt Dynarmic JIT Plugin & Buffer-to-Python Decompiler (`native/` + `src/dh_vmp_native/`)**: Zero-external-Cargo-dependency Rust + Unicorn 2 C-ABI engine (plus prebuilt 4-platform runtime-loadable `dh_dynarmic` ARM64 JIT plugin via `dh-vmp install-dynarmic`) with low-frequency hybrid syscall/stub callbacks (100–1600+ MIPS), `< 0.1 ms` 4 KiB COW checkpoints, cooperative multi-threading + ARM64 signals, compact `DHDB`, parallel diff stages, automated White-Box AES-128 & SM4-128 DFA, and `xdec`-inspired native ARM64/ARM64e SSA decompilation (with buffer-driven `in[]`/`out[]` signature recovery, stripped SHA-256/MD5/SM3/Base64/HMAC/CRC32/AES/libc summaries, exhaustive NEON/Crypto SIMD lifting, stack-protector folding, iOS PAC support, standalone executable **Python 3 codegen** `pythonCode`, and 20-vector byte-exact verification). Bundled into platform-tagged wheels (`win_amd64`, `manylinux_x86_64`, `manylinux_aarch64`, `macos_arm64`, `macos_x86_64`) and falls back transparently to pure Python when absent.
 
 ## Why `decrypthub-vmp-core`
 
@@ -45,7 +45,7 @@ flowchart LR
         PY["Python SDK"]
     end
 
-    subgraph Core["decrypthub_vmp_core (0.6.0)"]
+    subgraph Core["decrypthub_vmp_core (0.7.0)"]
         direction TB
         S1["Stage 1 · Static Triage\nbinary_loader · binary_vmp · aes_scanner"]
         S2["Stage 2 · Hybrid Emulation & Modular OS\nemu_workbench · SessionManager · dhbox (.dhbox v2)\nos/vfs · os/android/* · os/ios/* · stage_profiler · cff_deflatten"]
