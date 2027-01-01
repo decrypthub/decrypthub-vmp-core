@@ -6,6 +6,35 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.5.0] — 2027-01-01
+
+### Added
+- **Zero-QEMU-recompile Rust + Unicorn 2 native accelerator bridge (`native_bridge.py` + optional `dh_vmp_native`)**:
+  - Dynamically binds the already-installed Python `unicorn` shared library at runtime (zero build-time QEMU/C++ rebuilds across Python 3.10–3.14), auto-detecting `dh_vmp_native` and falling back transparently to pure-Python Unicorn when absent.
+  - Supports runtime low-frequency **Syscall (`SVC #0` / `SVC #0x80`) & Stub (`UC_HOOK_CODE[stub_lo, stub_hi]`) callbacks** for zero-fallback hybrid execution at **100–1600+ MIPS** with zero overhead outside stub pages.
+  - Exposes uncapped 4 KiB **COW sparse checkpoints (`< 0.1 ms`)**, cooperative multi-threading (`SYS_FUTEX`/`SYS_SCHED_YIELD`, per-thread `TPIDR_EL0`) + Linux AArch64 signal frames (`SIGSEGV`/`SIGILL`/`SIGTRAP` + `rt_sigreturn`), compact Delta+ZigZag+Varint **`DHDB`** + direct `adh-tracedb/v6-compat` export, and multi-core parallel differential stage segmentation (`vmp_probe_crypto(parallel_diff=True)`).
+- **Automated White-Box AES-128 & SM4-128 DFA key recovery (`native_bridge.py`, `mcp_tools.py`)**:
+  - Added `vmp_probe_crypto(run_dfa=True, dfa_alg="aes128"|"sm4", dfa_fault_pc=..., dfa_state_offset=..., dfa_max_trials=...)` delegating to parallel COW fault injection (covering both memory-write and `-O2` register-state targets) with noise-tolerant Piret-Quisquater AES-128 and GB/T 32907-2016 4-round SM4 peel-back master key recovery.
+- **Native Rust ARM64 SSA Decompiler (`vmp_analyze_trace(mode="decompile_native")`)**:
+  - Integrates the `xdec`-inspired native Rust ARM64 decompiler pipeline: TraceDB/JSONL-guided context-sensitive `Specializer` (with path-sensitive fork-and-merge and `BL` inlining), symbolic Loop Widening, Linear + Affine/Polynomial SiMBA & Hensel bijection cancellation, structured C emission, and **20-vector Bit-Exact Unicorn self-verification** (verified end-to-end against real NDK-compiled stripped Tier 1/2/3 VMP binaries).
+- **Modular Python OS emulation layer (`os/vfs.py`, `os/android/*`, `os/ios/*`) & `.dhbox` v2 offline blackbox (`dhbox.py`)**:
+  - Added `VirtualFS` (mounted directories, static/dynamic/stream files, clean `/proc/self/{maps,status,cmdline,stat}`, `/proc/cpuinfo`, `/system/build.prop`, seeded `/dev/urandom`, full POSIX virtual FD table).
+  - Added `os/android/` (`LinuxSyscallDispatcher` covering 60+ ARM64 syscalls, `AndroidSystemProperties`, `AndroidSysrootLinker` + `setup_bionic_tls` for recursive `DT_NEEDED` sysroot loading & Bionic `TPIDR_EL0` slots, extended `JNIEnv` `Call*MethodV/A` + exception/frame slots, and streaming OpenSSL/BoringSSL/zlib/`FILE*`/`dl_iterate_phdr` hooks).
+  - Added `os/ios/` (`DarwinSyscallDispatcher` for BSD syscalls & Mach traps, `ObjcRuntime` with `NSString`/`NSData`/`NSArray`/`NSDictionary`/`NSNumber`/`NSBundle`/`UIDevice`/`NSUUID`/`NSProcessInfo`/`NSUserDefaults`, and `IOSFrameworks` with streaming `CCCryptorCreate/Update/Final/Release`, Keychain, `MGCopyAnswer`, CoreFoundation, and `sysctl`/`sysctlbyname`).
+  - Added `.dhbox` v2 (`DhBox.create_v2`, `DhBox.from_workbench`, `DhBox.load`, `apply_to_workbench`, `export_blackbox_harness` with optional local HTTP demo server), 100% backward compatible with `EmuBundle` v1.
+- **`LiveBridge v2`, loader upgrades, persistent `SessionManager`, and lazy code paging**:
+  - Extended `LiveBridge` with backward-compatible optional callbacks: `read_mem_batch`, `list_maps`, `rpc_call`, and `pull_module` (while preserving all 9 `VMP_TOOL_NAMES` and strict Android/iOS schema isolation).
+  - Upgraded `binary_loader.py` with Mach-O `LC_DYLD_EXPORTS_TRIE` prefix-trie symbol parsing, `LC_ENCRYPTION_INFO` / `LC_ENCRYPTION_INFO_64` detection (`LoadedImage.encrypted`), and ELF `DT_RELA` + ARM64 TLS relocations (`R_AARCH64_TLS_TPREL64`/`TLSDESC`/`DTPMOD64`/`DTPREL64`).
+  - Added LRU `SessionManager` (`DEFAULT_SESSION_MANAGER`) with cross-call `session_id`, `save_checkpoint_id`, `resume_checkpoint_id`, and `close_session` on `vmp_emu_run`, plus `UC_HOOK_MEM_FETCH_UNMAPPED` lazy code paging alongside data paging.
+- **User-side AI Agent self-heal workflow & `dh-vmp` CLI (`patch_overlay.py`, `self_heal.py`, `pkg_updater.py`, `cli.py`)**:
+  - Added crash-isolated, mtime-based hot-reload user patch overlay at `~/.decrypthub/vmp-patches/` (`register_syscall`, `register_stub`, `register_jni_mock`, `register_objc_mock`, `register_vfs_file`, `register_vmp_rule`) with zero MCP server restart required.
+  - Added PEP 610 `direct_url.json` `editable` install detection (`is_package_editable`, `should_allow_auto_upgrade`) to protect developer checkouts from automatic PyPI overwrite.
+  - Added structured actionable error diagnostics (`build_actionable_error`, `collect_runtime_diagnostics`, `vmp_emu_run(include_diagnostics=True)`) and the `dh-vmp` console CLI (`dh-vmp info`, `dh-vmp patches list|init-template|validate`, `dh-vmp dev-clone`, and strictly sanitized `dh-vmp report-issue` that automatically redacts secrets/paths and refuses binary/dump attachments).
+- **Bilingual 1:1 documentation expansion (`docs/en/` <-> `docs/zh-CN/`)**:
+  - Added mirrored guides for the native accelerator + `.dhbox` v2 workflow and the user-side AI Agent self-heal workflow, plus updated `LiveBridge v2` host wire specs (ADH `mode="snapshot"` / `read_batch` and IDH `native_call` / `oop_memory_read_batch` / `MH_DYLIB_IN_CACHE` repacking), MCP reference, and Python API reference.
+
+---
+
 ## [0.4.0] — 2026-12-30
 
 ### Added
@@ -94,6 +123,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Initial standalone extraction of the 18-module `decrypthub_vmp_core` package shared by AndroidDecryptHub (ADH) and IOSDecryptHub (IDH).
 - Unified ELF64/Mach-O 64 ARM64 loader, `x30` dispatcher analyzer, SQLite index cache, Unicorn ARM64 workbench (`UC_CPU_ARM64_MAX`), 232-slot `JNIEnv` mixin, POSIX/Bionic/Darwin `svc #0`/`svc #0x80` stubs, transient AES-128/256 capture prior to `free`/`memset`, `adh-tracedb/v6-compat` TraceDB exporter/merger, DAG-safe SSA lifter, Oracle parity verifier, 9 shared `vmp_*` MCP tools with platform schema isolation, and standalone `decrypthub-vmp-mcp` stdio server.
 
+[0.5.0]: https://github.com/decrypthub/decrypthub-vmp-core/releases/tag/v0.5.0
 [0.4.0]: https://github.com/decrypthub/decrypthub-vmp-core/releases/tag/v0.4.0
 [0.3.0]: https://github.com/decrypthub/decrypthub-vmp-core/releases/tag/v0.3.0
 [0.2.0]: https://github.com/decrypthub/decrypthub-vmp-core/releases/tag/v0.2.0

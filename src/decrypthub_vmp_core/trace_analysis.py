@@ -540,6 +540,7 @@ def profile_vm_architecture(
     image_base: int | str = 0,
     max_handlers: int = 64,
     max_rows: int = 2_000_000,
+    max_dispatch_events: int = 65536,
 ) -> dict[str, Any]:
     """xdec-inspired automated VMP skeleton profiler.
 
@@ -572,6 +573,8 @@ def profile_vm_architecture(
     pending_sparse_ret: tuple[dict[str, Any], str, str] | None = None
     recent_texts: list[str] = []
 
+    event_cap = max(256, int(max_dispatch_events))
+
     def _add_disp(tmap: dict[str, dict[str, Any]], src: str, insn: str, kind: str, seq_v: int, dst: str) -> dict[str, Any]:
         d = tmap.get(src)
         if d is None:
@@ -580,7 +583,7 @@ def profile_vm_architecture(
         d["hits"] += 1
         if len(d["targets"]) < 4096 or dst in d["targets"]:
             d["targets"][dst] = d["targets"].get(dst, 0) + 1
-        if len(d["seqs"]) < 4096:
+        if len(d["seqs"]) < event_cap:
             d["seqs"].append((seq_v, dst))
         return d
 
@@ -599,7 +602,7 @@ def profile_vm_architecture(
         if regs_parsed is None and vpc_addr_i is None and vpc_bytes is None:
             return
         bucket = disp_events_by_pc.setdefault(src, [])
-        if len(bucket) < 4096:
+        if len(bucket) < event_cap:
             d_ord = int(row_obj["dispatchIndex"]) if isinstance(row_obj.get("dispatchIndex"), int) else total_rows
             bucket.append((d_ord, int(row_obj.get("seq", total_rows)), dst, regs_parsed, vpc_addr_i, vpc_bytes, vpc_pre))
 
@@ -787,9 +790,9 @@ def profile_vm_architecture(
                 "uniqueTargets": len(merged_targets),
                 "likelyVmpDispatcher": True,
                 "_targets": merged_targets,
-                "_seqs": merged_seqs[:4096],
+                "_seqs": merged_seqs[:event_cap],
             }
-            primary_events_with_seq = merged_raw_events[:4096]
+            primary_events_with_seq = merged_raw_events[:event_cap]
         else:
             primary_events_with_seq = disp_events_by_pc.get(primary["pc"]) or []
     else:

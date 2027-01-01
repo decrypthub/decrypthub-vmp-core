@@ -26,6 +26,18 @@ def _s32(v: int) -> int:
 class JniEnvMixin:
     """Configurable 232-slot ARM64 `JNINativeInterface` stub table with boundary recording support."""
 
+    def mock_java_method(
+        self,
+        cls: str,
+        method: str,
+        sig: str | None = None,
+        handler: Any = None,
+    ) -> None:
+        """Register a declarative Java class/method mock (callable `(wb, target_h, raw_args)` or constant)."""
+        if not hasattr(self, "_jni_typed_mocks"):
+            self._jni_typed_mocks: dict[tuple[str, str, str | None], Any] = {}
+        self._jni_typed_mocks[(str(cls), str(method), str(sig) if sig else None)] = handler
+
     def jni_register_object(self, value: Any) -> int:
         handle = self._jni_next_handle
         self._jni_next_handle += 8
@@ -436,6 +448,11 @@ class JniEnvMixin:
         _reg_jni(222, "GetPrimitiveArrayCritical", j_get_primitive_array_critical)
         _reg_jni(223, "ReleasePrimitiveArrayCritical", j_release_primitive_array_critical)
         _reg_jni(228, "ExceptionCheck", j_exception_check)
+
+        # Install extended JNI slots (Call*MethodV/A, NewObject*, IntArray*, Exceptions, LocalFrames, Live RPC fallback)
+        from .os.android.jni_ext import install_extended_jni_slots
+
+        install_extended_jni_slots(self, vtable_ptr, _reg_jni)
 
         self._jni_env_ptr = env_ptr
         return env_ptr

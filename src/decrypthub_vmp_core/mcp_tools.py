@@ -17,12 +17,23 @@ from typing import Any, Callable
 from .binary_vmp import analyze_binary_vmp, inspect_binary_vmp
 from .cff_deflatten import deflatten_cff_function
 from .emu_bundle import snapshot_bundle_via_reader
-from .emu_workbench import Arm64EmuWorkbench
+from .emu_stubs import _STACK_BASE, _STACK_SIZE
+from .emu_workbench import DEFAULT_SESSION_MANAGER, Arm64EmuWorkbench, SessionManager
+from .native_bridge import (
+    get_native_status,
+    run_native_decompile_from_tracedb,
+    run_native_dfa_from_workbench,
+    run_native_heatmap_from_workbench,
+    run_native_l0_from_workbench,
+    run_native_parallel_diff_from_workbench,
+)
 from .oracle_verifier import (
     generate_test_vectors,
     load_python_candidate,
     verify_oracle_parity,
 )
+from .os.android.linker import AndroidSysrootLinker
+from .self_heal import collect_runtime_diagnostics
 from .stage_profiler import detect_modified_crypto_tables, probe_pipeline_stages
 from .trace_analysis import (
     analyze_vmp_rows,
@@ -42,6 +53,10 @@ class LiveBridge:
     platform: str = "generic"
     read_mem: Callable[[int, int], bytes | None] | None = None
     live_oracle: Callable[[bytes, int, int, str], bytes] | None = None
+    read_mem_batch: Callable[[list[tuple[int, int]]], list[bytes | None]] | None = None
+    list_maps: Callable[[], list[dict[str, Any]]] | None = None
+    rpc_call: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+    pull_module: Callable[[str], bytes | None] | None = None
 
 
 VMP_TOOL_NAMES: tuple[str, ...] = (
@@ -267,6 +282,18 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
                     "trace_out": {"type": "string", "description": "Optional local JSONL path to write recorded trace"},
                     "export_tracedb_dir": {"type": "string", "description": "Optional directory to directly export an xdec-compatible TraceDB (trace.row, flow.row, callgraph.row, manifest.json)"},
                     "lazy_live_fetch": {"type": "boolean", "description": "Fetch unmapped 4KB pages from connected live device on demand (default false)"},
+                    "max_lazy_pages": {"type": "integer", "minimum": 0, "maximum": 65536, "description": "Max demand-paged 4KB data/code pages fetched via Lazy Live-Fetch (default 2048)"},
+                    "session_id": {"type": "string", "description": "Persistent cross-call workbench session ID (cached via SessionManager LRU so images/init state survive across MCP calls)"},
+                    "save_checkpoint_id": {"type": "string", "description": "Save a named COW sparse checkpoint of live session state after this run (requires session_id)"},
+                    "resume_checkpoint_id": {"type": "string", "description": "Restore a previously saved named COW checkpoint before executing this run (requires session_id)"},
+                    "close_session": {"type": "boolean", "description": "Close and evict `session_id` after completing this call (default false)"},
+                    "use_native": {"type": "boolean", "description": "Prefer optional Rust `dh_vmp_native` backend when installed (default true, transparently falls back to Python Unicorn)"},
+                    "include_diagnostics": {"type": "boolean", "description": "Include runtime environment, native backend, and user patch overlay diagnostics in response (default false)"},
+                    "sysroot_dir": {"type": "string", "description": "Optional Android sysroot directory for automatic recursive DT_NEEDED library loading"},
+                    "android_api_level": {"type": "integer", "minimum": 21, "maximum": 40, "description": "Android API level for ~/.decrypthub/sysroot/android-api-<N>/ lookup (default 34)"},
+                    "system_properties": {"type": "object", "description": "Optional Android system property overrides for __system_property_get/find/read"},
+                    "vfs_mounts": {"type": "object", "description": "Optional map of guest path -> host directory or static text content mounted in VirtualFS"},
+                    "objc_mocks": {"type": "object", "description": "Optional map of 'Class.selector' -> constant mock value for iOS ObjcRuntime"},
                     **emu_run_platform_properties,
                     "jni_callbacks": {"type": "object", "description": "Optional map of 'Class.method' / 'Class.field' / 'method' -> constant string/int/bytes return values for JNIEnv stub"},
                     "external_stubs": {
@@ -364,9 +391,21 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["binary", "symbol", "args_a", "args_b"],
+                "required": ["symbol", "args_a", "args_b"],
                 "properties": {
                     "binary": {"type": "string"},
+                    "bundle": {"type": "string", "description": "Optional emu_bundle/ or .dhbox directory"},
+                    "extra_binaries": {
+                        "type": "array",
+                        "maxItems": 8,
+                        "items": {"type": "string"},
+                        "description": "Optional companion .so/.dylib paths mounted alongside the primary binary",
+                    },
+                    "run_init_arrays": {"type": "boolean", "description": "Execute .init_array / __mod_init_func constructors before diffing (default false)"},
+                    "run_jni_onload": {"type": "boolean", "description": "Invoke JNI_OnLoad before diffing (default false)"},
+                    "jni_callbacks": {"type": "object", "description": "Optional JNI callback mocks"},
+                    "external_stubs": {"type": "object", "description": "Optional external symbol stub overrides"},
+                    "tracer_pid": {"type": "integer", "minimum": 0, "description": "Simulated /proc/self/status TracerPid (default 0)"},
                     "symbol": {"type": ["string", "integer"]},
                     "args_a": {"type": "array", "maxItems": 16},
                     "args_b": {"type": "array", "maxItems": 16},
@@ -387,19 +426,29 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
                 "mode='lift' (trace-to-SSA expression lifter with constant folding and linear-MBA algebraic simplification), "
                 "mode='export_tracedb' (export xdec-compatible trace.row/flow.row/callgraph.row/manifest.json + IDA/Ghidra XREF scripts), "
                 "mode='merge_tracedb' (merge multiple TraceDB directories for multi-run coverage union + differentialEdges + IDA/Ghidra scripts), "
+                "mode='decompile_native' (Rust `NativeDecompiler`: TraceDB -> Specializer + Loop Widening + Linear/Affine/Polynomial SiMBA + 20-vector Bit-Exact Verification -> structured C), "
                 "mode='slice' (memory+SIMD+flag backward taint slicing), and mode='diff' (dual-trace PC/data divergence)."
             ),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["path"],
                 "properties": {
-                    "path": {"type": "string"},
-                    "mode": {"type": "string", "enum": ["vmp", "profile", "lift", "export_tracedb", "merge_tracedb", "slice", "diff"]},
+                    "path": {"type": "string", "description": "Path to JSONL trace or TraceDB directory (optional for mode='decompile_native' when `binary` + `symbol`/`entry_va` are provided)"},
+                    "mode": {"type": "string", "enum": ["vmp", "profile", "lift", "export_tracedb", "merge_tracedb", "decompile_native", "slice", "diff"]},
                     "other_path": {"type": "string"},
                     "other_paths": {"type": "array", "items": {"type": "string"}, "description": "Additional TraceDB directories to merge with `path` when mode='merge_tracedb'"},
-                    "binary": {"type": "string", "description": "Optional local ELF/Mach-O binary for handler disassembly in mode='profile'"},
-                    "image_base": {"type": ["string", "integer"], "description": "Optional runtime image base slide for mode='profile'"},
+                    "binary": {"type": "string", "description": "Optional local ELF/Mach-O binary for handler disassembly in mode='profile' or direct/trace-guided decompilation in mode='decompile_native'"},
+                    "symbol": {"type": ["string", "integer"], "description": "Optional export symbol name or VA for direct live stripped-binary decompilation in mode='decompile_native'"},
+                    "image_base": {"type": ["string", "integer"], "description": "Optional runtime image base slide for mode='profile' or base VA for mode='decompile_native'"},
+                    "entry_va": {"type": ["string", "integer"], "description": "Optional entry PC (hex VA, int, or symbol name) for mode='decompile_native'"},
+                    "code_bytes_hex": {"type": "string", "description": "Optional raw ARM64 machine code hex bytes for mode='decompile_native' when not loading from `binary`"},
+                    "sample_args": {"type": "array", "maxItems": 8, "items": {"type": ["integer", "string"]}, "description": "Optional sample concrete x0..x7 arguments for live stripped-binary decompilation in mode='decompile_native'"},
+                    "name": {"type": "string", "description": "Optional emitted C function name for mode='decompile_native'"},
+                    "max_steps": {"type": "integer", "minimum": 1000, "maximum": 5000000, "description": "Max specializer execution steps for mode='decompile_native' (default 500000)"},
+                    "max_nodes": {"type": "integer", "minimum": 1000, "maximum": 5000000, "description": "Max SSA IR nodes for mode='decompile_native' (default 500000)"},
+                    "verify_vectors": {"type": "integer", "minimum": 0, "maximum": 200, "description": "Number of concrete Unicorn bit-exact verification vectors for mode='decompile_native' (default 20)"},
+                    "param_count": {"type": "integer", "minimum": 1, "maximum": 8, "description": "Function parameter count for mode='decompile_native' (default 4)"},
+                    "run_init_arrays": {"type": "boolean", "description": "Execute .init_array / __mod_init_func constructors before live decompilation so decrypted VMP bytecode/LUTs are visible in memory (default false)"},
                     "max_handlers": {"type": "integer", "minimum": 1, "maximum": 256, "description": "Max handlers in mode='profile' ISA table (default 64)"},
                     "max_pseudo_lines": {"type": "integer", "minimum": 16, "maximum": 2000, "description": "Max lines returned for virtualPseudoC in mode='profile' (default 160)"},
                     "out_dir": {"type": "string", "description": "Output directory for mode='export_tracedb'"},
@@ -445,6 +494,13 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
                     "start_after_seq": {"type": "integer", "minimum": 0, "maximum": 500000000, "description": "Bare-metal fast-forward N instructions before enabling stage memory-write hooks (default 0)"},
                     "max_insns": {"type": "integer", "minimum": 1, "maximum": 500000000, "description": "Per-run instruction budget for probing/stages (default 3000000)"},
                     "arg_template": {"type": "array", "maxItems": 16, "description": "Optional custom call ABI template using placeholders '$payload_ptr','$payload_len','$ts','$nonce','$device_id','$out_ptr' or normal typed args"},
+                    "run_dfa": {"type": "boolean", "description": "Run Rust native parallel COW automated White-Box AES-128 or SM4-128 DFA master key recovery (default false)"},
+                    "dfa_alg": {"type": "string", "enum": ["aes128", "sm4"], "description": "White-Box DFA cipher algorithm when run_dfa=true: 'aes128' (default) or 'sm4'"},
+                    "dfa_fault_pc": {"type": ["string", "integer"], "description": "Optional target PC (file VA, runtime VA, or symbol) filter for DFA fault injection"},
+                    "dfa_round_hook_pc": {"type": ["string", "integer"], "description": "Optional SM4/WB round-state write or hook PC (file VA, runtime VA, or symbol) for DFA fault injection"},
+                    "dfa_state_offset": {"type": "integer", "description": "Optional byte offset of the 16-byte ciphertext inside the output/context buffer (or negative SP offset for stack state window) during DFA"},
+                    "dfa_max_trials": {"type": "integer", "minimum": 16, "maximum": 4096, "description": "Maximum parallel COW fault injection trials for White-Box DFA (default 256)"},
+                    "parallel_diff": {"type": "boolean", "description": "Use Rust native multi-core parallel COW differential stage locator (`diff_stages_parallel`) instead of single-threaded Python stage probing (default false)"},
                 },
             },
             "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
@@ -459,9 +515,21 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["binary", "symbol", "candidate_script", "candidate_func"],
+                "required": ["symbol", "candidate_script", "candidate_func"],
                 "properties": {
                     "binary": {"type": "string", "description": "Local ELF/Mach-O target binary"},
+                    "bundle": {"type": "string", "description": "Optional emu_bundle/ or .dhbox directory"},
+                    "extra_binaries": {
+                        "type": "array",
+                        "maxItems": 8,
+                        "items": {"type": "string"},
+                        "description": "Optional companion .so/.dylib paths mounted alongside the primary binary",
+                    },
+                    "run_init_arrays": {"type": "boolean", "description": "Execute .init_array / __mod_init_func constructors before oracle runs (default false)"},
+                    "run_jni_onload": {"type": "boolean", "description": "Invoke JNI_OnLoad before oracle runs (default false)"},
+                    "jni_callbacks": {"type": "object", "description": "Optional JNI callback mocks"},
+                    "external_stubs": {"type": "object", "description": "Optional external symbol stub overrides"},
+                    "tracer_pid": {"type": "integer", "minimum": 0, "description": "Simulated /proc/self/status TracerPid (default 0)"},
                     "symbol": {"type": ["string", "integer"], "description": "Target sign function symbol/VA (defaults to 6-arg ABI or custom arg_template)"},
                     "candidate_script": {"type": "string", "description": "Path to candidate Python re-implementation .py file"},
                     "candidate_func": {"type": "string", "description": "Callable name in candidate_script with signature (payload: bytes, ts: int, nonce: int, device_id: str) -> bytes|hex"},
@@ -546,7 +614,7 @@ def _standard_sign_call(
     return [p_ptr, len(payload), ts, nonce, d_ptr, o_ptr], (lambda w: bytes(w.uc.mem_read(o_ptr, out_size)))
 
 
-def _templated_sign_call(
+def _templated_sign_call_detailed(
     wb: Arm64EmuWorkbench,
     template: list[Any] | None,
     payload: bytes,
@@ -554,9 +622,20 @@ def _templated_sign_call(
     nonce: int,
     device_id: str,
     out_size: int,
-) -> tuple[list[int], Callable[[Arm64EmuWorkbench], bytes]]:
+    *,
+    inplace_out_offset: int | None = None,
+) -> tuple[list[int], Callable[[Arm64EmuWorkbench], bytes], int | None, int | None, int | None]:
     if not template:
-        return _standard_sign_call(wb, payload, ts, nonce, device_id, out_size)
+        p_ptr = wb.alloc_bytes(payload)
+        d_ptr = wb.alloc_cstr(device_id)
+        o_ptr = wb.alloc_bytes(b"\x00" * out_size)
+        return (
+            [p_ptr, len(payload), ts, nonce, d_ptr, o_ptr],
+            (lambda w, p=o_ptr, s=out_size: bytes(w.uc.mem_read(p, s))),
+            p_ptr,
+            d_ptr,
+            o_ptr,
+        )
     p_ptr: int | None = None
     d_ptr: int | None = None
     o_ptr: int | None = None
@@ -585,11 +664,97 @@ def _templated_sign_call(
             resolved_spec.append(item)
     vals, outbufs = _materialize_args(wb, resolved_spec)
     if o_ptr is not None:
-        return vals, (lambda w, p=o_ptr, s=out_size: bytes(w.uc.mem_read(p, s)))
+        return vals, (lambda w, p=o_ptr, s=out_size: bytes(w.uc.mem_read(p, s))), p_ptr, d_ptr, o_ptr
     if outbufs:
         _, ptr_b, sz_b = outbufs[-1]
-        return vals, (lambda w, p=ptr_b, s=sz_b: bytes(w.uc.mem_read(p, s)))
-    return vals, (lambda _w: b"")
+        return vals, (lambda w, p=ptr_b, s=sz_b: bytes(w.uc.mem_read(p, s))), p_ptr, d_ptr, ptr_b
+    if p_ptr is not None and inplace_out_offset is not None and inplace_out_offset >= 0:
+        ip_ptr = p_ptr + int(inplace_out_offset)
+        return vals, (lambda w, p=ip_ptr, s=out_size: bytes(w.uc.mem_read(p, s))), p_ptr, d_ptr, None
+    return vals, (lambda _w: b""), p_ptr, d_ptr, None
+
+
+def _templated_sign_call(
+    wb: Arm64EmuWorkbench,
+    template: list[Any] | None,
+    payload: bytes,
+    ts: int,
+    nonce: int,
+    device_id: str,
+    out_size: int,
+    *,
+    inplace_out_offset: int | None = None,
+) -> tuple[list[int], Callable[[Arm64EmuWorkbench], bytes]]:
+    vals, reader, _p, _d, _o = _templated_sign_call_detailed(
+        wb,
+        template,
+        payload,
+        ts,
+        nonce,
+        device_id,
+        out_size,
+        inplace_out_offset=inplace_out_offset,
+    )
+    return vals, reader
+
+
+def _configure_workbench_env(
+    wb: Arm64EmuWorkbench,
+    args: dict[str, Any],
+    *,
+    bridge: LiveBridge | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None, dict[str, Any] | None]:
+    """Apply shared bundle/extra_binaries/sysroot/properties/VFS/JNI/ObjC/stubs/init configuration."""
+    binary = args.get("binary")
+    bundle = args.get("bundle")
+    if bundle:
+        # Support both v1 EmuBundle and v2 .dhbox transparently
+        from .dhbox import DhBox
+        b_path = Path(bundle).expanduser().resolve()
+        if (b_path / "env.json").is_file():
+            DhBox.load(b_path).apply_to_workbench(wb, binary_override=binary)
+        else:
+            wb.load_snapshot_bundle(b_path, binary_override=binary)
+    extra_bins_info: list[dict[str, Any]] = []
+    for ex_path in args.get("extra_binaries") or []:
+        extra_bins_info.append(wb.load_extra_image(ex_path))
+    if args.get("sysroot_dir") or args.get("android_api_level"):
+        linker = AndroidSysrootLinker(
+            api_level=int(args.get("android_api_level", 34)),
+            sysroot_dir=args.get("sysroot_dir"),
+            pull_module=bridge.pull_module if bridge is not None else None,
+        )
+        sr_info = linker.load_needed_recursive(wb)
+        extra_bins_info.extend(sr_info.get("loaded") or ())
+    if isinstance(args.get("system_properties"), dict):
+        wb.android_properties.update(args["system_properties"])
+    if isinstance(args.get("vfs_mounts"), dict):
+        for gpath, val in args["vfs_mounts"].items():
+            if isinstance(val, str) and Path(val).expanduser().is_dir():
+                wb.vfs.mount_dir(str(gpath), val)
+            else:
+                wb.vfs.mount_file(str(gpath), str(val))
+    if isinstance(args.get("objc_mocks"), dict):
+        for k, v in args["objc_mocks"].items():
+            cls_n, _, sel_n = str(k).partition(".")
+            if sel_n:
+                wb.objc.mock_selector(cls_n, sel_n, v)
+    if args.get("jni_callbacks"):
+        wb.setup_jni_env(args["jni_callbacks"])
+    if isinstance(args.get("external_stubs"), dict):
+        for sname, sspec in args["external_stubs"].items():
+            if isinstance(sspec, dict):
+                wb.register_external_stub(str(sname), sspec)
+    patch = args.get("patch_hex")
+    if isinstance(patch, dict) and patch.get("target") is not None and patch.get("hex"):
+        wb.patch_bytes(patch["target"], bytes.fromhex(str(patch["hex"])))
+    init_array_report: dict[str, Any] | None = None
+    jni_onload_report: dict[str, Any] | None = None
+    if bool(args.get("run_init_arrays", False)):
+        init_array_report = wb.run_init_arrays()
+    if bool(args.get("run_jni_onload", False)):
+        jni_onload_report = wb.run_jni_onload(jni_callbacks=args.get("jni_callbacks"))
+    return extra_bins_info, init_array_report, jni_onload_report
 
 
 def dispatch_vmp_tool(
@@ -597,9 +762,11 @@ def dispatch_vmp_tool(
     arguments: dict[str, Any],
     *,
     bridge: LiveBridge | None = None,
+    session_manager: SessionManager | None = None,
 ) -> dict[str, Any]:
     """Execute one `vmp_*` tool and return a structured JSON-serializable dict."""
     args = dict(arguments or {})
+    sm = session_manager or DEFAULT_SESSION_MANAGER
 
     if name == "vmp_analyze_binary":
         return {
@@ -661,36 +828,64 @@ def dispatch_vmp_tool(
     if name == "vmp_emu_run":
         binary = args.get("binary")
         bundle = args.get("bundle")
-        if not binary and not bundle:
-            raise ValueError("vmp_emu_run requires at least one of `binary` or `bundle`")
+        session_id = str(args["session_id"]).strip() if args.get("session_id") else None
+        save_ckpt_id = str(args["save_checkpoint_id"]).strip() if args.get("save_checkpoint_id") else None
+        resume_ckpt_id = str(args["resume_checkpoint_id"]).strip() if args.get("resume_checkpoint_id") else None
+        close_session = bool(args.get("close_session", False))
+        use_native = bool(args.get("use_native", True))
+        include_diag = bool(args.get("include_diagnostics", False))
+
         use_lazy = bool(args.get("lazy_live_fetch", False))
         fetcher = bridge.read_mem if (use_lazy and bridge is not None) else None
-        wb = Arm64EmuWorkbench(
-            None if bundle else binary,
-            tracer_pid=int(args.get("tracer_pid", 0)),
-            fixed_time_sec=int(args.get("fixed_time_sec", 1798300000)),
-            page_fetcher=fetcher,
-        )
-        if bundle:
-            wb.load_snapshot_bundle(bundle, binary_override=binary)
+        rpc_fn = bridge.rpc_call if bridge is not None else None
+
+        reused_session = False
         extra_bins_info: list[dict[str, Any]] = []
-        for ex_path in args.get("extra_binaries") or []:
-            extra_bins_info.append(wb.load_extra_image(ex_path))
-        if args.get("jni_callbacks"):
-            wb.setup_jni_env(args["jni_callbacks"])
-        if isinstance(args.get("external_stubs"), dict):
-            for sname, sspec in args["external_stubs"].items():
-                if isinstance(sspec, dict):
-                    wb.register_external_stub(str(sname), sspec)
-        patch = args.get("patch_hex")
-        if isinstance(patch, dict) and patch.get("target") is not None and patch.get("hex"):
-            wb.patch_bytes(patch["target"], bytes.fromhex(str(patch["hex"])))
         init_array_report: dict[str, Any] | None = None
         jni_onload_report: dict[str, Any] | None = None
-        if bool(args.get("run_init_arrays", False)):
-            init_array_report = wb.run_init_arrays()
-        if bool(args.get("run_jni_onload", False)):
-            jni_onload_report = wb.run_jni_onload(jni_callbacks=args.get("jni_callbacks"))
+
+        if session_id and sm.get(session_id) is not None:
+            wb = sm.get(session_id)
+            assert wb is not None
+            reused_session = True
+            if fetcher is not None:
+                wb._page_fetcher = fetcher
+            if rpc_fn is not None:
+                wb._live_rpc_call = rpc_fn
+            if "tracer_pid" in args:
+                wb.tracer_pid = int(args["tracer_pid"])
+            if "fixed_time_sec" in args:
+                wb.fixed_time_sec = int(args["fixed_time_sec"])
+            if isinstance(args.get("system_properties"), dict):
+                wb.android_properties.update(args["system_properties"])
+            if args.get("jni_callbacks"):
+                wb.setup_jni_env(args["jni_callbacks"])
+            if isinstance(args.get("external_stubs"), dict):
+                for sname, sspec in args["external_stubs"].items():
+                    if isinstance(sspec, dict):
+                        wb.register_external_stub(str(sname), sspec)
+        else:
+            if not binary and not bundle:
+                raise ValueError("vmp_emu_run requires at least one of `binary`, `bundle`, or an active `session_id`")
+            wb = Arm64EmuWorkbench(
+                None if bundle else binary,
+                tracer_pid=int(args.get("tracer_pid", 0)),
+                fixed_time_sec=int(args.get("fixed_time_sec", 1798300000)),
+                page_fetcher=fetcher,
+                max_lazy_pages=int(args.get("max_lazy_pages", 2048)),
+                rpc_call=rpc_fn,
+            )
+            extra_bins_info, init_array_report, jni_onload_report = _configure_workbench_env(wb, args, bridge=bridge)
+            if session_id:
+                sm.put(session_id, wb)
+
+        if resume_ckpt_id:
+            if not session_id:
+                raise ValueError("resume_checkpoint_id requires `session_id`")
+            sm.restore_checkpoint(session_id, resume_ckpt_id)
+
+        backend_used = "python-unicorn"
+        native_fallback_reason: str | None = None
         inbufs: list[tuple[int, int, int]] = []
         call_vals, outbufs = _materialize_args(wb, args.get("args"), inbufs_out=inbufs)
         if bool(args.get("locate_io", False)):
@@ -719,7 +914,9 @@ def dispatch_vmp_tool(
                 loc_res["initArrays"] = init_array_report
             if jni_onload_report is not None:
                 loc_res["jniOnLoad"] = jni_onload_report
-            return {"ok": "error" not in loc_res, "mode": "locate_io", **loc_res}
+            if include_diag or "error" in loc_res:
+                loc_res["diagnostics"] = collect_runtime_diagnostics()
+            return {"ok": "error" not in loc_res, "mode": "locate_io", "backend": backend_used, **loc_res}
         replay_spec = args.get("replay_boundaries")
         replay_list: list[dict[str, Any]] | None = None
         if replay_spec is True:
@@ -737,6 +934,98 @@ def dispatch_vmp_tool(
             or trace_mode in {"edge", "dispatcher", "heatmap"}
             or bool(args.get("export_tracedb_dir"))
         )
+
+        # Zero-fallback hybrid native execution via Rust `dh_vmp_native` (`set_syscall_handler` +
+        # `set_stub_handler`): executes commercial SOs with `svc #0/#0x80`, VirtualFS, `__system_property_get`,
+        # `mmap`/`munmap`, `JNIEnv`, `ObjcRuntime`, and user hot-patches at 100+ MIPS inside Rust!
+        # Falls back to pure-Python Unicorn ONLY on unrecoverable native errors or missing DLL.
+        native_eligible = (
+            use_native
+            and get_native_status().get("available")
+            and not args.get("hook_pcs")
+            and int(args.get("checkpoint_seq", 0)) == 0
+            and int(args.get("skip_insns", 0)) == 0
+            and not args.get("trace_out")
+            and not args.get("export_tracedb_dir")
+        )
+        want_native_l1 = native_eligible and trace_mode == "heatmap"
+        want_native_l0 = (
+            native_eligible
+            and not want_trace
+            and not bool(args.get("record_mem", False))
+            and trace_mode == "full"
+        )
+        if want_native_l1 or want_native_l0:
+            prev_rec_b = wb._record_boundaries
+            prev_rep_b = wb._replay_boundaries
+            prev_rep_c = wb._replay_cursor
+            prev_rep_s = wb._replay_stats
+            wb._boundary_events = []
+            wb._record_boundaries = bool(args.get("record_boundaries", False))
+            wb._replay_boundaries = (
+                [ev for ev in replay_list if wb._is_replayable_boundary_event(ev)]
+                if replay_list is not None
+                else None
+            )
+            wb._replay_cursor = 0
+            wb._replay_stats = {"matched": 0, "missed": 0, "skipped": 0}
+            try:
+                if want_native_l1:
+                    handled_nat, nat_res, fb_reason = run_native_heatmap_from_workbench(
+                        wb,
+                        args["symbol"],
+                        call_vals,
+                        max_insns=int(args.get("max_insns", 25_000_000)),
+                        phase_bucket_insns=int(args.get("phase_bucket_insns", 1_000_000)),
+                        outbufs=outbufs,
+                        scan_aes_schedules=bool(args.get("scan_aes_schedules", True)),
+                    )
+                else:
+                    handled_nat, nat_res, fb_reason = run_native_l0_from_workbench(
+                        wb,
+                        args["symbol"],
+                        call_vals,
+                        max_insns=int(args.get("max_insns", 25_000_000)),
+                        outbufs=outbufs,
+                        scan_aes_schedules=bool(args.get("scan_aes_schedules", True)),
+                    )
+                if handled_nat and nat_res is not None:
+                    if args.get("record_boundaries"):
+                        b_list = list(wb._boundary_events)
+                        if wb.bundle is not None and b_list:
+                            wb.bundle.save_boundaries(b_list)
+                        if len(b_list) > 128:
+                            nat_res["boundariesTotal"] = len(b_list)
+                            nat_res["boundariesTruncated"] = True
+                            nat_res["boundaries"] = b_list[:128]
+                        else:
+                            nat_res["boundaries"] = b_list
+                    if wb._replay_boundaries is not None:
+                        nat_res["boundaryReplay"] = dict(wb._replay_stats)
+                    if extra_bins_info:
+                        nat_res["extraBinaries"] = extra_bins_info
+                    if init_array_report is not None:
+                        nat_res["initArrays"] = init_array_report
+                    if jni_onload_report is not None:
+                        nat_res["jniOnLoad"] = jni_onload_report
+                    if session_id:
+                        nat_res["sessionId"] = session_id
+                        nat_res["sessionReused"] = reused_session
+                        if save_ckpt_id:
+                            nat_res["savedCheckpoint"] = sm.save_checkpoint(session_id, save_ckpt_id)
+                        if resume_ckpt_id:
+                            nat_res["resumedCheckpointId"] = resume_ckpt_id
+                        if close_session:
+                            nat_res["sessionClosed"] = sm.close(session_id)
+                    if include_diag or "error" in nat_res:
+                        nat_res["diagnostics"] = collect_runtime_diagnostics()
+                    return {"ok": "error" not in nat_res, **nat_res}
+                native_fallback_reason = fb_reason
+            finally:
+                wb._record_boundaries = prev_rec_b
+                wb._replay_boundaries = prev_rep_b
+                wb._replay_cursor = prev_rep_c
+                wb._replay_stats = prev_rep_s
         res = wb.run_call(
             args["symbol"],
             call_vals,
@@ -812,6 +1101,22 @@ def dispatch_vmp_tool(
             res["initArrays"] = init_array_report
         if jni_onload_report is not None:
             res["jniOnLoad"] = jni_onload_report
+        res["backend"] = backend_used
+        res["nativeAccelerated"] = False
+        res["nativeFallback"] = bool(native_fallback_reason)
+        if native_fallback_reason:
+            res["nativeFallbackReason"] = native_fallback_reason
+        if session_id:
+            res["sessionId"] = session_id
+            res["sessionReused"] = reused_session
+            if save_ckpt_id:
+                res["savedCheckpoint"] = sm.save_checkpoint(session_id, save_ckpt_id)
+            if resume_ckpt_id:
+                res["resumedCheckpointId"] = resume_ckpt_id
+            if close_session:
+                res["sessionClosed"] = sm.close(session_id)
+        if include_diag or "error" in res:
+            res["diagnostics"] = collect_runtime_diagnostics()
         return {"ok": "error" not in res, **res}
 
     if name == "vmp_emu_dispatch":
@@ -848,7 +1153,18 @@ def dispatch_vmp_tool(
         return {"ok": True, "mode": mode, **res}
 
     if name == "vmp_emu_diff":
+        if not args.get("binary") and not args.get("bundle"):
+            raise ValueError("vmp_emu_diff requires at least one of `binary` or `bundle`")
         out_idx_opt = args.get("out_arg_index")
+
+        def _make_wb() -> Arm64EmuWorkbench:
+            wb_d = Arm64EmuWorkbench(
+                None if args.get("bundle") else args["binary"],
+                tracer_pid=int(args.get("tracer_pid", 0)),
+                rpc_call=bridge.rpc_call if bridge is not None else None,
+            )
+            _configure_workbench_env(wb_d, args, bridge=bridge)
+            return wb_d
 
         def _make_setup(raw_spec: list[Any]):
             def _setup(wb: Arm64EmuWorkbench):
@@ -865,11 +1181,12 @@ def dispatch_vmp_tool(
             return _setup
 
         res = Arm64EmuWorkbench.diff_calls(
-            args["binary"],
+            args.get("binary"),
             args["symbol"],
             _make_setup(args["args_a"]),
             _make_setup(args["args_b"]),
             max_insns=int(args.get("max_insns", 2_000_000)),
+            wb_factory=_make_wb,
         )
         return {"ok": True, **res}
 
@@ -911,6 +1228,25 @@ def dispatch_vmp_tool(
                 extra_dirs.append(args["other_path"])
             out = merge_tracedbs([args["path"], *extra_dirs], args["out_dir"])
             return {"ok": True, "mode": mode, **out}
+        if mode == "decompile_native":
+            return run_native_decompile_from_tracedb(
+                args.get("path"),
+                binary=args.get("binary"),
+                symbol=args.get("symbol"),
+                code_bytes_hex=args.get("code_bytes_hex"),
+                entry_va=args.get("entry_va"),
+                image_base=args.get("image_base", 0),
+                name=args.get("name"),
+                param_count=int(args.get("param_count", 4)),
+                sample_args=args.get("sample_args"),
+                max_steps=int(args.get("max_steps", 500_000)),
+                max_nodes=int(args.get("max_nodes", 500_000)),
+                verify_vectors=int(args.get("verify_vectors", 20)),
+                max_scan=max_scan,
+                run_init_arrays=bool(args.get("run_init_arrays", False)),
+            )
+        if not args.get("path"):
+            raise ValueError(f"vmp_analyze_trace(mode={mode!r}) requires `path`")
         rows = load_trace_file(args["path"], max_rows=max_scan)
         if mode == "vmp":
             out = analyze_vmp_rows(rows, max_preview=int(args.get("max_preview", 64)))
@@ -954,13 +1290,17 @@ def dispatch_vmp_tool(
         arg_tpl = args.get("arg_template")
         probe_max_insns = int(args.get("max_insns", 3_000_000))
         stage_start_seq = int(args.get("start_after_seq", 0))
+        dfa_state_offset = args.get("dfa_state_offset")
+        inplace_off = int(dfa_state_offset) if (dfa_state_offset is not None and int(dfa_state_offset) >= 0) else None
         res = Arm64EmuWorkbench.probe_crypto_oracle(
             args["binary"],
             args["symbol"],
             payload,
-            lambda wb, p: _templated_sign_call(wb, arg_tpl, p, ts, nonce, dev, out_sz),
+            lambda wb, p: _templated_sign_call(wb, arg_tpl, p, ts, nonce, dev, out_sz, inplace_out_offset=inplace_off),
             max_probe_bytes=int(args.get("max_probe_bytes", 16)),
             max_insns=probe_max_insns,
+            run_init_arrays=bool(args.get("run_init_arrays", False)),
+            run_jni_onload=bool(args.get("run_jni_onload", False)),
         )
         if bool(args.get("probe_extra_args", True)):
             base_out = bytes.fromhex(res["baseOutputHex"])
@@ -981,8 +1321,8 @@ def dispatch_vmp_tool(
             for label, c_ts, c_nonce, c_dev, c_tpid in cases:
                 wb_e.restore_clean_state(clean_e)
                 wb_e.tracer_pid = c_tpid
-                c_args, c_read = _templated_sign_call(wb_e, arg_tpl, payload, c_ts, c_nonce, c_dev, out_sz)
-                wb_e.run_call(args["symbol"], c_args, max_insns=3_000_000, scan_aes_schedules=False)
+                c_args, c_read = _templated_sign_call(wb_e, arg_tpl, payload, c_ts, c_nonce, c_dev, out_sz, inplace_out_offset=inplace_off)
+                wb_e.run_call(args["symbol"], c_args, max_insns=probe_max_insns, scan_aes_schedules=False)
                 c_out = c_read(wb_e)
                 diff_pos = [j for j in range(min(len(base_out), len(c_out))) if base_out[j] != c_out[j]]
                 bit_flips = sum((base_out[j] ^ c_out[j]).bit_count() for j in diff_pos)
@@ -996,26 +1336,63 @@ def dispatch_vmp_tool(
 
         want_stages = bool(args.get("probe_stages", True))
         want_tables = bool(args.get("detect_modified_tables", True))
-        if want_stages or want_tables:
+        want_parallel_diff = bool(args.get("parallel_diff", False))
+        if want_stages or want_tables or want_parallel_diff:
             wb_s = Arm64EmuWorkbench(args["binary"], tracer_pid=0)
             if bool(args.get("run_init_arrays", False)):
                 wb_s.run_init_arrays()
             if bool(args.get("run_jni_onload", False)):
                 wb_s.run_jni_onload()
-            if want_stages:
+            mut_dev_s = (("X" if not dev.startswith("X") else "Y") + dev[1:]) if dev else "X"
+            parallel_done = False
+            if (want_stages or want_parallel_diff) and want_parallel_diff and get_native_status().get("available") and stage_start_seq == 0:
+                b_vals, _b_read, p_ptr, d_ptr, _o_ptr = _templated_sign_call_detailed(
+                    wb_s, arg_tpl, payload, ts, nonce, dev, out_sz, inplace_out_offset=inplace_off
+                )
+                perturbed_specs: list[tuple[str, list[tuple[int, bytes]]]] = []
+                if p_ptr is not None and len(payload) >= 1:
+                    perturbed_specs.append(("payload_0", [(p_ptr, bytes([payload[0] ^ 0x01]))]))
+                    if len(payload) >= 2:
+                        perturbed_specs.append(("payload_last", [(p_ptr + len(payload) - 1, bytes([payload[-1] ^ 0x55]))]))
+                    if len(payload) >= 16:
+                        mid = len(payload) // 2
+                        perturbed_specs.append(("payload_mid", [(p_ptr + mid, bytes([payload[mid] ^ 0xAA]))]))
+                if d_ptr is not None and dev:
+                    dev_raw = dev.encode("utf-8")
+                    mut_raw = mut_dev_s.encode("utf-8")[: len(dev_raw)]
+                    perturbed_specs.append(("device_id_flip", [(d_ptr, mut_raw)]))
+                if perturbed_specs:
+                    handled_pd, pd_rep, pd_err = run_native_parallel_diff_from_workbench(
+                        wb_s,
+                        args["symbol"],
+                        b_vals,
+                        base_patches=[],
+                        perturbed=perturbed_specs,
+                        max_insns=probe_max_insns,
+                    )
+                    if handled_pd and pd_rep is not None:
+                        res["pipelineStages"] = pd_rep["stages"]
+                        res["parallelDiff"] = pd_rep
+                        res["nativeAccelerated"] = True
+                        res["nativeBackend"] = "dh-vmp-native"
+                        parallel_done = True
+                        if want_tables:
+                            res["cryptoTables"] = detect_modified_crypto_tables(wb_s)
+                    elif pd_err:
+                        res["parallelDiffFallbackReason"] = pd_err
+            if not parallel_done and want_stages:
                 mut_p0 = bytearray(payload)
                 if mut_p0:
                     mut_p0[0] ^= 0x01
-                mut_dev_s = (("X" if not dev.startswith("X") else "Y") + dev[1:]) if dev else "X"
                 stage_rep = probe_pipeline_stages(
                     wb_s,
                     args["symbol"],
-                    lambda w: _templated_sign_call(w, arg_tpl, payload, ts, nonce, dev, out_sz),
+                    lambda w: _templated_sign_call(w, arg_tpl, payload, ts, nonce, dev, out_sz, inplace_out_offset=inplace_off),
                     {
-                        "payload_0": lambda w: _templated_sign_call(w, arg_tpl, bytes(mut_p0), ts, nonce, dev, out_sz),
-                        "ts_plus_1": lambda w: _templated_sign_call(w, arg_tpl, payload, ts + 1, nonce, dev, out_sz),
-                        "nonce_xor_1": lambda w: _templated_sign_call(w, arg_tpl, payload, ts, nonce ^ 1, dev, out_sz),
-                        "device_id_flip": lambda w: _templated_sign_call(w, arg_tpl, payload, ts, nonce, mut_dev_s, out_sz),
+                        "payload_0": lambda w: _templated_sign_call(w, arg_tpl, bytes(mut_p0), ts, nonce, dev, out_sz, inplace_out_offset=inplace_off),
+                        "ts_plus_1": lambda w: _templated_sign_call(w, arg_tpl, payload, ts + 1, nonce, dev, out_sz, inplace_out_offset=inplace_off),
+                        "nonce_xor_1": lambda w: _templated_sign_call(w, arg_tpl, payload, ts, nonce ^ 1, dev, out_sz, inplace_out_offset=inplace_off),
+                        "device_id_flip": lambda w: _templated_sign_call(w, arg_tpl, payload, ts, nonce, mut_dev_s, out_sz, inplace_out_offset=inplace_off),
                     },
                     max_insns=probe_max_insns,
                     start_after_seq=stage_start_seq,
@@ -1024,12 +1401,67 @@ def dispatch_vmp_tool(
                 res["pipelineStages"] = stage_rep["stages"]
                 if "cryptoTables" in stage_rep:
                     res["cryptoTables"] = stage_rep["cryptoTables"]
-            elif want_tables:
+            elif not parallel_done and want_tables:
                 res["cryptoTables"] = detect_modified_crypto_tables(wb_s)
+
+        if bool(args.get("run_dfa", False)):
+            wb_d = Arm64EmuWorkbench(args["binary"], tracer_pid=0)
+            if bool(args.get("run_init_arrays", False)):
+                wb_d.run_init_arrays()
+            if bool(args.get("run_jni_onload", False)):
+                wb_d.run_jni_onload()
+            d_vals, _d_read, p_ptr_d, _d_ptr_d, o_ptr_d = _templated_sign_call_detailed(
+                wb_d, arg_tpl, payload, ts, nonce, dev, out_sz, inplace_out_offset=inplace_off
+            )
+            sp_frame = _STACK_BASE + _STACK_SIZE - 0x4000
+            state_range_opt: tuple[int, int] | None = None
+            if o_ptr_d is not None:
+                if dfa_state_offset is not None:
+                    off_i = int(dfa_state_offset)
+                    if off_i < 0:
+                        ct_addr = o_ptr_d
+                        state_range_opt = (max(_STACK_BASE, sp_frame + off_i), sp_frame)
+                    elif 0 <= off_i <= max(0, out_sz - 16):
+                        ct_addr = o_ptr_d + off_i
+                    else:
+                        ct_addr = o_ptr_d
+                        state_range_opt = (max(_STACK_BASE, sp_frame - off_i), sp_frame)
+                else:
+                    ct_addr = o_ptr_d
+            elif p_ptr_d is not None:
+                off_i = int(dfa_state_offset) if (dfa_state_offset is not None and int(dfa_state_offset) >= 0) else 0
+                ct_addr = p_ptr_d + off_i
+            else:
+                raise ValueError("vmp_probe_crypto(run_dfa=True) requires an output or payload pointer buffer")
+
+            known_pt = payload if len(payload) == 16 else None
+            dfa_alg = str(args.get("dfa_alg") or "aes128")
+            dfa_tpc = args.get("dfa_round_hook_pc") if args.get("dfa_round_hook_pc") is not None else args.get("dfa_fault_pc")
+            handled_dfa, dfa_rep, dfa_err = run_native_dfa_from_workbench(
+                wb_d,
+                args["symbol"],
+                d_vals,
+                ct_addr,
+                alg=dfa_alg,
+                known_pt=known_pt,
+                state_range=state_range_opt,
+                target_pc=dfa_tpc,
+                max_trials=int(args.get("dfa_max_trials", 256)),
+                max_insns=probe_max_insns,
+            )
+            if handled_dfa and dfa_rep is not None:
+                res["dfa"] = dfa_rep
+                res["nativeAccelerated"] = True
+                res["nativeBackend"] = "dh-vmp-native"
+            else:
+                res["dfa"] = {"ok": False, "error": dfa_err or "dh_vmp_native DFA unavailable"}
         return {"ok": True, **res}
 
     if name == "vmp_verify_oracle":
-        binary = args["binary"]
+        binary = args.get("binary")
+        bundle = args.get("bundle")
+        if not binary and not bundle:
+            raise ValueError("vmp_verify_oracle requires at least one of `binary` or `bundle`")
         symbol = args["symbol"]
         out_sz = int(args.get("out_size", 32))
         count = int(args.get("count", 100))
@@ -1041,8 +1473,13 @@ def dispatch_vmp_tool(
         candidate = load_python_candidate(args["candidate_script"], args["candidate_func"])
         vectors = generate_test_vectors(count, seed=seed)
 
-        # Reusable Unicorn instance with per-vector clean writable-segment/heap reset
-        wb = Arm64EmuWorkbench(binary)
+        # Reusable Unicorn instance with full parity config (bundle/extra_binaries/init_arrays/jni_onload/stubs/tracer_pid)
+        wb = Arm64EmuWorkbench(
+            None if bundle else binary,
+            tracer_pid=int(args.get("tracer_pid", 0)),
+            rpc_call=bridge.rpc_call if bridge is not None else None,
+        )
+        _configure_workbench_env(wb, args, bridge=bridge)
         clean_snap = wb.capture_clean_state() if not preserve_state else None
 
         def _emu_oracle(payload: bytes, ts: int, nonce: int, dev: str) -> bytes:

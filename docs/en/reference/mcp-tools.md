@@ -24,7 +24,7 @@ All tool inputs enforce `"additionalProperties": false`. All responses are JSON 
 
 ## 1. `vmp_analyze_binary`
 
-High-speed PC-side ARM64 ELF/Mach-O VMP static analyzer with optional SQLite index cache.
+High-speed PC-side ARM64 ELF/Mach-O VMP static analyzer with optional SQLite index cache. Supports ELF `DT_RELA`/TLS relocations and Mach-O `LC_DYLD_EXPORTS_TRIE` & `LC_ENCRYPTION_INFO_64`.
 
 - **Annotations**: `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`
 
@@ -57,7 +57,7 @@ Static ARM64 ELF/Mach-O inspector and annotated disassembler. Automatically norm
 
 ## 3. `vmp_snapshot_for_emu`
 
-Captures live target registers, stack, register-pointed heap windows, and extra ranges from a connected device into a portable `emu_bundle/` directory. Requires an online `LiveBridge.read_mem`.
+Captures live target registers, stack, register-pointed heap windows, and extra ranges from a connected device into a portable `emu_bundle/` directory. Requires an online `LiveBridge.read_mem` (automatically leverages `LiveBridge.read_mem_batch` when wired).
 
 - **Annotations**: `readOnlyHint: false`, `destructiveHint: false`, `openWorldHint: true`
 
@@ -77,16 +77,16 @@ Captures live target registers, stack, register-pointed heap windows, and extra 
 
 ## 4. `vmp_emu_run`
 
-Executes an ARM64 function inside `Arm64EmuWorkbench` over a local binary and/or `emu_bundle/`.
+Executes an ARM64 function inside `Arm64EmuWorkbench` (or optional Rust `dh_vmp_native` accelerator) over a local binary, `emu_bundle/` v1 / `.dhbox` v2 snapshot, or persistent `session_id`.
 
 - **Annotations**: `readOnlyHint: false`, `destructiveHint: false`, `openWorldHint: false`
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `symbol` | `string \| integer` | Yes | — | Export symbol name, `RegisterNatives` method name, or hex VA to invoke. |
-| `binary` | `string` | Conditional | `null` | Local ELF/Mach-O path (at least one of `binary` or `bundle` is required). |
+| `binary` | `string` | Conditional | `null` | Local ELF/Mach-O path (at least one of `binary`, `bundle`, or active `session_id` is required). |
 | `extra_binaries` | `array<string>` (max 8) | No | `[]` | Companion `.so`/`.dylib` images mounted alongside the primary binary (re-binds matching GOT imports and `dlsym`). |
-| `bundle` | `string` | Conditional | `null` | Path to an `emu_bundle/` directory. |
+| `bundle` | `string` | Conditional | `null` | Path to an `emu_bundle/` v1 or `.dhbox` v2 directory. |
 | `run_init_arrays` | `boolean` | No | `false` | Execute ELF `.init_array` / Mach-O `__mod_init_func` / `__init_offsets` constructors before calling `symbol`. |
 | `run_jni_onload` | `boolean` | No | `false` | Invoke exported `JNI_OnLoad(JavaVM*, NULL)` before calling `symbol` to populate `RegisterNatives` bindings. |
 | `args` | `array` (max 16) | No | `[]` | Call arguments (`x0..x7` + AAPCS64 stack spills `args[8:]`). Items may be ints/hex strings or typed specs: `{type:"bytes", hex}`, `{type:"cstr", value}`, `{type:"outbuf", size}`, `{type:"jni_env"}`, `{type:"jstring", value}`, `{type:"jbytearray", hex}`, `{type:"jobject", fields}`, `{type:"int", value}`. |
@@ -112,7 +112,19 @@ Executes an ARM64 function inside `Arm64EmuWorkbench` over a local binary and/or
 | `skip_insns` | `integer` (`>=0`) | No | `0` | Skip initial N instructions before recording rows. |
 | `trace_out` | `string` | No | `null` | Local JSONL output path for recorded trace rows. |
 | `export_tracedb_dir` | `string` | No | `null` | Directly export an `adh-tracedb/v6-compat` TraceDB directory. |
-| `lazy_live_fetch` | `boolean` | No | `false` | Fetch unmapped 4 KiB pages on-demand from `LiveBridge.read_mem`. |
+| `lazy_live_fetch` | `boolean` | No | `false` | Fetch unmapped 4 KiB data and code (`UC_HOOK_MEM_FETCH_UNMAPPED`) pages on-demand from `LiveBridge.read_mem`. |
+| `max_lazy_pages` | `integer` (`0..65536`) | No | `2048` | Maximum demand-paged 4 KiB data/code pages fetched via `lazy_live_fetch`. |
+| `session_id` | `string` | No | `null` | Persistent cross-call workbench session ID cached in `SessionManager` LRU so loaded images and init state survive across MCP calls. |
+| `save_checkpoint_id` | `string` | No | `null` | Save a named COW sparse checkpoint of live session state after this run (requires `session_id`). |
+| `resume_checkpoint_id` | `string` | No | `null` | Restore a previously saved named COW checkpoint before executing this run (requires `session_id`). |
+| `close_session` | `boolean` | No | `false` | Close and evict `session_id` from `SessionManager` after completing this call. |
+| `use_native` | `boolean` | No | `true` | Prefer optional Rust `dh_vmp_native` backend (with zero-fallback hybrid syscall/stub callbacks) when installed; transparently falls back to Python Unicorn if unavailable. |
+| `include_diagnostics` | `boolean` | No | `false` | Include `collect_runtime_diagnostics()` (version, install method, native backend, user patch status) in the response (auto-included on errors). |
+| `sysroot_dir` | `string` | No | `null` | Optional Android sysroot directory for recursive `DT_NEEDED` library loading (`AndroidSysrootLinker`). |
+| `android_api_level` | `integer` (`21..40`) | No | `34` | Android API level used for `~/.decrypthub/sysroot/android-api-<N>/` lookup. |
+| `system_properties` | `object` | No | `null` | Optional Android system property overrides for `__system_property_get/find/read/read_callback`. |
+| `vfs_mounts` | `object` | No | `null` | Optional map of guest path -> host directory or static text content mounted in `VirtualFS`. |
+| `objc_mocks` | `object` | No | `null` | Optional map of `"Class.selector"` -> constant mock value for iOS `ObjcRuntime`. |
 | `jni_callbacks` | `object` | No | `null` | Map of `"Class.method"` / `"Class.field"` / `"method"` to constant return values. |
 | `external_stubs` | `object` | No | `null` | Map of external symbol names to stub specs (`{return, returnCstr, returnBytesHex, outMemWrites, builtin}`). |
 | `patch_hex` | `{target, hex}` | No | `null` | Optional byte patch applied before execution (invalidates Unicorn TB cache). |
@@ -133,7 +145,7 @@ Dispatcher analysis and OLLVM Control-Flow Flattening (CFF) deflattening inside 
 | `binary` | `string` | Yes | — | Local ELF/Mach-O binary path. |
 | `symbol` | `string \| integer` | Yes | — | Entry symbol name or hex VA. |
 | `dispatch_pc` | `string \| integer` | Conditional | Auto | Dispatcher VA (required for `mode="dispatch"`; optional override for `mode="deflatten"`). |
-| `bundle` | `string` | No | `null` | Optional `emu_bundle/` directory (`mode="dispatch"`). |
+| `bundle` | `string` | No | `null` | Optional `emu_bundle/` or `.dhbox` directory (`mode="dispatch"`). |
 | `opcode_inject_pc` | `string \| integer` | No | Auto | Pre-lookup VA where `opcode_reg` is mutated during probing (auto-backtracked when omitted). |
 | `args` | `array` (max 16) | No | `[]` | Typed call arguments (`mode="dispatch"`). |
 | `opcode_reg` | `string` | No | Auto | Register holding opcode/state index at `dispatch_pc`. |
@@ -156,10 +168,17 @@ Runs differential Unicorn execution on two inputs (`args_a` vs. `args_b`), repor
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
-| `binary` | `string` | Yes | — | Local ELF/Mach-O binary path. |
 | `symbol` | `string \| integer` | Yes | — | Target symbol or hex VA. |
 | `args_a` | `array` (max 16) | Yes | — | First argument vector. |
 | `args_b` | `array` (max 16) | Yes | — | Second argument vector. |
+| `binary` | `string` | Conditional | `null` | Local ELF/Mach-O binary path (at least one of `binary` or `bundle` is required). |
+| `bundle` | `string` | Conditional | `null` | Optional `emu_bundle/` v1 or `.dhbox` v2 directory. |
+| `extra_binaries` | `array<string>` (max 8) | No | `[]` | Optional companion `.so`/`.dylib` paths mounted alongside the primary binary. |
+| `run_init_arrays` | `boolean` | No | `false` | Execute `.init_array` / `__mod_init_func` constructors before diffing. |
+| `run_jni_onload` | `boolean` | No | `false` | Invoke `JNI_OnLoad` before diffing. |
+| `jni_callbacks` | `object` | No | `null` | Optional JNI callback mocks. |
+| `external_stubs` | `object` | No | `null` | Optional external symbol stub overrides. |
+| `tracer_pid` | `integer` (`>=0`) | No | `0` | Simulated `/proc/self/status` `TracerPid`. |
 | `out_arg_index` | `integer` (`0..15`) | No | Auto | Index of `{type:"outbuf"}` arg to compare. |
 | `max_insns` | `integer` (`1..10000000`) | No | `2000000` | Instruction budget per run. |
 
@@ -167,18 +186,23 @@ Runs differential Unicorn execution on two inputs (`args_a` vs. `args_b`), repor
 
 ## 7. `vmp_analyze_trace`
 
-Million-scale offline trace analyzer supporting seven specialized modes.
+Million-scale offline trace analyzer supporting eight specialized modes.
 
 - **Annotations**: `readOnlyHint: false`, `destructiveHint: false`, `openWorldHint: false`
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
-| `path` | `string` | Yes | — | Path to JSONL trace file (or primary TraceDB dir when `mode="merge_tracedb"`). |
-| `mode` | `"vmp" \| "profile" \| "lift" \| "export_tracedb" \| "merge_tracedb" \| "slice" \| "diff"` | No | `"vmp"` | Analysis mode. |
+| `path` | `string` | Yes | — | Path to JSONL trace file (or TraceDB directory when `mode="merge_tracedb"` or `mode="decompile_native"`). |
+| `mode` | `"vmp" \| "profile" \| "lift" \| "export_tracedb" \| "merge_tracedb" \| "decompile_native" \| "slice" \| "diff"` | No | `"vmp"` | Analysis mode (`"decompile_native"` delegates to Rust `NativeDecompiler`: TraceDB -> `Specializer` + Loop Widening + Linear/Affine/Polynomial SiMBA + 20-vector Bit-Exact Verification -> structured C). |
 | `other_path` | `string` | Conditional | `null` | Second trace file (required for `diff`) or additional TraceDB dir (`merge_tracedb`). |
 | `other_paths` | `array<string>` | No | `[]` | Additional TraceDB directories for `merge_tracedb`. |
-| `binary` | `string` | No | `null` | Optional ELF/Mach-O binary for handler disassembly in `mode="profile"`. |
-| `image_base` | `string \| integer` | No | `0` | Optional runtime image base slide for `mode="profile"`. |
+| `binary` | `string` | No | `null` | Optional ELF/Mach-O binary for handler disassembly in `mode="profile"` or code loading in `mode="decompile_native"`. |
+| `image_base` | `string \| integer` | No | `0` | Optional runtime image base slide for `mode="profile"` or base VA for `mode="decompile_native"`. |
+| `entry_va` | `string \| integer` | No | Auto | Entry PC (hex VA, integer, or symbol name) for `mode="decompile_native"`. |
+| `code_bytes_hex` | `string` | No | `null` | Optional raw ARM64 machine code bytes (hex) for `mode="decompile_native"` when not loading from `binary`. |
+| `max_nodes` | `integer` (`1000..5000000`) | No | `500000` | Maximum SSA IR nodes for `mode="decompile_native"`. |
+| `verify_vectors` | `integer` (`0..200`) | No | `20` | Number of concrete Unicorn bit-exact verification vectors for `mode="decompile_native"`. |
+| `param_count` | `integer` (`1..8`) | No | `4` | Parameter count of the target function for `mode="decompile_native"`. |
 | `max_handlers` | `integer` (`1..256`) | No | `64` | Maximum handlers included in `mode="profile"` ISA table. |
 | `max_pseudo_lines` | `integer` (`16..2000`) | No | `160` | Maximum returned lines of `virtualPseudoC` in `mode="profile"`. |
 | `out_dir` | `string` | Conditional | `null` | Output directory (required for `export_tracedb` and `merge_tracedb`). |
@@ -194,7 +218,7 @@ Million-scale offline trace analyzer supporting seven specialized modes.
 
 ## 8. `vmp_probe_crypto`
 
-Differential black-box/white-box cryptographic probe inside Unicorn.
+Differential black-box/white-box cryptographic probe inside Unicorn, with optional Rust multi-core parallel COW differential stage segmentation and automated White-Box AES-128 & SM4-128 DFA key recovery.
 
 - **Annotations**: `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`
 
@@ -216,6 +240,12 @@ Differential black-box/white-box cryptographic probe inside Unicorn.
 | `start_after_seq` | `integer` (`0..500000000`) | No | `0` | Bare-metal fast-forward N instructions before enabling differential stage write hooks. |
 | `max_insns` | `integer` (`1..500000000`) | No | `3000000` | Per-run instruction budget for probing and stage localization. |
 | `arg_template` | `array` (max 16) | No | `null` | Custom ABI template using `$payload_ptr`, `$payload_len`, `$ts`, `$nonce`, `$device_id`, `$out_ptr` or typed args. |
+| `run_dfa` | `boolean` | No | `false` | Run Rust native parallel COW automated White-Box DFA master key recovery (`dfa`). |
+| `dfa_alg` | `"aes128" \| "sm4"` | No | `"aes128"` | Target white-box cipher for `run_dfa=true`: `"aes128"` (Piret-Quisquater Round-9 DFA) or `"sm4"` (GB/T 32907-2016 4-round peel-back DFA). |
+| `dfa_fault_pc` | `string \| integer` | No | `null` | Optional target PC (file VA, runtime VA, or symbol) filter for DFA fault injection. |
+| `dfa_state_offset` | `integer` | No | `null` | Optional byte offset of the 16-byte ciphertext inside the output/context buffer (or negative SP offset for stack state window) during DFA. |
+| `dfa_max_trials` | `integer` (`16..4096`) | No | `256` | Maximum parallel COW fault trials for White-Box DFA. |
+| `parallel_diff` | `boolean` | No | `false` | Use Rust multi-core parallel COW differential stage locator (`diff_stages_parallel`) instead of single-threaded Python stage probing (`parallelDiff`). |
 
 ---
 
@@ -227,10 +257,17 @@ Stage-4 closed-loop N-vector parity verifier comparing a candidate Python implem
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
-| `binary` | `string` | Yes | — | Local ELF/Mach-O target binary. |
 | `symbol` | `string \| integer` | Yes | — | Target function symbol or hex VA. |
 | `candidate_script` | `string` | Yes | — | Local path to candidate `.py` file. |
 | `candidate_func` | `string` | Yes | — | Callable name `(payload: bytes, ts: int, nonce: int, device_id: str) -> bytes \| hex`. |
+| `binary` | `string` | Conditional | `null` | Local ELF/Mach-O target binary (at least one of `binary` or `bundle` is required). |
+| `bundle` | `string` | Conditional | `null` | Optional `emu_bundle/` v1 or `.dhbox` v2 directory. |
+| `extra_binaries` | `array<string>` (max 8) | No | `[]` | Optional companion `.so`/`.dylib` paths mounted alongside the primary binary. |
+| `run_init_arrays` | `boolean` | No | `false` | Execute `.init_array` / `__mod_init_func` constructors before oracle runs. |
+| `run_jni_onload` | `boolean` | No | `false` | Invoke `JNI_OnLoad` before oracle runs. |
+| `jni_callbacks` | `object` | No | `null` | Optional JNI callback mocks. |
+| `external_stubs` | `object` | No | `null` | Optional external symbol stub overrides. |
+| `tracer_pid` | `integer` (`>=0`) | No | `0` | Simulated `/proc/self/status` `TracerPid`. |
 | `out_size` | `integer` (`1..1024`) | No | `32` | Expected output length in bytes. |
 | `count` | `integer` (`1..500`) | No | `100` | Number of randomized test vectors. |
 | `seed` | `integer` | No | `20261227` | Deterministic PRNG seed. |

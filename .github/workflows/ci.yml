@@ -17,12 +17,19 @@ jobs:
         include:
           - os: ubuntu-latest
             python-version: "3.10"
+            build_native: false
           - os: ubuntu-latest
             python-version: "3.12"
+            build_native: true
           - os: ubuntu-latest
             python-version: "3.13"
+            build_native: false
           - os: windows-latest
             python-version: "3.12"
+            build_native: true
+          - os: macos-14
+            python-version: "3.12"
+            build_native: true
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -32,20 +39,32 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Install Rust toolchain (native accelerator + decompiler)
+        if: matrix.build_native == true
+        uses: dtolnay/rust-toolchain@stable
       - name: Install package and dev dependencies
         run: python -m pip install --upgrade pip && python -m pip install -e ".[dev]"
+      - name: Build and verify Rust native accelerator & decompiler
+        if: matrix.build_native == true
+        run: |
+          cargo build --release --manifest-path native/Cargo.toml
+          UC_LIB=$(python -c "import sys, pathlib, unicorn; d = pathlib.Path(unicorn.__file__).resolve().parent / 'lib'; cands = ['unicorn.dll'] if sys.platform=='win32' else (['libunicorn.2.dylib','libunicorn.dylib'] if sys.platform=='darwin' else ['libunicorn.so.2','libunicorn.so']); print(next(str(d/n) for n in cands if (d/n).is_file()))")
+          export DH_UNICORN_LIB="$UC_LIB"
+          cargo test --release --manifest-path native/Cargo.toml
       - name: Verify version metadata alignment
         run: |
           python - <<'PY'
           import pathlib, re
           import decrypthub_vmp_core as pkg
           v = re.search(r'^version\s*=\s*"([^"]+)"', pathlib.Path("pyproject.toml").read_text(encoding="utf-8"), re.M).group(1)
+          v_rs = re.search(r'^version\s*=\s*"([^"]+)"', pathlib.Path("native/Cargo.toml").read_text(encoding="utf-8"), re.M).group(1)
           assert v == pkg.__version__, f"{v} != {pkg.__version__}"
+          assert v == v_rs, f"pyproject.toml {v} != native/Cargo.toml {v_rs}"
           print("VERSION_OK:", v)
           PY
       - name: Verify documentation parity and links
         run: python scripts/check_docs.py
-      - name: Run unit and audit regression tests
+      - name: Run unit, native, and audit regression tests
         run: python -m pytest -p no:faulthandler -v
       - name: Build sdist/wheel and validate distribution metadata
         run: |

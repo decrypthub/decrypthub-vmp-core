@@ -1,0 +1,20 @@
+[package]
+name = "dh_vmp_native"
+version = "0.5.0"
+edition = "2021"
+description = "DecryptHub Native ARM64 Emulation, High-Speed Observation/Diff/DFA, and SSA Decompilation Engine"
+license = "MIT"
+
+[lib]
+name = "dh_vmp_native"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Zero external Cargo dependencies: compiles in ~2s offline with MSVC/GCC/Clang,
+# dynamically binds already-installed unicorn.dll / libunicorn.so / libunicorn.dylib at runtime.
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

@@ -24,7 +24,7 @@
 
 ## 1. `vmp_analyze_binary`
 
-PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引缓存。
+PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引缓存，完整支持 ELF `DT_RELA`/TLS 重定位与 Mach-O `LC_DYLD_EXPORTS_TRIE`、`LC_ENCRYPTION_INFO_64`。
 
 - **工具注解**：`readOnlyHint: true`，`destructiveHint: false`，`openWorldHint: false`
 
@@ -57,7 +57,7 @@ PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引�
 
 ## 3. `vmp_snapshot_for_emu`
 
-从在线设备冻结目标寄存器、调用栈、寄存器指针邻域和自定义内存区间，打包为便携 `emu_bundle/`。需宿主注入在线 `LiveBridge.read_mem`。
+从在线设备冻结目标寄存器、调用栈、寄存器指针邻域和自定义内存区间，打包为便携 `emu_bundle/`。需宿主注入在线 `LiveBridge.read_mem`（接入 `LiveBridge.read_mem_batch` 时自动批量读取）。
 
 - **工具注解**：`readOnlyHint: false`，`destructiveHint: false`，`openWorldHint: true`
 
@@ -77,16 +77,16 @@ PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引�
 
 ## 4. `vmp_emu_run`
 
-在 `Arm64EmuWorkbench` 中基于本地二进制和/或 `emu_bundle/` 仿真执行目标 ARM64 函数。
+在 `Arm64EmuWorkbench`（或可选 Rust `dh_vmp_native` 原生加速器）中基于本地二进制、`emu_bundle/` v1 / `.dhbox` v2 快照或持久 `session_id` 仿真执行目标 ARM64 函数。
 
 - **工具注解**：`readOnlyHint: false`，`destructiveHint: false`，`openWorldHint: false`
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
 | `symbol` | `string \| integer` | 是 | — | 待调用导出符号名、`RegisterNatives` 动态注册方法名或十六进制 VA。 |
-| `binary` | `string` | 条件必填 | `null` | 本地 ELF/Mach-O 路径（`binary` 与 `bundle` 至少提供一项）。 |
+| `binary` | `string` | 条件必填 | `null` | 本地 ELF/Mach-O 路径（`binary`、`bundle` 与活跃 `session_id` 至少提供一项）。 |
 | `extra_binaries` | `array<string>`（最多 8 项） | 否 | `[]` | 可选伴生 `.so`/`.dylib` 镜像列表，挂载后自动重绑主镜像匹配的 GOT 导入与 `dlsym`。 |
-| `bundle` | `string` | 条件必填 | `null` | `emu_bundle/` 快照目录路径。 |
+| `bundle` | `string` | 条件必填 | `null` | `emu_bundle/` v1 或 `.dhbox` v2 快照目录路径。 |
 | `run_init_arrays` | `boolean` | 否 | `false` | 调用 `symbol` 前先执行 ELF `.init_array` / Mach-O `__mod_init_func` / `__init_offsets` 构造函数。 |
 | `run_jni_onload` | `boolean` | 否 | `false` | 调用 `symbol` 前先执行导出的 `JNI_OnLoad(JavaVM*, NULL)` 捕获 `RegisterNatives` 映射。 |
 | `args` | `array`（最多 16 项） | 否 | `[]` | 调用参数（`x0..x7` + AAPCS64 栈溢参数 `args[8:]`）。支持整数/十六进制或类型化对象：`{type:"bytes", hex}`、`{type:"cstr", value}`、`{type:"outbuf", size}`、`{type:"jni_env"}`、`{type:"jstring", value}`、`{type:"jbytearray", hex}`、`{type:"jobject", fields}`、`{type:"int", value}`。 |
@@ -112,7 +112,19 @@ PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引�
 | `skip_insns` | `integer`（`>=0`） | 否 | `0` | 开始录制前跳过的前置指令条数。 |
 | `trace_out` | `string` | 否 | `null` | 将录制轨迹写入本地 JSONL 的路径。 |
 | `export_tracedb_dir` | `string` | 否 | `null` | 直接导出 `adh-tracedb/v6-compat` TraceDB 的目录路径。 |
-| `lazy_live_fetch` | `boolean` | 否 | `false` | 命中未映射页时是否通过 `LiveBridge.read_mem` 按需拉取 4 KiB 页。 |
+| `lazy_live_fetch` | `boolean` | 否 | `false` | 命中未映射数据页或代码页（`UC_HOOK_MEM_FETCH_UNMAPPED`）时通过 `LiveBridge.read_mem` 按需拉取 4 KiB 页。 |
+| `max_lazy_pages` | `integer`（`0..65536`） | 否 | `2048` | `lazy_live_fetch` 单次调用允许按需拉取的 4 KiB 数据/代码页上限。 |
+| `session_id` | `string` | 否 | `null` | 跨 MCP 调用持久工作台会话 ID（缓存于 `SessionManager` LRU，复用已加载镜像与初始化状态）。 |
+| `save_checkpoint_id` | `string` | 否 | `null` | 本次执行完成后为 `session_id` 保存命名 COW 稀疏检查点（需配合 `session_id`）。 |
+| `resume_checkpoint_id` | `string` | 否 | `null` | 本次执行前从已保存的命名 COW 检查点恢复状态（需配合 `session_id`）。 |
+| `close_session` | `boolean` | 否 | `false` | 本次调用结束后关闭并驱逐 `session_id` 对应会话。 |
+| `use_native` | `boolean` | 否 | `true` | 优先使用可选 Rust `dh_vmp_native` 后端（支持零回退混合 syscall/stub 回调）；未安装或不可用时自动透明回退至 Python Unicorn。 |
+| `include_diagnostics` | `boolean` | 否 | `false` | 在返回值中附带 `collect_runtime_diagnostics()` 运行环境、原生后端与用户补丁状态（出错时自动附带）。 |
+| `sysroot_dir` | `string` | 否 | `null` | 可选 Android sysroot 目录，用于 `AndroidSysrootLinker` 自动递归加载 `DT_NEEDED` 依赖库。 |
+| `android_api_level` | `integer`（`21..40`） | 否 | `34` | `~/.decrypthub/sysroot/android-api-<N>/` 缓存查找使用的 Android API 级别。 |
+| `system_properties` | `object` | 否 | `null` | 可选 Android 系统属性覆写映射，供 `__system_property_get/find/read/read_callback` 返回。 |
+| `vfs_mounts` | `object` | 否 | `null` | 可选 `VirtualFS` 挂载表（客体路径 -> 宿主机目录路径或静态文本内容）。 |
+| `objc_mocks` | `object` | 否 | `null` | 可选 iOS `ObjcRuntime` 常量 Mock 表（`"Class.selector"` -> 返回值）。 |
 | `jni_callbacks` | `object` | 否 | `null` | `"Class.method"` / `"Class.field"` / `"method"` 到常量返回值的映射表。 |
 | `external_stubs` | `object` | 否 | `null` | 外部导入符号到自定义桩配置的映射（`{return, returnCstr, returnBytesHex, outMemWrites, builtin}`）。 |
 | `patch_hex` | `{target, hex}` | 否 | `null` | 执行前应用的字节补丁（自动失效 Unicorn TB 缓存）。 |
@@ -133,7 +145,7 @@ PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引�
 | `binary` | `string` | 是 | — | 本地 ELF/Mach-O 文件路径。 |
 | `symbol` | `string \| integer` | 是 | — | 入口符号名或十六进制 VA。 |
 | `dispatch_pc` | `string \| integer` | 条件必填 | 自动发现 | 分发器 VA（`mode="dispatch"` 必填；`mode="deflatten"` 可选覆写）。 |
-| `bundle` | `string` | 否 | `null` | 可选 `emu_bundle/` 快照目录（`mode="dispatch"`）。 |
+| `bundle` | `string` | 否 | `null` | 可选 `emu_bundle/` 或 `.dhbox` 快照目录（`mode="dispatch"`）。 |
 | `opcode_inject_pc` | `string \| integer` | 否 | 自动回溯 | 主动探测时修改 `opcode_reg` 的查表前 VA（省略时自动回溯）。 |
 | `args` | `array`（最多 16 项） | 否 | `[]` | 类型化调用参数（`mode="dispatch"`）。 |
 | `opcode_reg` | `string` | 否 | 自动推断 | 在 `dispatch_pc` 承载 Opcode/状态索引的寄存器名。 |
@@ -156,10 +168,17 @@ PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引�
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
-| `binary` | `string` | 是 | — | 本地 ELF/Mach-O 文件路径。 |
 | `symbol` | `string \| integer` | 是 | — | 目标符号名或十六进制 VA。 |
 | `args_a` | `array`（最多 16 项） | 是 | — | 第一组调用参数。 |
 | `args_b` | `array`（最多 16 项） | 是 | — | 第二组调用参数。 |
+| `binary` | `string` | 条件必填 | `null` | 本地 ELF/Mach-O 文件路径（`binary` 与 `bundle` 至少提供一项）。 |
+| `bundle` | `string` | 条件必填 | `null` | 可选 `emu_bundle/` v1 或 `.dhbox` v2 快照目录。 |
+| `extra_binaries` | `array<string>`（最多 8 项） | 否 | `[]` | 可选伴生 `.so`/`.dylib` 镜像列表。 |
+| `run_init_arrays` | `boolean` | 否 | `false` | 差分前是否执行 `.init_array` / `__mod_init_func` 构造函数。 |
+| `run_jni_onload` | `boolean` | 否 | `false` | 差分前是否执行 `JNI_OnLoad`。 |
+| `jni_callbacks` | `object` | 否 | `null` | 可选 JNI 回调 Mock。 |
+| `external_stubs` | `object` | 否 | `null` | 可选外部符号桩覆写。 |
+| `tracer_pid` | `integer`（`>=0`） | 否 | `0` | 模拟 `/proc/self/status` 中的 `TracerPid`。 |
 | `out_arg_index` | `integer`（`0..15`） | 否 | 自动选择 | 待对比的 `{type:"outbuf"}` 参数索引。 |
 | `max_insns` | `integer`（`1..10000000`） | 否 | `2000000` | 单轮最大指令预算。 |
 
@@ -167,18 +186,23 @@ PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引�
 
 ## 7. `vmp_analyze_trace`
 
-纯 PC 侧百万级轨迹分析器，支持 7 种专用分析模式。
+纯 PC 侧百万级轨迹分析器，支持 8 种专用分析模式。
 
 - **工具注解**：`readOnlyHint: false`，`destructiveHint: false`，`openWorldHint: false`
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
-| `path` | `string` | 是 | — | JSONL 轨迹文件路径（`mode="merge_tracedb"` 时为主 TraceDB 目录）。 |
-| `mode` | `"vmp" \| "profile" \| "lift" \| "export_tracedb" \| "merge_tracedb" \| "slice" \| "diff"` | 否 | `"vmp"` | 分析模式。 |
+| `path` | `string` | 是 | — | JSONL 轨迹文件路径（`mode="merge_tracedb"` 或 `mode="decompile_native"` 时为 TraceDB 目录）。 |
+| `mode` | `"vmp" \| "profile" \| "lift" \| "export_tracedb" \| "merge_tracedb" \| "decompile_native" \| "slice" \| "diff"` | 否 | `"vmp"` | 分析模式（`"decompile_native"` 调用 Rust `NativeDecompiler`：TraceDB 引导 `Specializer` + 循环加宽 + 线性/仿射/多项式 SiMBA + 20 向量比特精确验真并输出结构化 C）。 |
 | `other_path` | `string` | 条件必填 | `null` | 第二份轨迹文件（`diff` 必填）或待合并的 TraceDB 目录（`merge_tracedb`）。 |
 | `other_paths` | `array<string>` | 否 | `[]` | `merge_tracedb` 模式下额外待合并的 TraceDB 目录列表。 |
-| `binary` | `string` | 否 | `null` | `mode="profile"` 可选传入的本地 ELF/Mach-O，用于反汇编 Handler。 |
-| `image_base` | `string \| integer` | 否 | `0` | `mode="profile"` 可选镜像基址偏移。 |
+| `binary` | `string` | 否 | `null` | `mode="profile"` 可选传入的本地 ELF/Mach-O（反汇编 Handler），或 `mode="decompile_native"` 下的目标镜像路径。 |
+| `image_base` | `string \| integer` | 否 | `0` | `mode="profile"` 可选镜像基址偏移，或 `mode="decompile_native"` 下的基址 VA。 |
+| `entry_va` | `string \| integer` | 否 | 自动推断 | `mode="decompile_native"` 的入口 PC（十六进制 VA、整数或符号名）。 |
+| `code_bytes_hex` | `string` | 否 | `null` | `mode="decompile_native"` 可选原始 ARM64 机器码十六进制字节（不依赖 `binary` 时使用）。 |
+| `max_nodes` | `integer`（`1000..5000000`） | 否 | `500000` | `mode="decompile_native"` 的 SSA IR 最大节点数预算。 |
+| `verify_vectors` | `integer`（`0..200`） | 否 | `20` | `mode="decompile_native"` 的 Unicorn 比特精确校验向量数。 |
+| `param_count` | `integer`（`1..8`） | 否 | `4` | `mode="decompile_native"` 的目标函数参数个数。 |
 | `max_handlers` | `integer`（`1..256`） | 否 | `64` | `mode="profile"` ISA 表最大输出 Handler 数。 |
 | `max_pseudo_lines` | `integer`（`16..2000`） | 否 | `160` | `mode="profile"` 返回 `virtualPseudoC` 的最大行数。 |
 | `out_dir` | `string` | 条件必填 | `null` | 输出目录（`export_tracedb` 与 `merge_tracedb` 必填）。 |
@@ -194,7 +218,7 @@ PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引�
 
 ## 8. `vmp_probe_crypto`
 
-基于 Unicorn 的黑盒/白盒差分密码学探测工具。
+基于 Unicorn 的黑盒/白盒差分密码学探测工具，支持可选 Rust 多核并行 COW 差分阶段定位以及自动化白盒 AES-128 & SM4-128 DFA 主密钥恢复。
 
 - **工具注解**：`readOnlyHint: true`，`destructiveHint: false`，`openWorldHint: false`
 
@@ -216,6 +240,12 @@ PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引�
 | `start_after_seq` | `integer`（`0..500000000`） | 否 | `0` | 挂载阶段写监控前先零 Hook 裸跑快进 N 条指令。 |
 | `max_insns` | `integer`（`1..500000000`） | 否 | `3000000` | 单轮探测与阶段定界的指令预算。 |
 | `arg_template` | `array`（最多 16 项） | 否 | `null` | 自定义调用 ABI 模板，支持 `$payload_ptr`、`$payload_len`、`$ts`、`$nonce`、`$device_id`、`$out_ptr` 及类型化参数。 |
+| `run_dfa` | `boolean` | 否 | `false` | 是否启用 Rust 原生并行 COW 自动化白盒差分故障分析（DFA）主密钥恢复（`dfa`）。 |
+| `dfa_alg` | `"aes128" \| "sm4"` | 否 | `"aes128"` | `run_dfa=true` 时的目标白盒算法：`"aes128"`（Piret-Quisquater 第 9 轮 DFA）或 `"sm4"`（GB/T 32907-2016 四轮剥离 DFA）。 |
+| `dfa_fault_pc` | `string \| integer` | 否 | `null` | 可选 DFA 故障注入目标 PC 过滤（文件 VA、运行期 VA 或符号名）。 |
+| `dfa_state_offset` | `integer` | 否 | `null` | 可选 DFA 16 字节密文在输出/上下文缓冲中的字节偏移（或负 SP 偏移指定栈状态扫描窗口）。 |
+| `dfa_max_trials` | `integer`（`16..4096`） | 否 | `256` | 白盒 DFA 最大并行 COW 故障注入试验次数。 |
+| `parallel_diff` | `boolean` | 否 | `false` | 是否启用 Rust 原生多核并行 COW 差分数据流阶段定位器（`diff_stages_parallel`，`parallelDiff`）替代单线程 Python 阶段探测。 |
 
 ---
 
@@ -227,10 +257,17 @@ PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引�
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
-| `binary` | `string` | 是 | — | 本地 ELF/Mach-O 目标二进制。 |
 | `symbol` | `string \| integer` | 是 | — | 目标签名函数符号或十六进制 VA。 |
 | `candidate_script` | `string` | 是 | — | 本地候选 `.py` 脚本路径。 |
 | `candidate_func` | `string` | 是 | — | 候选函数名，签名 `(payload: bytes, ts: int, nonce: int, device_id: str) -> bytes \| hex`。 |
+| `binary` | `string` | 条件必填 | `null` | 本地 ELF/Mach-O 目标二进制（`binary` 与 `bundle` 至少提供一项）。 |
+| `bundle` | `string` | 条件必填 | `null` | 可选 `emu_bundle/` v1 或 `.dhbox` v2 快照目录。 |
+| `extra_binaries` | `array<string>`（最多 8 项） | 否 | `[]` | 可选伴生 `.so`/`.dylib` 镜像列表。 |
+| `run_init_arrays` | `boolean` | 否 | `false` | 验真前是否执行 `.init_array` / `__mod_init_func` 构造函数。 |
+| `run_jni_onload` | `boolean` | 否 | `false` | 验真前是否执行 `JNI_OnLoad`。 |
+| `jni_callbacks` | `object` | 否 | `null` | 可选 JNI 回调 Mock。 |
+| `external_stubs` | `object` | 否 | `null` | 可选外部符号桩覆写。 |
+| `tracer_pid` | `integer`（`>=0`） | 否 | `0` | 模拟 `/proc/self/status` 中的 `TracerPid`。 |
 | `out_size` | `integer`（`1..1024`） | 否 | `32` | 预期输出长度（字节）。 |
 | `count` | `integer`（`1..500`） | 否 | `100` | 测试向量组数。 |
 | `seed` | `integer` | 否 | `20261227` | 确定性伪随机种子。 |

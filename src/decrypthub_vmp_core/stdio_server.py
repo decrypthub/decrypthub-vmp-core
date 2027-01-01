@@ -12,6 +12,7 @@ from typing import Any
 
 from . import __version__
 from .mcp_tools import VMP_TOOL_NAMES, dispatch_vmp_tool, vmp_tool_definitions
+from .self_heal import build_actionable_error, collect_runtime_diagnostics
 
 PROTOCOL_VERSION = "2024-11-05"
 
@@ -63,8 +64,16 @@ def handle_mcp_request(msg: Any) -> dict[str, Any] | None:
         try:
             payload = dispatch_vmp_tool(name, args, bridge=None)
             is_err = payload.get("ok") is False
+            if is_err and "diagnostics" not in payload:
+                payload["diagnostics"] = collect_runtime_diagnostics()
         except Exception as exc:  # noqa: BLE001
-            payload = {"ok": False, "error": str(exc), "tool": name}
+            payload = {
+                "ok": False,
+                "error": str(exc),
+                "tool": name,
+                "actionableError": build_actionable_error("emulation_error", str(exc)),
+                "diagnostics": collect_runtime_diagnostics(),
+            }
             is_err = True
         text = json.dumps(payload, ensure_ascii=False, indent=2)
         return {

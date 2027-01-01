@@ -1,0 +1,230 @@
+# Native Accelerator (`dh_vmp_native`), Modular OS Layer & `.dhbox` v2 Guide
+
+**English** | [简体中文](../../zh-CN/guides/native-accelerator-and-dhbox.md) · [English Index](../README.md)
+
+`decrypthub-vmp-core 0.5.0` introduces an optional zero-QEMU-recompile Rust acceleration layer (`dh_vmp_native`), a modular `chomper`/`unidbg`-inspired Python OS emulation layer (`VirtualFS`, `os/android`, `os/ios`), self-contained `.dhbox` v2 offline blackbox bundles, automated White-Box AES-128 & SM4-128 DFA key recovery, and a native Rust ARM64 SSA decompiler.
+
+All capabilities remain **strictly optional at install time**: when `dh_vmp_native` is not installed, `decrypthub-vmp-core` falls back cleanly to the pure-Python Unicorn backend without errors or build requirements.
+
+---
+
+## 1. Zero-QEMU-Recompile Native Accelerator (`dh_vmp_native`)
+
+### Dynamic Unicorn 2 Binding
+
+`decrypthub-vmp-native` (`dh_vmp_native`) compiles as a compact zero-Cargo-dependency Rust C-ABI shared library (`dh_vmp_native.dll` / `libdh_vmp_native.so` / `libdh_vmp_native.dylib`). At runtime it dynamically binds the `unicorn` shared library already shipped by the active Python `unicorn` wheel via `LoadLibraryExW` / `dlopen`, eliminating QEMU C/C++ rebuilds and supporting **Python 3.10–3.14** out of the box via `ctypes`.
+
+Inspect availability and active capabilities at any time:
+
+```python
+from decrypthub_vmp_core import get_native_status
+
+print(get_native_status())
+# {
+#   "available": True,
+#   "backend": "dh-vmp-native",
+#   "version": "0.5.0",
+#   "unicornVersion": "2.1",
+#   "capabilities": ["run_heatmap", "capture_checkpoint", "diff_runs", "run_dfa", "decompile_trace"],
+#   ...
+# }
+```
+
+Or from the terminal:
+
+```bash
+dh-vmp info
+```
+
+> You can point `decrypthub-vmp-core` to a local source build of `dh_vmp_native` by setting `DECRYPTHUB_VMP_NATIVE_PATH=/path/to/decrypthub-vmp-native/python`.
+
+### Zero-Fallback Hybrid Boundary Callbacks (100–1600+ MIPS)
+
+Commercial VMP binaries frequently mix **100M+ instructions of pure obfuscated math** with **low-frequency OS syscalls, JNI calls, ObjC selectors, or libc/crypto stubs**. Rather than dropping the entire run back to slow Python hooks, `dh_vmp_native` executes inside native Unicorn 2 JIT and traps into Python only on low-frequency boundaries:
+
+- **Syscall boundary (`UC_HOOK_INTR`)**: Intercepts ARM64 `SVC #0` (Linux) and `SVC #0x80` (Darwin), extracts `svc_imm`, performs single-call 35-register batch GPR I/O, supports re-entrant `mem_read`/`mem_write`/`mmap`, and returns `CALLBACK_CONTINUE` / `CALLBACK_STOP_OK` / `CALLBACK_UNHANDLED`.
+- **Stub boundary (`UC_HOOK_CODE[stub_lo, stub_hi]`)**: Strictly address-filtered to the synthetic stub region (`0x6_0000_0000..`), imposing **zero hook overhead** on all VMP/application code outside the stub page. Pure memory/string libc helpers (`memset`, `memcpy`, `memmove`, `memcmp`, `strlen`, `strcmp`, `strncmp`, `memchr`, `strcpy`) are also mapped directly as native ARM64 leaf instructions for zero-callback JIT speed.
+- **Runtime compatibility**: Hybrid callbacks work identically across **L0**, **L1**, **L2**, and COW checkpoints.
+
+### L0–L3 Observation Modes, COW Checkpoints, Multi-Threading & Signals
+
+| Tier | Engine Mode | Overhead & Speed | Key Capabilities |
+| --- | --- | --- | --- |
+| **L0** | Bare-Metal JIT (`run_l0`) | Zero hooks on non-stub code (**100–1600+ MIPS**) | Fast blackbox execution, oracle evaluation, and warm-up fast-forward. |
+| **L1** | Native Heatmap (`trace_mode="heatmap"`, `run_heatmap`) | ~30–40x faster than Python Unicorn hooks | Fixed 5.2 MiB flat open-addressed edge table, Jaccard similarity phase segmentation, and C-layer range-filtered R/W I/O watchpoints. |
+| **L2** | Breakpoints & TraceDB | Targeted hooks only | Conditional PC breakpoints, compact Delta+ZigZag+Varint **`DHDB`** trace storage, direct `adh-tracedb/v6-compat` export, single-call batch dispatcher snapshots, and $O(N)$ generalized loop folding (period up to 4096). |
+| **L3 / COW** | Layered 4 KiB Sparse COW Memory | **`< 0.1 ms`** checkpoint restore; zero-copy `Arc` Layer 0 | Uncapped 4 KiB sparse dirty-page checkpoints, demand-paged Layer 1 (`READ\|WRITE\|FETCH_UNMAPPED`), multi-core parallel `diff_stages_parallel` (`parallel_diff=True`), `CooperativeScheduler` (`SYS_FUTEX`, `SYS_SCHED_YIELD`, per-thread `TPIDR_EL0`), and Linux AArch64 `SignalDispatcher` (`siginfo_t` + `ucontext_t` + `rt_sigreturn` for `SIGSEGV`/`SIGILL`/`SIGTRAP`). |
+
+---
+
+## 2. Modular Python OS Emulation Layer (`os/`)
+
+Inspired by `chomper` and `unidbg`, `decrypthub-vmp-core 0.5.0` organizes OS environment simulation into clean, hackable Python modules automatically attached to `Arm64EmuWorkbench`:
+
+### Programmable `VirtualFS` (`os/vfs.py`)
+
+`VirtualFS` provides a snapshot-able POSIX virtual filesystem and FD table (`open`/`openat`, `read`, `pread64`, `write`, `lseek`, `stat`/`fstat`/`newfstatat`, `close`, `dup`, `readlinkat`, `faccessat`, `getdents64`) with clean anti-detection defaults:
+
+- Synthesizes clean `/proc/self/maps` directly from live emulator segments (zero Frida/Zygisk/memfd artifacts).
+- Provides `/proc/self/status` (configurable `tracer_pid`), `/proc/self/cmdline`, `/proc/self/stat`, `/proc/cpuinfo`, `/system/build.prop`, and deterministic SHA-256 CTR `/dev/urandom` & `/dev/random`.
+- Mount custom static files, dynamic generators, streaming devices, or host directories:
+
+```python
+from decrypthub_vmp_core import Arm64EmuWorkbench
+
+wb = Arm64EmuWorkbench("libtarget.so")
+wb.vfs.mount_file("/data/local/tmp/license.dat", b"VALID-KEY-001")
+wb.vfs.mount_dynamic("/proc/uptime", lambda: b"12345.67 98765.43\n")
+wb.vfs.mount_dir("/data/data/com.example.app/files", "./extracted_app_files")
+```
+
+### Android Environment (`os/android/`)
+
+- **`LinuxSyscallDispatcher` (`os/android/syscalls.py`)**: Table-driven dispatcher covering 60+ ARM64 `svc #0` syscalls wired to `VirtualFS` and `PatchOverlayManager`.
+- **`AndroidSystemProperties` (`os/android/properties.py`)**: Configurable property store (`ro.build.version.sdk`, `ro.product.model`, `ro.debuggable=0`, `ro.secure=1`, `ro.boot.verifiedbootstate=green`, etc.) wired to `__system_property_get`, `property_get`, `__system_property_find`, `__system_property_read`, and zero-reentry trampoline `__system_property_read_callback`.
+- **`AndroidSysrootLinker` & `setup_bionic_tls` (`os/android/linker.py`)**: Recursively resolves `DT_NEEDED` dependencies from `~/.decrypthub/sysroot/android-api-<N>/` (or custom `sysroot_dir`, with optional `LiveBridge.pull_module` auto-caching) and populates realistic Bionic `TPIDR_EL0` TLS slots (`TLS_SLOT_SELF`, `THREAD_ID`, `ERRNO`, `STACK_GUARD`) plus ELF `PT_TLS` / `R_AARCH64_TLS_TPREL64` / `R_AARCH64_TLSDESC` relocations.
+- **Extended JNI & Streaming Library Hooks (`os/android/jni_ext.py`, `os/android/hooks.py`)**: Adds `Call*MethodV/A`, `CallStatic*MethodV/A`, `NewObject*`, `IntArray`/`ObjectArray`, `Exception*`/`ThrowNew`, `Push/PopLocalFrame`, `dl_iterate_phdr` (zero-reentry trampoline), `dladdr`, streaming OpenSSL/BoringSSL (`SHA*`/`MD5`/`EVP_MD_CTX_*`/`EVP_CIPHER_CTX_*` with automatic AES key capture), streaming `zlib` (`deflate*`/`inflate*`), and `VirtualFS`-backed `FILE*` streams.
+
+### iOS Environment (`os/ios/`)
+
+- **`DarwinSyscallDispatcher` (`os/ios/syscalls.py`)**: Extensible Darwin ARM64 `svc #0x80` BSD syscall (`x16 > 0`) and Mach trap (`x16 < 0`, e.g., `mach_task_self`, `mach_vm_allocate`, `mach_timebase_info`) dispatcher.
+- **`ObjcRuntime` (`os/ios/objc.py`)**: Python-backed Objective-C runtime (`objc_getClass`, `sel_registerName`, `objc_msgSend`, `objc_msgSendSuper2`, `objc_alloc*`, ARC retain/release/autorelease pools, auto-decoding static Mach-O `CFConstantString` structs) supporting `NSString`, `NSMutableString`, `NSData`, `NSMutableData`, `NSArray`, `NSMutableArray`, `NSDictionary`, `NSMutableDictionary`, `NSNumber`, `NSBundle`, `UIDevice`, `NSUUID`, `NSProcessInfo`, `NSUserDefaults`, custom `mock_selector()`, user patch overlays, and automatic `LiveBridge.rpc_call` fallback.
+- **`IOSFrameworks` (`os/ios/frameworks.py`)**: Streaming CommonCrypto (`CCCryptorCreate`/`Update`/`Final`/`Release`/`GetOutputLength` with automatic key capture), in-memory Keychain (`SecItemAdd`/`CopyMatching`/`Update`/`Delete`), MobileGestalt (`MGCopyAnswer`), CoreFoundation (`CFData*`/`CFString*`/`CFRetain`/`CFRelease`), and Darwin `sysctl`/`sysctlbyname` (including `CTL_KERN/KERN_PROC/KERN_PROC_PID` `P_TRACED` anti-debug synthesis).
+
+---
+
+## 3. `.dhbox` v2 Self-Contained Offline Blackbox (`DhBox`)
+
+`.dhbox` v2 extends `EmuBundle` v1 (`schemaVersion: 2`) while staying **100% backward compatible** with v1 loaders. In addition to binary segments, registers, and recorded boundaries, a `.dhbox` directory snapshots:
+
+- `image/<binary>` — Optional portable copy of the target ELF/Mach-O image;
+- `env.json` — Platform, `tracerPid`, `fixedTimeSec`, `randomSeed`, Android properties, JNI/ObjC mocks, `sysrootFiles`, `targetSymbol`, and `defaultArgs`;
+- `vfs/` — `vfs_manifest.json` + SHA-256 verified VirtualFS file blobs;
+- `sysroot/` — Optional companion/sysroot `.so`/`.dylib` images for zero-phone replay.
+
+### Export from Workbench & Generate a Standalone Harness
+
+```python
+from decrypthub_vmp_core import Arm64EmuWorkbench, DhBox
+
+wb = Arm64EmuWorkbench("libtarget.so", tracer_pid=0)
+wb.android_properties.set("ro.product.model", "Pixel 8 Pro")
+wb.vfs.mount_file("/data/local/tmp/cfg.json", '{"env":"prod"}')
+wb.run_init_arrays()
+
+# 1. Freeze everything into a portable .dhbox directory
+box = DhBox.from_workbench(
+    wb,
+    "out/sign.dhbox",
+    target_symbol="sign_vmp",
+    default_args=[
+        {"type": "bytes", "hex": "68656c6c6f"},
+        5,
+        {"type": "outbuf", "size": 32},
+    ],
+)
+
+# 2. Generate a standalone offline Python CLI / local HTTP demo runner
+runner_py = box.export_blackbox_harness("out/run_sign_offline.py")
+```
+
+Run the exported blackbox anywhere without a phone attached:
+
+```bash
+# One-shot offline call with custom payload
+python out/run_sign_offline.py --text "hello-world" --out-size 32
+
+# Or start a local loopback HTTP blackbox server on 127.0.0.1:8787
+python out/run_sign_offline.py --serve 8787
+```
+
+---
+
+## 4. Automated White-Box AES-128 & SM4-128 DFA Workflow
+
+When a binary embeds Chow-style or custom table-driven **White-Box AES-128** or **White-Box SM4-128** (so no plaintext key schedule exists in memory), invoke `vmp_probe_crypto` with `run_dfa=True` and `dfa_alg="aes128"` or `dfa_alg="sm4"`:
+
+```python
+from decrypthub_vmp_core import dispatch_vmp_tool
+
+# Automated White-Box AES-128 Piret-Quisquater DFA
+aes_dfa = dispatch_vmp_tool(
+    "vmp_probe_crypto",
+    {
+        "binary": "libwhitebox.so",
+        "symbol": "wb_aes_encrypt",
+        "payload_hex": "00112233445566778899aabbccddeeff",
+        "out_size": 16,
+        "arg_template": ["$payload_ptr", "$out_ptr"],
+        "run_dfa": True,
+        "dfa_alg": "aes128",
+        "dfa_max_trials": 256,
+    },
+)
+print("Recovered AES-128 key:", aes_dfa["dfa"].get("masterKeyHex"))
+
+# Automated White-Box SM4-128 (GB/T 32907-2016) 4-round peel-back DFA
+sm4_dfa = dispatch_vmp_tool(
+    "vmp_probe_crypto",
+    {
+        "binary": "libwhitebox_sm4.so",
+        "symbol": "wb_sm4_encrypt",
+        "payload_hex": "0123456789abcdeffedcba9876543210",
+        "out_size": 16,
+        "arg_template": ["$payload_ptr", "$out_ptr"],
+        "run_dfa": True,
+        "dfa_alg": "sm4",
+        "dfa_max_trials": 512,
+    },
+)
+print("Recovered SM4-128 key:", sm4_dfa["dfa"].get("masterKeyHex"))
+```
+
+How the native DFA engine handles real `-O2` binaries:
+- **Dual fault injection**: Runs multi-core parallel COW Unicorn trials injecting single-byte faults into both **memory writes** (stack/heap state buffers) and **`-O2` register-resident states**.
+- **AES-128 solver**: Noise-tolerant consensus Piret-Quisquater Round-9 DFA with automatic Round-10 -> Master Key inversion and verification.
+- **SM4-128 solver**: Exact GB/T 32907-2016 $L^{-1}$ differential filtering with 4-round sequential peel-back (`rk[31] -> rk[30] -> rk[29] -> rk[28] -> MK`), supporting both ciphertext-only and known-plaintext verification.
+
+> For large multi-stage obfuscated pipelines, combine `parallel_diff=True` first to locate the exact crypto-core stage VA and ciphertext offset (`dfa_state_offset` / `dfa_fault_pc`) before launching `run_dfa=True`.
+
+---
+
+## 5. Native Rust ARM64 SSA Decompiler (`mode="decompile_native"`)
+
+When static VMP devirtualization or linear-MBA lifting hits heavily obfuscated handlers (e.g., nested Stack-VMs, per-slot encrypted VRF registers, polynomial/affine MBA, or `x30` trampolines), run the `xdec`-inspired Rust SSA decompiler via `vmp_analyze_trace(mode="decompile_native")`:
+
+1. **Collect TraceDB or edge trace** with `vmp_emu_run(..., trace_mode="edge", export_tracedb_dir="out/tracedb")`.
+2. **Decompile & Bit-Exact Verify** with `vmp_analyze_trace`:
+
+```python
+from decrypthub_vmp_core import dispatch_vmp_tool
+
+dec = dispatch_vmp_tool(
+    "vmp_analyze_trace",
+    {
+        "path": "out/tracedb",
+        "mode": "decompile_native",
+        "binary": "libvmp_stripped.so",
+        "entry_va": "target_sign",
+        "param_count": 4,
+        "max_nodes": 500000,
+        "verify_vectors": 20,
+    },
+)
+print("Bit-exact verified:", dec.get("verified"), dec.get("verifyPassed"), "/", dec.get("verifyTotal"))
+print(dec.get("cCode", ""))
+```
+
+### Inside the Native Decompiler Pipeline
+- **Context-sensitive `Specializer`**: Evaluates the binary along TraceDB-guided edges using a unified byte-addressed `ShadowMem`, eagerly cancelling Tier-3 encrypted VRF accesses, penetrating `BR_COND` / `if-else` diamonds via path-sensitive fork-and-merge, and inlining nested `BL` / `x30` trampolines.
+- **Symbolic Loop Widening**: Prevents unbounded unrolling on counted loops while preserving symbolic induction structure.
+- **Algebraic Deobfuscation Passes**: Constant folding, 64/32-bit VRF width narrowing, OLLVM BCF opaque-predicate elimination, Boolean-lattice Möbius **Linear SiMBA**, arbitrary-degree Ring-DAG **Affine/Polynomial SiMBA & 6-step Hensel bijection cancellation**, backward `DemandedBits`, and DCE.
+- **20-Vector Bit-Exact Self-Verification**: Evaluates the emitted SSA IR against concrete Unicorn executions across `verify_vectors` randomized inputs to confirm exact bit-level equivalence — validated end-to-end against stripped Android NDK Clang Tier 1, Tier 2, and Tier 3 VMP binaries built by `decrypthub-vmp-forge`.
+
+---
+
+## Related Guides
+
+- [User-Side AI Agent Self-Heal & Patch Overlay Guide](./user-agent-self-heal.md)
+- [Host Integration (`LiveBridge v2`) & Oracle Verification](./host-integration.md)
+- [MCP Tools Reference](../reference/mcp-tools.md) · [Python API Reference](../reference/python-api.md)

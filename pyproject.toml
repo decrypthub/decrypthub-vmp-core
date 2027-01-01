@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "decrypthub-vmp-core"
-version = "0.4.0"
+version = "0.5.0"
 description = "Shared PC-side ARM64 VMP static analysis, Unicorn hybrid emulation, symbolic lifting, and Oracle verification core for DecryptHub (ADH & IDH)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -38,6 +38,7 @@ Issues = "https://github.com/decrypthub/decrypthub-vmp-core/issues"
 
 [project.scripts]
 decrypthub-vmp-mcp = "decrypthub_vmp_core.stdio_server:serve_stdio"
+dh-vmp = "decrypthub_vmp_core.cli:main"
 
 [project.optional-dependencies]
 dev = [
@@ -49,6 +50,9 @@ dev = [
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+dh_vmp_native = ["*.dll", "*.so", "*.dylib"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_pypi:
-        description: "Upload wheel/sdist to PyPI (requires PYPI_API_TOKEN secret)"
+        description: "Upload wheels/sdist to PyPI (requires PYPI_API_TOKEN secret)"
         required: false
         type: boolean
         default: false
@@ -21,7 +21,114 @@ permissions:
   contents: write
 
 jobs:
+  build-native-wheels:
+    name: Build ${{ matrix.name }} wheel
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            lib_name: dh_vmp_native.dll
+            plat_tag: win_amd64
+            run_native_tests: true
+          - name: linux-x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            lib_name: libdh_vmp_native.so
+            plat_tag: manylinux_2_35_x86_64
+            run_native_tests: true
+          - name: macos-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+            lib_name: libdh_vmp_native.dylib
+            plat_tag: macosx_11_0_arm64
+            run_native_tests: true
+          - name: macos-x64
+            os: macos-14
+            target: x86_64-apple-darwin
+            lib_name: libdh_vmp_native.dylib
+            plat_tag: macosx_10_15_x86_64
+            run_native_tests: false
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build & test tools
+        run: python -m pip install --upgrade pip && python -m pip install -e ".[dev]"
+      - name: Build & test Rust native accelerator + decompiler
+        run: |
+          cargo build --release --manifest-path native/Cargo.toml --target ${{ matrix.target }}
+          if [ "${{ matrix.run_native_tests }}" = "true" ]; then
+            UC_LIB=$(python -c "import sys, pathlib, unicorn; d = pathlib.Path(unicorn.__file__).resolve().parent / 'lib'; cands = ['unicorn.dll'] if sys.platform=='win32' else (['libunicorn.2.dylib','libunicorn.dylib'] if sys.platform=='darwin' else ['libunicorn.so.2','libunicorn.so']); print(next(str(d/n) for n in cands if (d/n).is_file()))")
+            export DH_UNICORN_LIB="$UC_LIB"
+            cargo test --release --manifest-path native/Cargo.toml --target ${{ matrix.target }}
+          fi
+      - name: Bundle prebuilt native library into platform-tagged py3-none wheel
+        env:
+          PLAT_TAG: ${{ matrix.plat_tag }}
+        run: |
+          rm -rf dist dist-platform
+          mkdir -p dist-platform
+          cp "native/target/${{ matrix.target }}/release/${{ matrix.lib_name }}" "src/dh_vmp_native/${{ matrix.lib_name }}"
+          if [ "${{ matrix.run_native_tests }}" = "true" ]; then
+            python -m pytest -p no:faulthandler -q
+          fi
+          python -m build --wheel --outdir dist-platform
+          rm -f "src/dh_vmp_native/${{ matrix.lib_name }}"
+          python - <<'PY'
+          import base64, hashlib, os, pathlib, zipfile
+          plat = os.environ["PLAT_TAG"]
+          src = next(pathlib.Path("dist-platform").glob("*-py3-none-any.whl"))
+          dst = src.with_name(src.name.replace("-py3-none-any.whl", f"-py3-none-{plat}.whl"))
+          with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
+              wheel_meta_name = None
+              wheel_meta_bytes = None
+              record_name = None
+              items = []
+              for info in zin.infolist():
+                  data = zin.read(info.filename)
+                  if info.filename.endswith(".dist-info/WHEEL"):
+                      text = data.decode("utf-8").replace("Tag: py3-none-any", f"Tag: py3-none-{plat}")
+                      text = text.replace("Root-Is-Purelib: true", "Root-Is-Purelib: false")
+                      data = text.encode("utf-8")
+                      wheel_meta_name = info.filename
+                      wheel_meta_bytes = data
+                  elif info.filename.endswith(".dist-info/RECORD"):
+                      record_name = info.filename
+                  items.append((info, data))
+              assert wheel_meta_name and wheel_meta_bytes and record_name
+              digest = base64.urlsafe_b64encode(hashlib.sha256(wheel_meta_bytes).digest()).rstrip(b"=").decode("ascii")
+              new_rec_line = f"{wheel_meta_name},sha256={digest},{len(wheel_meta_bytes)}"
+              for info, data in items:
+                  if info.filename == record_name:
+                      lines = [
+                          new_rec_line if ln.startswith(f"{wheel_meta_name},") else ln
+                          for ln in data.decode("utf-8").splitlines()
+                      ]
+                      data = ("\n".join(lines) + "\n").encode("utf-8")
+                  zout.writestr(info, data)
+          src.unlink()
+          print("RETAGGED_WHEEL:", dst.name)
+          PY
+          python -m twine check dist-platform/*.whl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.name }}
+          path: dist-platform/*.whl
+
   build-and-publish:
+    name: Build pure-Python fallback, verify & publish
+    needs: build-native-wheels
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -45,7 +152,13 @@ jobs:
               pathlib.Path("pyproject.toml").read_text(encoding="utf-8"),
               re.M,
           ).group(1)
+          v_rs = re.search(
+              r'^version\s*=\s*"([^"]+)"',
+              pathlib.Path("native/Cargo.toml").read_text(encoding="utf-8"),
+              re.M,
+          ).group(1)
           assert v_toml == pkg.__version__, f"Version mismatch: pyproject.toml={v_toml} vs __init__.py={pkg.__version__}"
+          assert v_toml == v_rs, f"Version mismatch: pyproject.toml={v_toml} vs native/Cargo.toml={v_rs}"
           if os.environ.get("REF_TYPE") == "tag":
               tag_ver = os.environ["REF_NAME"].removeprefix("v")
               assert tag_ver == v_toml, f"Tag {os.environ['REF_NAME']} does not match version {v_toml}"
@@ -53,12 +166,23 @@ jobs:
               out.write(f"version={v_toml}\n")
           print(f"Verified decrypthub-vmp-core version: {v_toml}")
           PY
-      - name: Run full test suite
-        run: python -m pytest -p no:faulthandler -v
-      - name: Build and verify distributions
+      - name: Verify docs and pure-Python fallback tests
+        run: |
+          python scripts/check_docs.py
+          python -m pytest -p no:faulthandler -v
+      - name: Build pure-Python fallback wheel and sdist
         run: |
           rm -rf dist
           python -m build
+      - name: Download platform wheels with bundled native accelerator
+        uses: actions/download-artifact@v4
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+      - name: Validate all distributions with twine
+        run: |
+          ls -la dist
           python -m twine check dist/decrypthub_vmp_core-*.whl dist/decrypthub_vmp_core-*.tar.gz
       - uses: actions/upload-artifact@v4
         with:
@@ -74,14 +198,13 @@ jobs:
           TAG: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', steps.meta.outputs.version) }}
         run: |
           set -euo pipefail
-          ASSETS=(
-            "dist/decrypthub_vmp_core-${VER}-py3-none-any.whl"
-            "dist/decrypthub_vmp_core-${VER}.tar.gz"
-          )
+          cd dist
+          sha256sum decrypthub_vmp_core-* > SHA256SUMS.txt
+          cd ..
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            gh release upload "$TAG" dist/decrypthub_vmp_core-* dist/SHA256SUMS.txt --clobber
           else
-            gh release create "$TAG" "${ASSETS[@]}" \
+            gh release create "$TAG" dist/decrypthub_vmp_core-* dist/SHA256SUMS.txt \
               --title "decrypthub-vmp-core ${TAG}" \
               --generate-notes
           fi

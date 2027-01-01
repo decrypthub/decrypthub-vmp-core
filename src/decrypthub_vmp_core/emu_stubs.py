@@ -9,10 +9,10 @@ import zlib
 from typing import TYPE_CHECKING, Any, Callable
 
 try:
-    from unicorn import UC_PROT_ALL, Uc, UcError, arm64_const as A
+    from unicorn import UC_PROT_ALL, UC_PROT_READ, UC_PROT_WRITE, Uc, UcError, arm64_const as A
     _XREGS = [getattr(A, f"UC_ARM64_REG_X{i}") for i in range(31)]
 except ImportError:  # pragma: no cover
-    UC_PROT_ALL = 0
+    UC_PROT_ALL = UC_PROT_READ = UC_PROT_WRITE = 0
     Uc = A = None  # type: ignore[assignment]
     UcError = Exception  # type: ignore[assignment,misc]
     _XREGS = []
@@ -38,7 +38,10 @@ _STACK_BASE = 0x0000_0007_0000_0000
 _STACK_SIZE = 0x0020_0000  # 2 MiB
 _TLS_BASE = 0x0000_0007_8000_0000
 _HEAP_BASE = 0x0000_0004_0000_0000
-_HEAP_SIZE = 0x0400_0000   # 64 MiB
+_HEAP_SIZE = 0x1000_0000   # 256 MiB virtual capacity (grown lazily in 4 MiB chunks)
+_HEAP_INITIAL_MAP = 0x0040_0000  # 4 MiB initial host commit
+_MMAP_BASE = 0x0000_0005_0000_0000
+_MMAP_LIMIT = 0x0000_0005_F000_0000
 _STUB_BASE = 0x0000_0006_0000_0000
 _STUB_SIZE = 0x0010_0000   # 1 MiB
 _SENTINEL = 0x0000_0006_000F_FFF0
@@ -196,6 +199,18 @@ class PosixStubsMixin:
             cur += step
             rem -= step
 
+    def _ensure_heap_mapped(self, end_addr: int) -> None:
+        mapped_end = getattr(self, "_heap_mapped_end", _HEAP_BASE + _HEAP_INITIAL_MAP)
+        if end_addr <= mapped_end:
+            return
+        target_end = min(_HEAP_BASE + _HEAP_SIZE, _align_up(max(end_addr, mapped_end + _HEAP_INITIAL_MAP), _HEAP_INITIAL_MAP))
+        if target_end < end_addr:
+            target_end = _align_up(end_addr, _PAGE)
+        if target_end > _HEAP_BASE + _HEAP_SIZE:
+            raise MemoryError("Emulator heap exhausted")
+        self.uc.mem_map(mapped_end, target_end - mapped_end, UC_PROT_READ | UC_PROT_WRITE)
+        self._heap_mapped_end = target_end
+
     def malloc(self, size: int) -> int:
         if size < 0 or size > _HEAP_SIZE:
             raise MemoryError(f"Invalid or oversized emulator malloc request: {size}")
@@ -203,11 +218,18 @@ class PosixStubsMixin:
         for i, (addr, cap) in enumerate(self._free_list):
             if cap >= sz:
                 self._free_list.pop(i)
-                self._allocs[addr] = cap
+                rem = cap - sz
+                if rem >= 32:
+                    self._free_list.append((addr + sz, rem))
+                    self._free_list.sort(key=lambda x: x[0])
+                    self._allocs[addr] = sz
+                else:
+                    self._allocs[addr] = cap
                 return addr
         addr = self._heap_cursor
         if addr + sz > _HEAP_BASE + _HEAP_SIZE:
             raise MemoryError("Emulator heap exhausted")
+        self._ensure_heap_mapped(addr + sz)
         self._heap_cursor += sz
         self._allocs[addr] = sz
         return addr
@@ -216,8 +238,77 @@ class PosixStubsMixin:
         if addr == 0:
             return
         cap = self._allocs.pop(addr, None)
-        if cap is not None:
-            self._free_list.append((addr, cap))
+        if cap is None:
+            return
+        self._free_list.append((addr, cap))
+        self._free_list.sort(key=lambda x: x[0])
+        merged: list[tuple[int, int]] = []
+        for a, c in self._free_list:
+            if merged and merged[-1][0] + merged[-1][1] == a:
+                merged[-1] = (merged[-1][0], merged[-1][1] + c)
+            else:
+                merged.append((a, c))
+        self._free_list = merged
+
+    def mmap_alloc(self, size: int, *, prot: int = 7, hint: int = 0) -> int:
+        """Allocate pages in the dedicated mmap region (`0x5_0000_0000+`), isolated from malloc heap."""
+        _ = hint
+        sz = _align_up(max(_PAGE, int(size)), _PAGE)
+        uc_prot = UC_PROT_ALL if (prot & 4) else (UC_PROT_READ | UC_PROT_WRITE)
+        free_list: list[tuple[int, int]] = getattr(self, "_mmap_free_list", [])
+        for i, (m_addr, m_cap) in enumerate(free_list):
+            if m_cap >= sz:
+                free_list.pop(i)
+                if m_cap > sz:
+                    free_list.append((m_addr + sz, m_cap - sz))
+                    free_list.sort(key=lambda x: x[0])
+                self._zero_mem_chunked(m_addr, sz)
+                try:
+                    self.uc.mem_protect(m_addr, sz, uc_prot)
+                    if prot & 4:
+                        self.uc.ctl_remove_cache(m_addr, m_addr + sz)
+                except Exception:
+                    pass
+                self._mmap_regions[m_addr] = sz
+                return m_addr
+
+        cur = getattr(self, "_mmap_cursor", _MMAP_BASE)
+        if cur + sz > _MMAP_LIMIT:
+            raise MemoryError("Emulator mmap address space exhausted")
+        self._map_missing_range(cur, cur + sz, uc_prot)
+        self._zero_mem_chunked(cur, sz)
+        if prot & 4:
+            try:
+                self.uc.ctl_remove_cache(cur, cur + sz)
+            except Exception:
+                pass
+        self._mmap_cursor = cur + sz
+        self._mmap_regions[cur] = sz
+        return cur
+
+    def mmap_free(self, addr: int, size: int = 0, *, reason: str = "munmap") -> None:
+        """Release a dedicated mmap region (snapping ephemeral contents & coalescing reusable pages)."""
+        if addr == 0:
+            return
+        sz = self._mmap_regions.pop(addr, 0)
+        if sz:
+            self._snapshot_ephemeral(addr, sz, reason)
+            free_list: list[tuple[int, int]] = getattr(self, "_mmap_free_list", [])
+            free_list.append((addr, sz))
+            free_list.sort(key=lambda x: x[0])
+            merged: list[tuple[int, int]] = []
+            for a, c in free_list:
+                if merged and merged[-1][0] + merged[-1][1] == a:
+                    merged[-1] = (merged[-1][0], merged[-1][1] + c)
+                else:
+                    merged.append((a, c))
+            self._mmap_free_list = merged
+            return
+        if _HEAP_BASE <= addr < _HEAP_BASE + _HEAP_SIZE:
+            hsz = self._allocs.get(addr, size)
+            if hsz:
+                self._snapshot_ephemeral(addr, hsz, reason)
+            self.free(addr)
 
     def alloc_bytes(self, data: bytes) -> int:
         addr = self.malloc(len(data) + 16)
@@ -257,6 +348,36 @@ class PosixStubsMixin:
         self._stubs[addr] = (name, fn)
         self._stub_by_name[name] = addr
         return addr
+
+    def _register_trampoline_stub(self, name: str, fn: Callable[[], None]) -> int:
+        """Register a stub that ends with `br x16` instead of `ret`, enabling zero-reentry
+        guest callback redirection (for `pthread_once`, `dispatch_once`, `dl_iterate_phdr`, etc.)
+        without ever calling recursive `uc.emu_start()` inside `UC_HOOK_CODE`.
+        """
+        addr = self._stub_cursor
+        self._stub_cursor += 8
+        # ARM64 `br x16` = 0xD61F0200
+        self.uc.mem_write(addr, struct.pack("<I", 0xD61F0200))
+        self._stubs[addr] = (name, fn)
+        self._stub_by_name[name] = addr
+        return addr
+
+    def _redirect_via_trampoline(
+        self,
+        *,
+        target_fn: int,
+        caller_lr: int,
+        arg_regs: dict[int, int] | None = None,
+        return_x0: int | None = 0,
+    ) -> None:
+        """Redirect execution to a guest function via `br x16` and resume cleanly to `caller_lr` on return."""
+        uc = self.uc
+        self._trampoline_ret_stack.append((caller_lr, return_x0))
+        for r_idx, r_val in (arg_regs or {}).items():
+            if 0 <= r_idx <= 7:
+                uc.reg_write(_XREGS[r_idx], int(r_val) & 0xFFFFFFFFFFFFFFFF)
+        uc.reg_write(A.UC_ARM64_REG_LR, self._trampoline_ret_addr)
+        uc.reg_write(A.UC_ARM64_REG_X16, int(target_fn) & 0xFFFFFFFFFFFFFFFF)
 
     def _get_or_create_stub(self, name: str) -> int:
         if name in self._stub_by_name:
@@ -582,7 +703,47 @@ class PosixStubsMixin:
             pre_dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
             pre_src = int(uc.reg_read(A.UC_ARM64_REG_X1))
             pre_n = int(uc.reg_read(A.UC_ARM64_REG_X2))
-            fn()
+
+            # Check crash-isolated user patch overlay before invoking built-in/default stub
+            overlay = getattr(self, "patch_overlay", None)
+            overlay_handled = False
+            if (
+                overlay is not None
+                and not name.startswith(("JNIEnv::", "JavaVM::"))
+                and name not in {"__vmp_trampoline_return", "__dl_iterate_phdr_step"}
+                and overlay.has_stub(name)
+            ):
+                overlay_handled, ov_rv = overlay.invoke_stub(name, self)
+                if overlay_handled:
+                    self.stub_calls.append({"name": name, "patchedByOverlay": True})
+                    if isinstance(ov_rv, dict):
+                        for mw in ov_rv.get("outMemWrites") or ():
+                            raw_hex = mw.get("hex")
+                            if not raw_hex:
+                                continue
+                            blob = bytes.fromhex(str(raw_hex))
+                            arg_i = int(mw.get("argIndex", 0))
+                            off = int(mw.get("offset", 0) or 0)
+                            if 0 <= arg_i <= 7:
+                                dst_ptr = int(uc.reg_read(_XREGS[arg_i])) + off
+                                if dst_ptr >= 0x10000 and blob:
+                                    uc.mem_write(dst_ptr, blob)
+                        if "returnCstr" in ov_rv:
+                            uc.reg_write(A.UC_ARM64_REG_X0, self.alloc_cstr(str(ov_rv["returnCstr"])))
+                        elif "returnBytesHex" in ov_rv:
+                            uc.reg_write(A.UC_ARM64_REG_X0, self.alloc_bytes(bytes.fromhex(str(ov_rv["returnBytesHex"]))))
+                        elif "return" in ov_rv:
+                            rv_raw = ov_rv["return"]
+                            rv_i = int(rv_raw, 0) if isinstance(rv_raw, str) else int(rv_raw)
+                            uc.reg_write(A.UC_ARM64_REG_X0, rv_i & 0xFFFFFFFFFFFFFFFF)
+                    elif isinstance(ov_rv, int):
+                        uc.reg_write(A.UC_ARM64_REG_X0, ov_rv & 0xFFFFFFFFFFFFFFFF)
+                    elif isinstance(ov_rv, str):
+                        uc.reg_write(A.UC_ARM64_REG_X0, self.alloc_cstr(ov_rv))
+                    elif isinstance(ov_rv, (bytes, bytearray)):
+                        uc.reg_write(A.UC_ARM64_REG_X0, self.alloc_bytes(bytes(ov_rv)))
+            if not overlay_handled:
+                fn()
             watch_cb = getattr(self, "_watch_hook_cb", None)
             if watch_cb is not None:
                 w_lr = int(uc.reg_read(A.UC_ARM64_REG_LR))
@@ -960,6 +1121,42 @@ class PosixStubsMixin:
                 var_args = [int(uc.reg_read(_XREGS[i])) for i in range(3, 8)] + _read_darwin_stack_varargs(sp_val, max_args=8)
             _format_from_args(dst, cap, fmt_ptr, var_args)
 
+        def s_sprintf() -> None:
+            dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            fmt_ptr = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            sp_val = int(uc.reg_read(A.UC_ARM64_REG_SP))
+            if _is_macho_abi():
+                var_args = _read_darwin_stack_varargs(sp_val)
+            else:
+                var_args = [int(uc.reg_read(_XREGS[i])) for i in range(2, 8)] + _read_darwin_stack_varargs(sp_val, max_args=8)
+            _format_from_args(dst, 65536, fmt_ptr, var_args)
+
+        def s_sprintf_chk() -> None:
+            dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            cap = int(uc.reg_read(A.UC_ARM64_REG_X2)) or 65536
+            fmt_ptr = int(uc.reg_read(A.UC_ARM64_REG_X3))
+            sp_val = int(uc.reg_read(A.UC_ARM64_REG_SP))
+            if _is_macho_abi():
+                var_args = _read_darwin_stack_varargs(sp_val)
+            else:
+                var_args = [int(uc.reg_read(_XREGS[i])) for i in range(4, 8)] + _read_darwin_stack_varargs(sp_val, max_args=8)
+            _format_from_args(dst, min(cap, 65536), fmt_ptr, var_args)
+
+        prng_state = [1]
+
+        def s_srand() -> None:
+            prng_state[0] = int(uc.reg_read(A.UC_ARM64_REG_X0)) & 0xFFFFFFFF
+
+        def s_rand() -> None:
+            prng_state[0] = (prng_state[0] * 1103515245 + 12345) & 0x7FFFFFFF
+            uc.reg_write(A.UC_ARM64_REG_X0, prng_state[0])
+
+        def s_exit() -> None:
+            code = int(uc.reg_read(A.UC_ARM64_REG_X0)) & 0xFFFFFFFF
+            self.stub_calls.append({"name": "_Exit", "code": code})
+            uc.reg_write(A.UC_ARM64_REG_X0, code)
+            uc.emu_stop()
+
         def s_snprintf_chk() -> None:
             dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
             cap = int(uc.reg_read(A.UC_ARM64_REG_X1))
@@ -1016,13 +1213,10 @@ class PosixStubsMixin:
                     pass
 
         def s_mmap() -> None:
+            hint = int(uc.reg_read(A.UC_ARM64_REG_X0))
             sz = _align_up(max(4096, int(uc.reg_read(A.UC_ARM64_REG_X1))))
             prot = int(uc.reg_read(A.UC_ARM64_REG_X2))
-            p = self.malloc(sz)
-            self._zero_mem_chunked(p, sz)
-            if prot & 4:
-                _apply_mem_prot(p, sz, prot | 3)
-            self._mmap_regions[p] = sz
+            p = self.mmap_alloc(sz, prot=prot, hint=hint)
             uc.reg_write(A.UC_ARM64_REG_X0, p)
 
         def s_mprotect() -> None:
@@ -1080,10 +1274,8 @@ class PosixStubsMixin:
 
         def s_munmap() -> None:
             p = int(uc.reg_read(A.UC_ARM64_REG_X0))
-            sz = self._mmap_regions.pop(p, self._allocs.get(p, 0))
-            if sz:
-                self._snapshot_ephemeral(p, sz, "munmap")
-            self.free(p)
+            sz = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            self.mmap_free(p, sz, reason="munmap")
             uc.reg_write(A.UC_ARM64_REG_X0, 0)
 
         def s_getauxval() -> None:
@@ -1096,17 +1288,30 @@ class PosixStubsMixin:
             uc.emu_stop()
             raise RuntimeError("__stack_chk_fail triggered inside emulator")
 
+        def s_trampoline_return() -> None:
+            if self._trampoline_ret_stack:
+                saved_lr, ret_x0 = self._trampoline_ret_stack.pop()
+                uc.reg_write(A.UC_ARM64_REG_LR, saved_lr)
+                if ret_x0 is not None:
+                    uc.reg_write(A.UC_ARM64_REG_X0, ret_x0 & 0xFFFFFFFFFFFFFFFF)
+
+        self._trampoline_ret_addr = self._register_stub("__vmp_trampoline_return", s_trampoline_return)
+
         def s_pthread_once() -> None:
             once_ptr = int(uc.reg_read(A.UC_ARM64_REG_X0))
             init_fn = int(uc.reg_read(A.UC_ARM64_REG_X1))
-            if once_ptr not in self._pthread_once_done and init_fn:
+            caller_lr = int(uc.reg_read(A.UC_ARM64_REG_LR))
+            if once_ptr not in self._pthread_once_done and init_fn >= 0x10000:
                 self._pthread_once_done.add(once_ptr)
-                # Execute init_fn synchronously preserving caller LR
-                saved_lr = uc.reg_read(A.UC_ARM64_REG_LR)
-                uc.reg_write(A.UC_ARM64_REG_LR, _SENTINEL)
-                uc.emu_start(init_fn, _SENTINEL, count=2_000_000)
-                uc.reg_write(A.UC_ARM64_REG_LR, saved_lr)
+                if once_ptr >= 0x10000:
+                    try:
+                        uc.mem_write(once_ptr, struct.pack("<I", 1))
+                    except Exception:
+                        pass
+                self._redirect_via_trampoline(target_fn=init_fn, caller_lr=caller_lr, arg_regs={}, return_x0=0)
+                return
             uc.reg_write(A.UC_ARM64_REG_X0, 0)
+            uc.reg_write(A.UC_ARM64_REG_X16, caller_lr)
 
         def s_realloc() -> None:
             old_p = int(uc.reg_read(A.UC_ARM64_REG_X0))
@@ -1301,39 +1506,45 @@ class PosixStubsMixin:
         def s_dispatch_once() -> None:
             pred = int(uc.reg_read(A.UC_ARM64_REG_X0))
             blk = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            caller_lr = int(uc.reg_read(A.UC_ARM64_REG_LR))
             if pred >= 0x10000 and pred not in self._pthread_once_done and blk >= 0x10000:
                 self._pthread_once_done.add(pred)
                 try:
                     invoke_fn = struct.unpack("<Q", bytes(uc.mem_read(blk + 16, 8)))[0]
                     uc.mem_write(pred, struct.pack("<q", -1))
                     if invoke_fn >= 0x10000:
-                        saved_lr = uc.reg_read(A.UC_ARM64_REG_LR)
-                        saved_x0 = uc.reg_read(A.UC_ARM64_REG_X0)
-                        uc.reg_write(A.UC_ARM64_REG_X0, blk)
-                        uc.reg_write(A.UC_ARM64_REG_LR, _SENTINEL)
-                        uc.emu_start(invoke_fn, _SENTINEL, count=2_000_000)
-                        uc.reg_write(A.UC_ARM64_REG_X0, saved_x0)
-                        uc.reg_write(A.UC_ARM64_REG_LR, saved_lr)
+                        self._redirect_via_trampoline(
+                            target_fn=invoke_fn,
+                            caller_lr=caller_lr,
+                            arg_regs={0: blk},
+                            return_x0=0,
+                        )
+                        return
                 except Exception:
                     pass
             uc.reg_write(A.UC_ARM64_REG_X0, 0)
+            uc.reg_write(A.UC_ARM64_REG_X16, caller_lr)
 
         def s_dispatch_once_f() -> None:
             pred = int(uc.reg_read(A.UC_ARM64_REG_X0))
             ctx = int(uc.reg_read(A.UC_ARM64_REG_X1))
             fn_va = int(uc.reg_read(A.UC_ARM64_REG_X2))
+            caller_lr = int(uc.reg_read(A.UC_ARM64_REG_LR))
             if pred >= 0x10000 and pred not in self._pthread_once_done and fn_va >= 0x10000:
                 self._pthread_once_done.add(pred)
                 try:
                     uc.mem_write(pred, struct.pack("<q", -1))
-                    saved_lr = uc.reg_read(A.UC_ARM64_REG_LR)
-                    uc.reg_write(A.UC_ARM64_REG_X0, ctx)
-                    uc.reg_write(A.UC_ARM64_REG_LR, _SENTINEL)
-                    uc.emu_start(fn_va, _SENTINEL, count=2_000_000)
-                    uc.reg_write(A.UC_ARM64_REG_LR, saved_lr)
+                    self._redirect_via_trampoline(
+                        target_fn=fn_va,
+                        caller_lr=caller_lr,
+                        arg_regs={0: ctx},
+                        return_x0=0,
+                    )
+                    return
                 except Exception:
                     pass
             uc.reg_write(A.UC_ARM64_REG_X0, 0)
+            uc.reg_write(A.UC_ARM64_REG_X16, caller_lr)
 
         def _make_hash_stub(algo_name: str, digest_sz: int) -> Callable[[], None]:
             def _fn() -> None:
@@ -1535,6 +1746,15 @@ class PosixStubsMixin:
             ("atoi", s_atoi),
             ("snprintf", s_snprintf),
             ("__snprintf_chk", s_snprintf_chk),
+            ("sprintf", s_sprintf),
+            ("__sprintf_chk", s_sprintf_chk),
+            ("rand", s_rand),
+            ("srand", s_srand),
+            ("random", s_rand),
+            ("srandom", s_srand),
+            ("_Exit", s_exit),
+            ("_exit", s_exit),
+            ("exit", s_exit),
             ("vsnprintf", s_vsnprintf),
             ("__vsnprintf_chk", s_vsnprintf_chk),
             ("gettimeofday", s_gettimeofday),
@@ -1569,8 +1789,6 @@ class PosixStubsMixin:
             ("dlopen", s_dlopen),
             ("dlsym", s_dlsym),
             ("dlclose", lambda: uc.reg_write(A.UC_ARM64_REG_X0, 0)),
-            ("dispatch_once", s_dispatch_once),
-            ("dispatch_once_f", s_dispatch_once_f),
             ("crc32", s_crc32),
             ("adler32", s_adler32),
             ("compress2", s_compress2),
@@ -1596,22 +1814,25 @@ class PosixStubsMixin:
             ("pthread_key_create", s_pthread_key_create),
             ("pthread_setspecific", s_pthread_setspecific),
             ("pthread_getspecific", s_pthread_getspecific),
-            ("objc_retain", lambda: None),
-            ("objc_autoreleaseReturnValue", lambda: None),
-            ("objc_release", lambda: uc.reg_write(A.UC_ARM64_REG_X0, 0)),
             ("getauxval", s_getauxval),
-            ("pthread_once", s_pthread_once),
             ("__stack_chk_fail", s_stack_chk_fail),
             ("__cxa_atexit", lambda: uc.reg_write(A.UC_ARM64_REG_X0, 0)),
         ]:
             self._register_stub(name, fn)
 
+        # Register trampoline-redirected once-initializers (zero recursive uc.emu_start)
+        self._register_trampoline_stub("pthread_once", s_pthread_once)
+        self._register_trampoline_stub("dispatch_once", s_dispatch_once)
+        self._register_trampoline_stub("dispatch_once_f", s_dispatch_once_f)
+
     def _classify_addr_region(self, addr: int) -> str:
         if _HEAP_BASE <= addr < _HEAP_BASE + _HEAP_SIZE:
             return "heap"
+        if _MMAP_BASE <= addr < _MMAP_LIMIT:
+            return "mmap"
         if _STACK_BASE <= addr < _STACK_BASE + _STACK_SIZE:
             return "stack"
-        if _TLS_BASE <= addr < _TLS_BASE + _PAGE:
+        if _TLS_BASE <= addr < _TLS_BASE + _PAGE * 4:
             return "tls"
         if _STUB_BASE <= addr < _STUB_BASE + _STUB_SIZE:
             return "stub"
@@ -1628,6 +1849,7 @@ class PosixStubsMixin:
             "imageSlide": hex(self.image_slide),
             "heapBase": hex(_HEAP_BASE),
             "heapSize": _HEAP_SIZE,
+            "mmapBase": hex(_MMAP_BASE),
             "stackBase": hex(_STACK_BASE),
             "stackTop": hex(_STACK_BASE + _STACK_SIZE),
             "tlsBase": hex(_TLS_BASE),
@@ -1669,10 +1891,8 @@ class PosixStubsMixin:
         nr = int(uc.reg_read(A.UC_ARM64_REG_X16 if is_darwin else A.UC_ARM64_REG_X8))
         if is_darwin and nr >= (1 << 63):
             nr -= (1 << 64)
-        x0 = int(uc.reg_read(A.UC_ARM64_REG_X0))
-        x1 = int(uc.reg_read(A.UC_ARM64_REG_X1))
-        x2 = int(uc.reg_read(A.UC_ARM64_REG_X2))
-        x3 = int(uc.reg_read(A.UC_ARM64_REG_X3))
+        sc_args = [int(uc.reg_read(_XREGS[i])) for i in range(6)]
+        x0, x1, x2 = sc_args[0], sc_args[1], sc_args[2]
         sc_name = lookup_arm64_syscall_name(abs(nr), darwin=is_darwin) or f"svc_{nr}"
         detail: dict[str, Any] = {
             "nr": nr,
@@ -1686,195 +1906,12 @@ class PosixStubsMixin:
             self.syscalls.append(detail)
             return
 
-        ret = -38  # -ENOSYS (or Darwin errno set via darwin_err)
         darwin_err = False
         out_writes: list[dict[str, Any]] = []
-
         if is_darwin:
-            if nr == 20:  # getpid
-                ret = 12345
-            elif nr == 24:  # getuid
-                ret = 501
-            elif nr == 372:  # thread_selfid
-                ret = 12345
-            elif nr == 26:  # ptrace (e.g. PT_DENY_ATTACH = 31)
-                detail["request"] = x0
-                ret = 0
-            elif nr == 116:  # gettimeofday
-                if x0 >= 0x10000:
-                    tv_bytes = struct.pack("<QI", self.fixed_time_sec, 123456)
-                    uc.mem_write(x0, tv_bytes)
-                    if self._record_boundaries:
-                        out_writes.append({"argIndex": 0, "offset": 0, "hex": tv_bytes.hex()})
-                ret = 0
-            elif nr == 202:  # sysctl(name, namelen, oldp, oldlenp, newp, newlen)
-                # Handle anti-debug KERN_PROC_PID: CTL_KERN(1), KERN_PROC(14), KERN_PROC_PID(1)
-                ret = 0
-                if x0 >= 0x10000 and x1 >= 3 and x2 >= 0x10000:
-                    try:
-                        mib = struct.unpack("<3I", bytes(uc.mem_read(x0, 12)))
-                        detail["mib"] = list(mib)
-                        if mib == (1, 14, 1):
-                            # Darwin arm64 struct kinfo_proc is 648 bytes; kp_proc.p_flag is uint32 at offset 32 (P_TRACED = 0x800)
-                            req_len = struct.unpack("<Q", bytes(uc.mem_read(x3, 8)))[0] if x3 >= 0x10000 else 648
-                            buf_len = min(max(64, int(req_len)), 648)
-                            kp = bytearray(buf_len)
-                            if self.tracer_pid and buf_len >= 36:
-                                struct.pack_into("<I", kp, 32, 0x800)
-                            uc.mem_write(x2, bytes(kp))
-                            if x3 >= 0x10000:
-                                uc.mem_write(x3, struct.pack("<Q", buf_len))
-                            if self._record_boundaries:
-                                out_writes.append({"argIndex": 2, "offset": 0, "hex": bytes(kp).hex()})
-                    except Exception:
-                        ret = 22  # EINVAL
-                        darwin_err = True
-            elif nr in (5, 398):  # open / open_nocancel
-                path = self.read_cstr(x0).decode("utf-8", "replace")
-                detail["path"] = path
-                ret = 2  # ENOENT
-                darwin_err = True
-            elif nr in (3, 396):  # read / read_nocancel
-                entry = self._fds.get(x0)
-                if entry is None:
-                    ret = 9  # EBADF
-                    darwin_err = True
-                else:
-                    data, pos = entry
-                    chunk = data[pos:pos + x2]
-                    if chunk:
-                        uc.mem_write(x1, chunk)
-                        if self._record_boundaries and len(chunk) <= 4096:
-                            out_writes.append({"argIndex": 1, "offset": 0, "hex": chunk.hex()})
-                    self._fds[x0] = (data, pos + len(chunk))
-                    ret = len(chunk)
-            elif nr in (6, 399):  # close / close_nocancel
-                self._fds.pop(x0, None)
-                ret = 0
-            elif nr == 197:  # Darwin mmap(addr, len, prot, flags, fd, off)
-                sz = _align_up(max(4096, x1))
-                p = self.malloc(sz)
-                self._zero_mem_chunked(p, sz)
-                if x2 & 4:
-                    try:
-                        uc.mem_protect(_align_down(p), sz, UC_PROT_ALL)
-                        uc.ctl_remove_cache(_align_down(p), _align_down(p) + sz)
-                    except Exception:
-                        pass
-                self._mmap_regions[p] = sz
-                ret = p
-            elif nr == 73:  # Darwin munmap
-                sz = self._mmap_regions.pop(x0, self._allocs.get(x0, 0))
-                if sz:
-                    self._snapshot_ephemeral(x0, sz, "svc_munmap")
-                self.free(x0)
-                ret = 0
-            elif nr == 74:  # Darwin mprotect(addr, len, prot)
-                if x0 >= 0x10000 and x1 > 0:
-                    lo = _align_down(x0)
-                    hi = _align_up(x0 + x1)
-                    try:
-                        uc.mem_protect(lo, hi - lo, UC_PROT_ALL if (x2 & 4) else (x2 & 7 or UC_PROT_ALL))
-                        if x2 & 4:
-                            uc.ctl_remove_cache(lo, hi)
-                    except Exception:
-                        pass
-                ret = 0
-            else:
-                ret = 78  # Darwin ENOSYS
-                darwin_err = True
-        elif nr == 222:  # Linux mmap(addr, len, prot, flags, fd, off)
-            sz = _align_up(max(4096, x1))
-            p = self.malloc(sz)
-            self._zero_mem_chunked(p, sz)
-            if x2 & 4:
-                try:
-                    uc.mem_protect(_align_down(p), sz, UC_PROT_ALL)
-                    uc.ctl_remove_cache(_align_down(p), _align_down(p) + sz)
-                except Exception:
-                    pass
-            self._mmap_regions[p] = sz
-            ret = p
-        elif nr == 215:  # Linux munmap
-            sz = self._mmap_regions.pop(x0, self._allocs.get(x0, 0))
-            if sz:
-                self._snapshot_ephemeral(x0, sz, "svc_munmap")
-            self.free(x0)
-            ret = 0
-        elif nr == 226:  # Linux mprotect(addr, len, prot)
-            if x0 >= 0x10000 and x1 > 0:
-                lo = _align_down(x0)
-                hi = _align_up(x0 + x1)
-                try:
-                    uc.mem_protect(lo, hi - lo, UC_PROT_ALL if (x2 & 4) else (x2 & 7 or UC_PROT_ALL))
-                    if x2 & 4:
-                        uc.ctl_remove_cache(lo, hi)
-                except Exception:
-                    pass
-            ret = 0
-        elif nr in (48, 79, 80):  # faccessat / newfstatat / fstat
-            ret = -2  # -ENOENT
-        elif nr == 98:  # futex
-            ret = 0
-        elif nr == 160:  # uname
-            if x0 >= 0x10000:
-                ub = b"Linux".ljust(65, b"\x00") + b"localhost".ljust(65, b"\x00") + b"6.1.0".ljust(65, b"\x00") + b"#1 SMP".ljust(65, b"\x00") + b"aarch64".ljust(65, b"\x00")
-                uc.mem_write(x0, ub)
-            ret = 0
-        elif nr == 167:  # prctl
-            ret = 0
-        elif nr == 169:  # gettimeofday
-            if x0 >= 0x10000:
-                tv_bytes = struct.pack("<QQ", self.fixed_time_sec, 123456)
-                uc.mem_write(x0, tv_bytes)
-            ret = 0
-        elif nr == 56:  # Linux openat
-            path = self.read_cstr(x1).decode("utf-8", "replace")
-            detail["path"] = path
-            if path == "/proc/self/status":
-                content = f"Name:\tvmp_emu\nPid:\t12345\nTracerPid:\t{self.tracer_pid}\n".encode("ascii")
-                fd = self._next_fd
-                self._next_fd += 1
-                self._fds[fd] = (content, 0)
-                ret = fd
-            else:
-                ret = -2  # -ENOENT
-        elif nr == 63:  # read
-            entry = self._fds.get(x0)
-            if entry is None:
-                ret = -9  # -EBADF
-            else:
-                data, pos = entry
-                chunk = data[pos:pos + x2]
-                if chunk:
-                    uc.mem_write(x1, chunk)
-                    if self._record_boundaries and len(chunk) <= 4096:
-                        out_writes.append({"argIndex": 1, "offset": 0, "hex": chunk.hex()})
-                self._fds[x0] = (data, pos + len(chunk))
-                ret = len(chunk)
-        elif nr == 57:  # close
-            self._fds.pop(x0, None)
-            ret = 0
-        elif nr == 178:  # gettid
-            ret = 12345
-        elif nr == 172:  # getpid
-            ret = 12345
-        elif nr == 113:  # clock_gettime
-            if x1:
-                ts_bytes = struct.pack("<QQ", self.fixed_time_sec, 123456000)
-                uc.mem_write(x1, ts_bytes)
-                if self._record_boundaries:
-                    out_writes.append({"argIndex": 1, "offset": 0, "hex": ts_bytes.hex()})
-            ret = 0
-        elif nr == 278:  # getrandom
-            if x0 and x1:
-                rnd = bytes((i * 37 + 11) & 0xFF for i in range(min(x1, 4096)))
-                uc.mem_write(x0, rnd)
-                if self._record_boundaries:
-                    out_writes.append({"argIndex": 0, "offset": 0, "hex": rnd.hex()})
-                ret = len(rnd)
-            else:
-                ret = 0
+            ret, darwin_err = self.darwin_syscalls.dispatch(self, nr, sc_args, detail, out_writes)
+        else:
+            ret = self.linux_syscalls.dispatch(self, nr, sc_args, detail, out_writes)
 
         detail["ret"] = ret
         self.syscalls.append(detail)
@@ -1885,7 +1922,7 @@ class PosixStubsMixin:
             ev_b: dict[str, Any] = {
                 "seq": seq,
                 "kind": "syscall",
-                "name": sc_name,
+                "name": detail.get("name", sc_name),
                 "nr": nr,
                 "callerPc": hex(pc_i),
                 "callerFileVa": hex(fva),

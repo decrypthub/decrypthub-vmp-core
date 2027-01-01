@@ -10,3 +10,7 @@ dist/
 .venv/
 venv/
 *.dhidx.sqlite
+native/target/
+src/dh_vmp_native/*.dll
+src/dh_vmp_native/*.so
+src/dh_vmp_native/*.dylib

@@ -10,6 +10,7 @@ Solves two cross-repo maintenance gaps in one zero-dependency module:
 """
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import os
 import re
@@ -22,6 +23,13 @@ from pathlib import Path
 from typing import Any, Callable
 
 CORE_PACKAGE_NAME = "decrypthub-vmp-core"
+
+_CLI_TO_PACKAGE: dict[str, str] = {
+    "adh": "android-decrypt-hub",
+    "idh": "ios-decrypt-hub",
+    "dh-vmp": CORE_PACKAGE_NAME,
+    "decrypthub-vmp-mcp": CORE_PACKAGE_NAME,
+}
 
 DEFAULT_VERSION_SOURCES: tuple[str, ...] = (
     "https://pypi.org/pypi/{package}/json",
@@ -129,12 +137,44 @@ def fetch_latest_package_version(
     return None
 
 
-def detect_cli_install_method(cli_bin: str, *, env_var: str | None = None) -> str:
-    """Detect whether a DecryptHub CLI was installed via `uv`, `pipx`, or `pip`."""
+def is_package_editable(package_name: str) -> bool:
+    """Return True if `package_name` is installed in PEP 610 editable mode (`direct_url.json`)."""
+    if not package_name:
+        return False
+    try:
+        dist = importlib.metadata.distribution(package_name)
+    except importlib.metadata.PackageNotFoundError:
+        return False
+    except Exception:
+        return False
+    try:
+        raw = dist.read_text("direct_url.json")
+        if not raw:
+            return False
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            dir_info = data.get("dir_info")
+            if isinstance(dir_info, dict) and dir_info.get("editable") is True:
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def detect_cli_install_method(
+    cli_bin: str,
+    *,
+    env_var: str | None = None,
+    package_name: str | None = None,
+) -> str:
+    """Detect whether a DecryptHub CLI was installed as `editable`, `uv`, `pipx`, or `pip`."""
     if env_var:
         override = os.environ.get(env_var)
         if override and override.strip():
             return override.strip().casefold()
+    pkg = package_name or _CLI_TO_PACKAGE.get((cli_bin or "").strip().casefold())
+    if pkg and is_package_editable(pkg):
+        return "editable"
     candidates = [Path(sys.executable).resolve()]
     script = shutil.which(cli_bin)
     if script:
@@ -146,6 +186,30 @@ def detect_cli_install_method(cli_bin: str, *, env_var: str | None = None) -> st
         if "pipx" in low:
             return "pipx"
     return "pip"
+
+
+def should_allow_auto_upgrade(
+    install_method: str,
+    *,
+    package_name: str = CORE_PACKAGE_NAME,
+    force: bool = False,
+) -> tuple[bool, str]:
+    """Protect editable developer checkouts from being overwritten by automatic PyPI upgrades.
+
+    Note: user patches under `~/.decrypthub/vmp-patches/` live outside Python virtualenvs and
+    are preserved across upgrades.
+    """
+    m = (install_method or "pip").strip().casefold()
+    if m == "editable" and not force:
+        return (
+            False,
+            f"Auto-upgrade blocked: '{package_name}' is installed in editable (source-checkout) mode. "
+            "Pull/update your local git repository directly (or pass force=True) so local edits are not overwritten.",
+        )
+    return (
+        True,
+        "Auto-upgrade allowed; user patches in ~/.decrypthub/vmp-patches/ live outside the virtualenv and are preserved.",
+    )
 
 
 def build_dual_upgrade_commands(
@@ -183,8 +247,12 @@ def run_dual_upgrade(
     core_package: str = CORE_PACKAGE_NAME,
     capture: bool = True,
     python_executable: str | None = None,
+    force: bool = False,
 ) -> tuple[bool, str]:
     """Execute the install-method-aware upgrade command(s) for both CLI and `decrypthub-vmp-core`."""
+    allowed, reason = should_allow_auto_upgrade(method, package_name=main_package, force=force)
+    if not allowed:
+        return False, reason
     commands = build_dual_upgrade_commands(
         method,
         main_package,
