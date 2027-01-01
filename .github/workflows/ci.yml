@@ -27,7 +27,7 @@ jobs:
           - os: windows-latest
             python-version: "3.12"
             build_native: true
-          - os: macos-14
+          - os: macos-latest
             python-version: "3.12"
             build_native: true
     runs-on: ${{ matrix.os }}
