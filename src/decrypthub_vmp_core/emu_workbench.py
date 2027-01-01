@@ -98,6 +98,7 @@ from .emu_stubs import (
 from .os.android.hooks import register_android_hooks
 from .os.android.linker import setup_bionic_tls
 from .os.android.properties import AndroidSystemProperties
+from .os.android.pthreads import PthreadManager
 from .os.android.syscalls import LinuxSyscallDispatcher
 from .os.ios.frameworks import IOSFrameworks
 from .os.ios.objc import ObjcRuntime
@@ -253,6 +254,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         self.android_properties = AndroidSystemProperties(system_properties)
         self.linux_syscalls = LinuxSyscallDispatcher()
         self.darwin_syscalls = DarwinSyscallDispatcher()
+        self.pthreads = PthreadManager(self)
         self.objc = ObjcRuntime(self)
         self.ios_frameworks = IOSFrameworks(self)
         self.patch_overlay: PatchOverlayManager | None = (
@@ -262,6 +264,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         self._register_default_stubs()
         self.android_properties.register_stubs(self)
         register_android_hooks(self)
+        self.pthreads.register_stubs(self)
         self.objc.register_stubs(self)
         self.ios_frameworks.register_stubs(self)
         setup_bionic_tls(self, None)
@@ -1410,6 +1413,8 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         stub_start_idx: int = 0,
         sc_start_idx: int = 0,
         use_native: bool = False,
+        enable_threading: bool | None = None,
+        thread_quantum_insns: int = 20_000,
     ) -> dict[str, Any]:
         self._sync_patch_overlay()
         stub_start_idx = len(self.stub_calls)
@@ -1459,6 +1464,8 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                             args,
                             max_insns=max_insns,
                             scan_aes_schedules=scan_aes_schedules,
+                            enable_threading=enable_threading,
+                            thread_quantum_insns=thread_quantum_insns,
                         )
                     if handled_nat and nat_res is not None:
                         if record_boundaries:
@@ -1560,6 +1567,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             hook_pcs=hook_pcs,
             stub_start_idx=stub_start_idx,
             sc_start_idx=sc_start_idx,
+            thread_quantum_insns=thread_quantum_insns,
         )
         if ff_seq > 0:
             res["checkpointSeq"] = ff_seq
@@ -1596,6 +1604,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         hook_pcs: list[dict[str, Any]] | None = None,
         stub_start_idx: int = 0,
         sc_start_idx: int = 0,
+        thread_quantum_insns: int = 20_000,
     ) -> dict[str, Any]:
         mode = (trace_mode or "full").strip().lower()
         if mode not in {"full", "edge", "dispatcher", "heatmap"}:
@@ -2064,10 +2073,17 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
 
         emu_err_msg: str | None = None
         crash_diag: dict[str, Any] | None = None
+        py_threading_report: dict[str, Any] | None = None
+        self.pthreads.reset_run_state()
         if hooks:
             self._flush_tb_cache()
         try:
             self.uc.emu_start(start_pc, _SENTINEL, count=max_insns)
+            if self.pthreads._py_active:
+                py_threading_report = self.pthreads.run_python_scheduler_loop(
+                    max_insns=max_insns,
+                    quantum_insns=thread_quantum_insns,
+                )
         except UcError as exc:
             emu_err_msg = str(exc)
             crash_pc = int(self.uc.reg_read(A.UC_ARM64_REG_PC))
@@ -2110,7 +2126,14 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
 
         # Scan active heap & stack for live AES-128/192/256, SM4, and ChaCha20 schedules
         end_pc = int(self.uc.reg_read(A.UC_ARM64_REG_PC))
-        completed = (emu_err_msg is None) and (end_pc == _SENTINEL)
+        completed = (
+            (emu_err_msg is None)
+            and (
+                bool(py_threading_report.get("completed", False))
+                if py_threading_report is not None
+                else (end_pc == _SENTINEL)
+            )
+        )
         live_scheds = self.scan_live_aes_schedules() if scan_aes_schedules else list(self.aes_schedules_captured)
 
         run_stubs = self.stub_calls[stub_start_idx:]
@@ -2146,9 +2169,33 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             "returnX0": int(self.uc.reg_read(A.UC_ARM64_REG_X0)),
             "completed": completed,
             "endPc": hex(end_pc),
-            "stopReason": "uc_error" if emu_err_msg else ("returned" if completed else "max_insns_reached"),
+            "stopReason": (
+                "uc_error"
+                if emu_err_msg
+                else (
+                    "returned"
+                    if completed
+                    else (
+                        str(py_threading_report.get("stopReason") or "max_insns_reached")
+                        if py_threading_report is not None
+                        else "max_insns_reached"
+                    )
+                )
+            ),
             **({"error": emu_err_msg, "crashDiagnostics": crash_diag} if emu_err_msg else {}),
             **({"actionableError": actionable_err} if actionable_err is not None else {}),
+            **(
+                {
+                    "threading": {
+                        "engine": "python-cooperative-scheduler",
+                        "quantumInsns": int(thread_quantum_insns),
+                        **py_threading_report,
+                    },
+                    "threadEvents": list(self.pthreads.events),
+                }
+                if py_threading_report is not None
+                else {}
+            ),
             "traceMode": mode if record_trace else "none",
             "executedInsns": insn_count[0] if (record_trace or count_insns) else None,
             **(

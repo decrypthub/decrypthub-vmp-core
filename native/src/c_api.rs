@@ -32,7 +32,8 @@ use crate::observer::{
     Sm4DfaResult, StubCallbackFn, SyscallCallbackFn, WatchRange, WorkerInitState,
 };
 use crate::scheduler::{
-    CooperativeScheduler, SigAction, ThreadState, DEFAULT_EXIT_SENTINEL,
+    sched_current_tid, sched_exit, sched_join, sched_park_wait, sched_spawn, sched_wake,
+    sched_yield, CooperativeScheduler, SigAction, ThreadState, DEFAULT_EXIT_SENTINEL,
 };
 use crate::unicorn_ffi::{
     self, ARM64_BATCH_GPRS_IDS, UC_ARM64_REG_SP, UC_ERR_OK, UC_PROT_READ, UC_PROT_WRITE,
@@ -1514,6 +1515,71 @@ pub extern "C" fn dh_session_register_sigaction(
 }
 
 #[no_mangle]
+pub extern "C" fn dh_sched_current_tid(handle: u64) -> u32 {
+    catch_unwind(|| sched_current_tid(handle).unwrap_or(0)).unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn dh_sched_spawn(
+    handle: u64,
+    entry_pc: u64,
+    arg0: u64,
+    stack_base: u64,
+    stack_size: u64,
+    tpidr_el0: u64,
+    exit_sentinel: u64,
+) -> u32 {
+    catch_unwind(|| {
+        match sched_spawn(
+            handle,
+            entry_pc,
+            arg0,
+            stack_base,
+            stack_size,
+            tpidr_el0,
+            exit_sentinel,
+        ) {
+            Ok(tid) => tid,
+            Err(e) => {
+                set_last_error(e);
+                0
+            }
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn dh_sched_join(
+    handle: u64,
+    target_tid: u32,
+    retval_ptr: u64,
+    resume_pc: u64,
+) -> c_int {
+    catch_unwind(|| sched_join(handle, target_tid, retval_ptr, resume_pc)).unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "C" fn dh_sched_yield(handle: u64, resume_pc: u64) -> c_int {
+    catch_unwind(|| sched_yield(handle, resume_pc)).unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "C" fn dh_sched_exit(handle: u64, retval: u64) -> c_int {
+    catch_unwind(|| sched_exit(handle, retval)).unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "C" fn dh_sched_park_wait(handle: u64, wait_key: u64, resume_pc: u64) -> c_int {
+    catch_unwind(|| sched_park_wait(handle, wait_key, resume_pc)).unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "C" fn dh_sched_wake(handle: u64, wait_key: u64, max_wake: u32) -> u32 {
+    catch_unwind(|| sched_wake(handle, wait_key, max_wake)).unwrap_or(0)
+}
+
+#[no_mangle]
 pub extern "C" fn dh_session_run_threaded(handle: u64, config_json: *const c_char) -> *mut c_char {
     catch_unwind(|| {
         let j = match parse_optional_json(config_json) {
@@ -1523,6 +1589,9 @@ pub extern "C" fn dh_session_run_threaded(handle: u64, config_json: *const c_cha
         let quantum = j.get_u64("quantumInsns").unwrap_or(50_000) as usize;
         let max_total = j.get_u64("maxTotalInsns").unwrap_or(10_000_000);
         let default_sentinel = j.get_u64("exitSentinel").unwrap_or(DEFAULT_EXIT_SENTINEL);
+        let stop_when_main_exits = j.get_bool("stopWhenMainExits").unwrap_or(false);
+        let main_tid = j.get_u64("mainTid").map(|v| v as u32);
+        let use_boundary = j.get_bool("useBoundary").unwrap_or(true);
 
         let mut guard = reg().lock().unwrap();
         let Some(sess) = guard.sessions.get_mut(&handle) else {
@@ -1531,6 +1600,10 @@ pub extern "C" fn dh_session_run_threaded(handle: u64, config_json: *const c_cha
         // Preserve already-registered signal handlers while resetting thread list for fresh run
         let saved_signals = std::mem::take(&mut sess.scheduler.signals);
         sess.scheduler = CooperativeScheduler::new(quantum);
+        sess.scheduler.stop_when_main_exits = stop_when_main_exits;
+        if let Some(tid) = main_tid {
+            sess.scheduler.set_next_tid(tid);
+        }
         sess.scheduler.signals = saved_signals;
 
         if let Some(sigs) = j.get_arr("sigactions") {
@@ -1552,29 +1625,41 @@ pub extern "C" fn dh_session_run_threaded(handle: u64, config_json: *const c_cha
         if let Some(threads) = j.get_arr("threads") {
             for (i, t) in threads.iter().enumerate() {
                 let entry = t.get_u64("entry").unwrap_or(0);
-                let arg0 = t.get_u64("arg0").unwrap_or(0);
+                let mut args_vec: Vec<u64> = Vec::new();
+                if let Some(arr) = t.get_arr("args") {
+                    for a in arr {
+                        args_vec.push(a.as_u64().unwrap_or(0));
+                    }
+                } else {
+                    args_vec.push(t.get_u64("arg0").unwrap_or(0));
+                }
+                let sp_override = t.get_u64("sp");
                 let stack_size = t.get_u64("stackSize").unwrap_or(0x10000);
                 let stack_base = match t.get_u64("stackBase") {
                     Some(b) => b,
-                    None => {
-                        match sess.memory.mmap.mmap(
-                            &mut sess.backend,
-                            0,
-                            stack_size,
-                            UC_PROT_READ | UC_PROT_WRITE,
-                            false,
-                        ) {
-                            Ok(b) => b,
-                            Err(e) => return json_ok_err(false, &e.to_string()),
+                    None => match sp_override {
+                        Some(spv) => align_down(spv.saturating_sub(stack_size)),
+                        None => {
+                            match sess.memory.mmap.mmap(
+                                &mut sess.backend,
+                                0,
+                                stack_size,
+                                UC_PROT_READ | UC_PROT_WRITE,
+                                false,
+                            ) {
+                                Ok(b) => b,
+                                Err(e) => return json_ok_err(false, &e.to_string()),
+                            }
                         }
-                    }
+                    },
                 };
                 let tpidr = t.get_u64("tpidrEl0").unwrap_or(0x7000_0000 + (i as u64) * 0x1000);
                 let sentinel = t.get_u64("exitSentinel").unwrap_or(default_sentinel);
-                if let Err(e) = sess.scheduler.spawn_thread(
+                if let Err(e) = sess.scheduler.spawn_thread_with_args(
                     &mut sess.backend,
                     entry,
-                    arg0,
+                    &args_vec,
+                    sp_override,
                     stack_base,
                     stack_size,
                     tpidr,
@@ -1585,19 +1670,37 @@ pub extern "C" fn dh_session_run_threaded(handle: u64, config_json: *const c_cha
             }
         }
 
-        match sess
-            .scheduler
-            .run_until_done(&mut sess.backend, &mut sess.memory, max_total)
-        {
+        let bm_opt = if use_boundary && sess.boundary.has_any() {
+            Some(&mut sess.boundary)
+        } else {
+            None
+        };
+        let t0 = Instant::now();
+        match sess.scheduler.run_until_done_with_boundary(
+            &mut sess.backend,
+            &mut sess.memory,
+            bm_opt,
+            handle,
+            max_total,
+        ) {
             Ok(rep) => {
                 let mut o = JsonValue::obj();
                 o.insert("ok", (rep.completed && !rep.deadlocked).into());
                 o.insert("completed", rep.completed.into());
                 o.insert("deadlocked", rep.deadlocked.into());
+                o.insert("elapsedMs", (t0.elapsed().as_secs_f64() * 1000.0).into());
+                o.insert("mainReturnX0", rep.main_return_x0.into());
+                o.insert("returnX0", rep.main_return_x0.into());
+                o.insert("finalPc", rep.main_final_pc.into());
                 o.insert("totalSlices", rep.total_slices.into());
                 o.insert("totalEstInsns", rep.total_est_insns.into());
                 o.insert("syscallsHandled", rep.syscalls_handled.into());
                 o.insert("signalsDelivered", rep.signals_delivered.into());
+                o.insert(
+                    "syscallCallbacksInvoked",
+                    rep.syscall_callbacks_invoked.into(),
+                );
+                o.insert("stubCallbacksInvoked", rep.stub_callbacks_invoked.into());
                 o.insert("stopReason", rep.stop_reason.into());
                 let mut tr_arr = JsonValue::arr();
                 for (tid, st, insns) in rep.thread_results {
@@ -1616,6 +1719,18 @@ pub extern "C" fn dh_session_run_threaded(handle: u64, config_json: *const c_cha
                             to.insert("state", "futex_wait".into());
                             to.insert("uaddr", uaddr.into());
                             to.insert("expected", expected.into());
+                        }
+                        ThreadState::Joining {
+                            target_tid,
+                            retval_ptr,
+                        } => {
+                            to.insert("state", "joining".into());
+                            to.insert("targetTid", target_tid.into());
+                            to.insert("retvalPtr", retval_ptr.into());
+                        }
+                        ThreadState::Parked { wait_key } => {
+                            to.insert("state", "parked".into());
+                            to.insert("waitKey", wait_key.into());
                         }
                     }
                     tr_arr.push(to);

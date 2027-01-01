@@ -121,6 +121,8 @@ Executes an ARM64 function inside `Arm64EmuWorkbench` (or optional Rust `dh_vmp_
 | `resume_checkpoint_id` | `string` | No | `null` | Restore a previously saved named COW checkpoint before executing this run (requires `session_id`). |
 | `close_session` | `boolean` | No | `false` | Close and evict `session_id` from `SessionManager` after completing this call. |
 | `use_native` | `boolean` | No | `true` | Prefer optional Rust `dh_vmp_native` backend (with zero-fallback hybrid syscall/stub callbacks) when installed; transparently falls back to Python Unicorn if unavailable. |
+| `enable_threading` | `boolean` | No | Auto | Force cooperative multi-threaded scheduling (Rust `CooperativeScheduler` / Python `PthreadManager`) for `pthread_create`/`SYS_CLONE`/`futex` binaries; omitted auto-detects `pthread_create` imports. |
+| `thread_quantum_insns` | `integer` (`100..5000000`) | No | `20000` | Per-thread instruction quantum for cooperative multi-threaded scheduling (prevents lock-free spinlock starvation). |
 | `include_diagnostics` | `boolean` | No | `false` | Include `collect_runtime_diagnostics()` (version, install method, native backend, user patch status) in the response (auto-included on errors). |
 | `sysroot_dir` | `string` | No | `null` | Optional Android sysroot directory for recursive `DT_NEEDED` library loading (`AndroidSysrootLinker`). |
 | `android_api_level` | `integer` (`21..40`) | No | `34` | Android API level used for `~/.decrypthub/sysroot/android-api-<N>/` lookup. |

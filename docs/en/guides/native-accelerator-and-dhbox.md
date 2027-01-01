@@ -2,7 +2,7 @@
 
 **English** | [简体中文](../../zh-CN/guides/native-accelerator-and-dhbox.md) · [English Index](../README.md)
 
-`decrypthub-vmp-core 0.7.0` ships an optional zero-QEMU-recompile Rust acceleration layer (`dh_vmp_native`, plus a runtime-loadable optional `dh_dynarmic` ARM64 JIT plugin with 4-platform prebuilt releases), a modular `chomper`/`unidbg`-inspired Python OS emulation layer (`VirtualFS`, `os/android` including built-in offline `java_stdlib.py`, `os/ios`), self-contained `.dhbox` v2 offline blackbox bundles with one-shot Live-RPC Auto-Record, automated White-Box AES-128 & SM4-128 DFA key recovery, and a buffer-driven native Rust ARM64 SSA decompiler with commercial crypto summaries and direct executable Python 3 codegen.
+`decrypthub-vmp-core 0.8.0` ships an optional zero-QEMU-recompile Rust acceleration layer (`dh_vmp_native`, plus a runtime-loadable optional `dh_dynarmic` ARM64 JIT plugin with 4-platform prebuilt releases), a modular `chomper`/`unidbg`-inspired Python OS emulation layer (`VirtualFS`, `os/android` including built-in offline `java_stdlib.py` and end-to-end multi-threaded `pthreads.py`, `os/ios`), self-contained `.dhbox` v2 offline blackbox bundles with one-shot Live-RPC Auto-Record, automated White-Box AES-128 & SM4-128 DFA key recovery, and a buffer-driven native Rust ARM64 SSA decompiler with commercial crypto summaries and direct executable Python 3 codegen.
 
 All capabilities remain **strictly optional at install time**: when `dh_vmp_native` is not installed, `decrypthub-vmp-core` falls back cleanly to the pure-Python Unicorn backend without errors or build requirements.
 
@@ -23,7 +23,7 @@ print(get_native_status())
 # {
 #   "available": True,
 #   "backend": "dh-vmp-native",
-#   "version": "0.7.0",
+#   "version": "0.8.0",
 #   "unicornVersion": "2.1",
 #   "capabilities": ["run_heatmap", "capture_checkpoint", "diff_runs", "run_dfa", "decompile_trace"],
 #   ...
@@ -101,6 +101,7 @@ wb.vfs.mount_dir("/data/data/com.example.app/files", "./extracted_app_files")
 - **`LinuxSyscallDispatcher` (`os/android/syscalls.py`)**: Table-driven dispatcher covering 60+ ARM64 `svc #0` syscalls wired to `VirtualFS` and `PatchOverlayManager`.
 - **`AndroidSystemProperties` (`os/android/properties.py`)**: Configurable property store (`ro.build.version.sdk`, `ro.product.model`, `ro.debuggable=0`, `ro.secure=1`, `ro.boot.verifiedbootstate=green`, etc.) wired to `__system_property_get`, `property_get`, `__system_property_find`, `__system_property_read`, and zero-reentry trampoline `__system_property_read_callback`.
 - **`AndroidSysrootLinker` & `setup_bionic_tls` (`os/android/linker.py`)**: Recursively resolves `DT_NEEDED` dependencies from `~/.decrypthub/sysroot/android-api-<N>/` (or custom `sysroot_dir`, with optional `LiveBridge.pull_module` auto-caching) and populates realistic Bionic `TPIDR_EL0` TLS slots (`TLS_SLOT_SELF`, `THREAD_ID`, `ERRNO`, `STACK_GUARD`) plus ELF `PT_TLS` / `R_AARCH64_TLS_TPREL64` / `R_AARCH64_TLSDESC` relocations.
+- **Multi-Threaded POSIX Runtime (`os/android/pthreads.py` ↔ Rust `CooperativeScheduler`)**: Full end-to-end `pthread_create`, `pthread_join` (with `void **retval` writeback), `pthread_detach`, `pthread_self`, `pthread_exit`, contended `pthread_mutex_*` (normal & recursive), 2-phase `pthread_cond_*` (`wait`/`signal`/`broadcast`), `pthread_rwlock_*`, isolated per-thread `TPIDR_EL0` Bionic TLS pages & `pthread_key_*`, `sched_yield`/`usleep`/`nanosleep`, `SYS_FUTEX`, lock-free spinlock quantum preemption (`thread_quantum_insns`), and deterministic `pthread_deadlock` detection — auto-enabled whenever an image imports `pthread_create`, with transparent pure-Python fallback.
 - **Extended JNI, Built-in Java/Android Stdlib & Streaming Library Hooks (`os/android/jni_ext.py`, `os/android/java_stdlib.py`, `os/android/hooks.py`)**: Adds `Call*MethodV/A`, `CallStatic*MethodV/A`, `NewObject*`, `IntArray`/`ObjectArray`, `Exception*`/`ThrowNew`, `Push/PopLocalFrame`, built-in offline Java/Android standard classes (`MessageDigest` MD5/SHA-1/SHA-256/SHA-384/SHA-512, `Mac` HMAC, `Cipher` AES/ECB|CBC with automatic key capture, `android/util/Base64`, `CRC32`, `String`/`StringBuilder`/`System`/`File`, `Context`/`PackageManager`/`PackageInfo`/`Signature`/`ApplicationInfo`, `Settings$Secure`, `Build`/`Build$VERSION`), `dl_iterate_phdr` (zero-reentry trampoline), `dladdr`, streaming OpenSSL/BoringSSL (`SHA*`/`MD5`/`EVP_MD_CTX_*`/`EVP_CIPHER_CTX_*` with automatic AES key capture), streaming `zlib` (`deflate*`/`inflate*`), and `VirtualFS`-backed `FILE*` streams.
 
 ### iOS Environment (`os/ios/`)

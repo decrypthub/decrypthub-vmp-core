@@ -121,6 +121,8 @@ PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引�
 | `resume_checkpoint_id` | `string` | 否 | `null` | 本次执行前从已保存的命名 COW 检查点恢复状态（需配合 `session_id`）。 |
 | `close_session` | `boolean` | 否 | `false` | 本次调用结束后关闭并驱逐 `session_id` 对应会话。 |
 | `use_native` | `boolean` | 否 | `true` | 优先使用可选 Rust `dh_vmp_native` 后端（支持零回退混合 syscall/stub 回调）；未安装或不可用时自动透明回退至 Python Unicorn。 |
+| `enable_threading` | `boolean` | 否 | 自动检测 | 强制启用协作式多线程调度（Rust `CooperativeScheduler` / Python `PthreadManager`），支持 `pthread_create`/`SYS_CLONE`/`futex`；省略时自动检测镜像是否导入 `pthread_create`。 |
+| `thread_quantum_insns` | `integer`（`100..5000000`） | 否 | `20000` | 协作式多线程单线程时间片指令预算（确保无锁原子自旋锁平滑切换）。 |
 | `include_diagnostics` | `boolean` | 否 | `false` | 在返回值中附带 `collect_runtime_diagnostics()` 运行环境、原生后端与用户补丁状态（出错时自动附带）。 |
 | `sysroot_dir` | `string` | 否 | `null` | 可选 Android sysroot 目录，用于 `AndroidSysrootLinker` 自动递归加载 `DT_NEEDED` 依赖库。 |
 | `android_api_level` | `integer`（`21..40`） | 否 | `34` | `~/.decrypthub/sysroot/android-api-<N>/` 缓存查找使用的 Android API 级别。 |

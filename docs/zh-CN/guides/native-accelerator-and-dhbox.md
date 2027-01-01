@@ -2,7 +2,7 @@
 
 [English](../../en/guides/native-accelerator-and-dhbox.md) | **简体中文** · [中文文档索引](../README.md)
 
-`decrypthub-vmp-core 0.7.0` 提供可选的零重编译 Rust 原生加速层（`dh_vmp_native`，并支持运行时动态加载四平台预编译 `dh_dynarmic` ARM64 JIT 插件）、借鉴 `chomper`/`unidbg` 设计的模块化 Python OS 补环境层（`VirtualFS`、含内置离线 `java_stdlib.py` 的 `os/android` 与 `os/ios`）、支持真机 Live-RPC 自动录制的一键自包含 `.dhbox` v2 离线黑盒包、自动化白盒 AES-128 与 SM4-128 DFA 主密钥恢复，以及内置商业密码摘要与零依赖纯 Python 代码直出的缓冲区级原生 Rust ARM64 SSA 反编译引擎。
+`decrypthub-vmp-core 0.8.0` 提供可选的零重编译 Rust 原生加速层（`dh_vmp_native`，并支持运行时动态加载四平台预编译 `dh_dynarmic` ARM64 JIT 插件）、借鉴 `chomper`/`unidbg` 设计的模块化 Python OS 补环境层（`VirtualFS`、含内置离线 `java_stdlib.py` 与端到端多线程 `pthreads.py` 的 `os/android` 与 `os/ios`）、支持真机 Live-RPC 自动录制的一键自包含 `.dhbox` v2 离线黑盒包、自动化白盒 AES-128 与 SM4-128 DFA 主密钥恢复，以及内置商业密码摘要与零依赖纯 Python 代码直出的缓冲区级原生 Rust ARM64 SSA 反编译引擎。
 
 所有加速能力在安装期**完全可选**：未安装 `dh_vmp_native` 时，`decrypthub-vmp-core` 自动平滑回退到纯 Python Unicorn 后端，零构建依赖、零报错。
 
@@ -23,7 +23,7 @@ print(get_native_status())
 # {
 #   "available": True,
 #   "backend": "dh-vmp-native",
-#   "version": "0.7.0",
+#   "version": "0.8.0",
 #   "unicornVersion": "2.1",
 #   "capabilities": ["run_heatmap", "capture_checkpoint", "diff_runs", "run_dfa", "decompile_trace"],
 #   ...
@@ -101,6 +101,7 @@ wb.vfs.mount_dir("/data/data/com.example.app/files", "./extracted_app_files")
 - **`LinuxSyscallDispatcher`（`os/android/syscalls.py`）**：表驱动 Linux ARM64 `svc #0` 分发器，覆盖 60+ 高频系统调用，并优先对接 `VirtualFS` 与 `PatchOverlayManager`。
 - **`AndroidSystemProperties`（`os/android/properties.py`）**：可定制系统属性库（`ro.build.version.sdk`、`ro.product.model`、`ro.debuggable=0`、`ro.secure=1`、`ro.boot.verifiedbootstate=green` 等），完整挂接 `__system_property_get`、`property_get`、`__system_property_find`、`__system_property_read` 及零重入跳板版 `__system_property_read_callback`。
 - **`AndroidSysrootLinker` 与 `setup_bionic_tls`（`os/android/linker.py`）**：从 `~/.decrypthub/sysroot/android-api-<N>/`（或自定义 `sysroot_dir`，支持联动 `LiveBridge.pull_module` 自动缓存）递归解析并挂载 `DT_NEEDED` 依赖库，初始化标准 Bionic ARM64 `TPIDR_EL0` TLS 槽位（`TLS_SLOT_SELF`、`THREAD_ID`、`ERRNO`、`STACK_GUARD`）以及 ELF `PT_TLS` / `R_AARCH64_TLS_TPREL64` / `R_AARCH64_TLSDESC` 重定位。
+- **端到端多线程 POSIX 运行时（`os/android/pthreads.py` ↔ Rust `CooperativeScheduler`）**：完整支持 `pthread_create`、`pthread_join`（含 `void **retval` 回写）、`pthread_detach`、`pthread_self`、`pthread_exit`、带阻塞唤醒的 `pthread_mutex_*`（普通/递归锁）、两阶段 `pthread_cond_*`（`wait`/`signal`/`broadcast`）、`pthread_rwlock_*`、每线程隔离的 `TPIDR_EL0` Bionic TLS 页与 `pthread_key_*`、`sched_yield`/`usleep`/`nanosleep`、`SYS_FUTEX`、无锁原子自旋锁时间片抢占（`thread_quantum_insns`）以及确定性 `pthread_deadlock` 死锁检测；镜像导入 `pthread_create` 时自动启用，缺失原生库时透明回退纯 Python 协同调度。
 - **扩展 JNI、内置离线 Java/Android 标准库与流式基础库钩子（`os/android/jni_ext.py`、`os/android/java_stdlib.py`、`os/android/hooks.py`）**：补齐 `Call*MethodV/A`、`CallStatic*MethodV/A`、`NewObject*`、`IntArray`/`ObjectArray`、`Exception*`/`ThrowNew`、`Push/PopLocalFrame`，内置零真机离线 Java/Android 标准类（`MessageDigest` MD5/SHA-1/SHA-256/SHA-384/SHA-512、`Mac` HMAC、`Cipher` AES/ECB|CBC 并自动捕获密钥、`android/util/Base64`、`CRC32`、`String`/`StringBuilder`/`System`/`File`、`Context`/`PackageManager`/`PackageInfo`/`Signature`/`ApplicationInfo`、`Settings$Secure`、`Build`/`Build$VERSION`），并附带 `dl_iterate_phdr`（零重入跳板）、`dladdr`、流式 OpenSSL/BoringSSL（`SHA*`/`MD5`/`EVP_MD_CTX_*`/`EVP_CIPHER_CTX_*` 并自动捕获 AES 密钥）、流式 `zlib`（`deflate*`/`inflate*`）及基于 `VirtualFS` 的 `FILE*` 标准 I/O 流。
 
 ### iOS 运行环境（`os/ios/`）

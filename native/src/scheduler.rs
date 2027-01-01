@@ -1,16 +1,20 @@
 //! Cooperative Multi-Threading (`CooperativeScheduler`) + ARM64 Linux Signal Frame Delivery
 //! (`SignalDispatcher` with exact `siginfo_t` + `ucontext_t` + `rt_sigreturn` trampoline).
 
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::os::raw::c_void;
 
 use crate::backend::{Arm64Gprs, BackendError, CpuBackend, CpuContext, Unicorn2Backend};
 use crate::memory::{align_down, LayeredMemory, PAGE_SIZE};
+use crate::observer::{
+    ActiveCallbackCtx, ActiveCallbackGuard, BoundaryManager, BoundaryStopReason, CALLBACK_CONTINUE,
+    CALLBACK_STOP_OK,
+};
 use crate::unicorn_ffi::{
-    UcEngine, UnicornApi, UC_ARM64_REG_PC, UC_ARM64_REG_SP, UC_ARM64_REG_TPIDR_EL0,
-    UC_ARM64_REG_X0, UC_ARM64_REG_X30, UC_ERR_FETCH_PROT, UC_ERR_FETCH_UNMAPPED,
-    UC_ERR_READ_PROT, UC_ERR_READ_UNMAPPED, UC_ERR_WRITE_PROT, UC_ERR_WRITE_UNMAPPED,
-    UC_PROT_EXEC, UC_PROT_READ,
+    arm64_x_reg, UcEngine, UnicornApi, UC_ARM64_REG_PC, UC_ARM64_REG_SP, UC_ARM64_REG_TPIDR_EL0,
+    UC_ARM64_REG_X0, UC_ARM64_REG_X30, UC_ERR_FETCH_PROT, UC_ERR_FETCH_UNMAPPED, UC_ERR_READ_PROT,
+    UC_ERR_READ_UNMAPPED, UC_ERR_WRITE_PROT, UC_ERR_WRITE_UNMAPPED, UC_PROT_EXEC, UC_PROT_READ,
 };
 
 // ---- Linux AArch64 Signal Numbers ----
@@ -245,7 +249,163 @@ impl SignalDispatcher {
 pub enum ThreadState {
     Runnable,
     FutexWait { uaddr: u64, expected: u32 },
+    Joining { target_tid: u32, retval_ptr: u64 },
+    Parked { wait_key: u64 },
     Exited(u64),
+}
+
+/// Slice control action requested re-entrantly by Python/C stub callbacks (`pthread_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchedSliceAction {
+    None,
+    Yield { resume_pc: u64 },
+    Park { resume_pc: u64 },
+    Exit(u64),
+    StopAllOk,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveSchedCtx {
+    session_id: u64,
+    scheduler: *mut CooperativeScheduler,
+    backend: *mut Unicorn2Backend,
+    current_tidx: usize,
+    slice_action: *mut SchedSliceAction,
+}
+
+thread_local! {
+    static ACTIVE_SCHED_CTX: Cell<Option<ActiveSchedCtx>> = const { Cell::new(None) };
+}
+
+struct ActiveSchedGuard {
+    prev: Option<ActiveSchedCtx>,
+}
+
+impl ActiveSchedGuard {
+    fn enter(ctx: ActiveSchedCtx) -> Self {
+        let prev = ACTIVE_SCHED_CTX.with(|c| c.replace(Some(ctx)));
+        Self { prev }
+    }
+}
+
+impl Drop for ActiveSchedGuard {
+    fn drop(&mut self) {
+        ACTIVE_SCHED_CTX.with(|c| c.set(self.prev));
+    }
+}
+
+fn active_sched_ctx(session_id: u64) -> Option<ActiveSchedCtx> {
+    ACTIVE_SCHED_CTX.with(|c| {
+        let cur = c.get()?;
+        if cur.session_id == session_id {
+            Some(cur)
+        } else {
+            None
+        }
+    })
+}
+
+pub fn sched_current_tid(session_id: u64) -> Option<u32> {
+    let ctx = active_sched_ctx(session_id)?;
+    let sched = unsafe { &*ctx.scheduler };
+    sched.threads.get(ctx.current_tidx).map(|t| t.tid)
+}
+
+pub fn sched_spawn(
+    session_id: u64,
+    entry_pc: u64,
+    arg0: u64,
+    stack_base: u64,
+    stack_size: u64,
+    tpidr_el0: u64,
+    exit_sentinel: u64,
+) -> Result<u32, String> {
+    let ctx = active_sched_ctx(session_id).ok_or_else(|| "no active scheduler for session".to_string())?;
+    let sched = unsafe { &mut *ctx.scheduler };
+    let backend = unsafe { &mut *ctx.backend };
+    sched
+        .spawn_thread(backend, entry_pc, arg0, stack_base, stack_size, tpidr_el0, exit_sentinel)
+        .map_err(|e| e.to_string())
+}
+
+/// Join `target_tid`:
+/// - returns `0` if `target_tid` already exited (writing `exit_code` to `retval_ptr` if non-zero),
+/// - returns `1` if caller was parked in `ThreadState::Joining` (caller stub should stop slice),
+/// - returns `-1` if `target_tid` is unknown or equals caller tid.
+pub fn sched_join(session_id: u64, target_tid: u32, retval_ptr: u64, resume_pc: u64) -> i32 {
+    let Some(ctx) = active_sched_ctx(session_id) else {
+        return -1;
+    };
+    let sched = unsafe { &mut *ctx.scheduler };
+    let backend = unsafe { &mut *ctx.backend };
+    let cur_tid = match sched.threads.get(ctx.current_tidx) {
+        Some(t) => t.tid,
+        None => return -1,
+    };
+    if cur_tid == target_tid {
+        return -1;
+    }
+    let Some(target) = sched.threads.iter().find(|t| t.tid == target_tid) else {
+        return -1;
+    };
+    if let ThreadState::Exited(code) = target.state {
+        if retval_ptr >= 0x10000 {
+            let _ = backend.mem_write(retval_ptr, &code.to_le_bytes());
+        }
+        return 0;
+    }
+    sched.threads[ctx.current_tidx].state = ThreadState::Joining {
+        target_tid,
+        retval_ptr,
+    };
+    unsafe {
+        *ctx.slice_action = SchedSliceAction::Park { resume_pc };
+    }
+    1
+}
+
+pub fn sched_yield(session_id: u64, resume_pc: u64) -> i32 {
+    let Some(ctx) = active_sched_ctx(session_id) else {
+        return -1;
+    };
+    unsafe {
+        *ctx.slice_action = SchedSliceAction::Yield { resume_pc };
+    }
+    0
+}
+
+pub fn sched_exit(session_id: u64, retval: u64) -> i32 {
+    let Some(ctx) = active_sched_ctx(session_id) else {
+        return -1;
+    };
+    unsafe {
+        *ctx.slice_action = SchedSliceAction::Exit(retval);
+    }
+    0
+}
+
+pub fn sched_park_wait(session_id: u64, wait_key: u64, resume_pc: u64) -> i32 {
+    let Some(ctx) = active_sched_ctx(session_id) else {
+        return -1;
+    };
+    let sched = unsafe { &mut *ctx.scheduler };
+    if let Some(t) = sched.threads.get_mut(ctx.current_tidx) {
+        t.state = ThreadState::Parked { wait_key };
+        unsafe {
+            *ctx.slice_action = SchedSliceAction::Park { resume_pc };
+        }
+        0
+    } else {
+        -1
+    }
+}
+
+pub fn sched_wake(session_id: u64, wait_key: u64, max_wake: u32) -> u32 {
+    let Some(ctx) = active_sched_ctx(session_id) else {
+        return 0;
+    };
+    let sched = unsafe { &mut *ctx.scheduler };
+    sched.wake_parked(wait_key, max_wake)
 }
 
 pub struct VirtualThread {
@@ -269,6 +429,10 @@ pub struct SchedulerRunReport {
     pub total_est_insns: u64,
     pub syscalls_handled: u64,
     pub signals_delivered: usize,
+    pub syscall_callbacks_invoked: u64,
+    pub stub_callbacks_invoked: u64,
+    pub main_return_x0: u64,
+    pub main_final_pc: u64,
     pub thread_results: Vec<(u32, ThreadState, u64)>,
     pub stop_reason: String,
 }
@@ -301,12 +465,14 @@ extern "C" fn cb_sched_block(_uc: UcEngine, _addr: u64, size: u32, user_data: *m
     st.insns_in_slice += (size / 4).max(1) as u64;
 }
 
-/// Cooperative round-robin multi-threaded ARM64 scheduler with futex & signal delivery.
+/// Cooperative round-robin multi-threaded ARM64 scheduler with futex, join, generic wait/wake,
+/// hybrid boundary callbacks & signal delivery.
 pub struct CooperativeScheduler {
     pub threads: Vec<VirtualThread>,
     run_queue: VecDeque<usize>,
     next_tid: u32,
     pub quantum_insns: usize,
+    pub stop_when_main_exits: bool,
     pub signals: SignalDispatcher,
 }
 
@@ -323,8 +489,13 @@ impl CooperativeScheduler {
             run_queue: VecDeque::new(),
             next_tid: 1000,
             quantum_insns: quantum_insns.max(1),
+            stop_when_main_exits: false,
             signals: SignalDispatcher::default(),
         }
+    }
+
+    pub fn set_next_tid(&mut self, tid: u32) {
+        self.next_tid = tid.max(1);
     }
 
     /// Spawn a new virtual thread with its own `uc_context`, stack, `tid`, and `TPIDR_EL0`.
@@ -338,13 +509,47 @@ impl CooperativeScheduler {
         tpidr_el0: u64,
         exit_sentinel: u64,
     ) -> Result<u32, BackendError> {
+        self.spawn_thread_with_args(
+            backend,
+            entry_pc,
+            &[arg_x0],
+            None,
+            stack_base,
+            stack_size,
+            tpidr_el0,
+            exit_sentinel,
+        )
+    }
+
+    /// Spawn a virtual thread with full AAPCS64 arguments (`x0..x7` + stack spills) and optional exact `sp`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_thread_with_args(
+        &mut self,
+        backend: &mut Unicorn2Backend,
+        entry_pc: u64,
+        args: &[u64],
+        sp_override: Option<u64>,
+        stack_base: u64,
+        stack_size: u64,
+        tpidr_el0: u64,
+        exit_sentinel: u64,
+    ) -> Result<u32, BackendError> {
         let mut ctx = backend.context_alloc()?;
         // Save current clean baseline into ctx, then populate thread registers.
         backend.context_save(&mut ctx)?;
-        let sp_top = (stack_base.saturating_add(stack_size)) & !0xFu64;
+        let sp_top = sp_override
+            .unwrap_or_else(|| stack_base.saturating_add(stack_size))
+            & !0xFu64;
         ctx.write_reg_u64(UC_ARM64_REG_PC, entry_pc)?;
         ctx.write_reg_u64(UC_ARM64_REG_SP, sp_top)?;
-        ctx.write_reg_u64(UC_ARM64_REG_X0, arg_x0)?;
+        for i in 0..8usize {
+            let v = args.get(i).copied().unwrap_or(0);
+            ctx.write_reg_u64(arm64_x_reg(i), v)?;
+        }
+        for (idx_s, &sv) in args.iter().skip(8).enumerate() {
+            let _ = backend.mem_write(sp_top + (idx_s as u64) * 8, &sv.to_le_bytes());
+        }
+        ctx.write_reg_u64(arm64_x_reg(29), sp_top)?;
         ctx.write_reg_u64(UC_ARM64_REG_X30, exit_sentinel)?;
         ctx.write_reg_u64(UC_ARM64_REG_TPIDR_EL0, tpidr_el0)?;
 
@@ -438,11 +643,66 @@ impl CooperativeScheduler {
         woken
     }
 
+    /// Wake up to `max_wake` threads parked on `wait_key` (used by mutex/condvar/semaphore).
+    pub fn wake_parked(&mut self, wait_key: u64, max_wake: u32) -> u32 {
+        let mut woken = 0u32;
+        for (idx, t) in self.threads.iter_mut().enumerate() {
+            if woken >= max_wake {
+                break;
+            }
+            if let ThreadState::Parked { wait_key: wk } = t.state {
+                if wk == wait_key {
+                    t.state = ThreadState::Runnable;
+                    self.run_queue.push_back(idx);
+                    woken += 1;
+                }
+            }
+        }
+        woken
+    }
+
+    /// Mark thread `tidx` as `Exited(exit_code)` and wake any thread(s) blocked in `Joining`.
+    pub fn finish_thread(&mut self, backend: &mut Unicorn2Backend, tidx: usize, exit_code: u64) {
+        let Some(finished_tid) = self.threads.get(tidx).map(|t| t.tid) else {
+            return;
+        };
+        self.threads[tidx].state = ThreadState::Exited(exit_code);
+        for (j_idx, jt) in self.threads.iter_mut().enumerate() {
+            if let ThreadState::Joining {
+                target_tid,
+                retval_ptr,
+            } = jt.state
+            {
+                if target_tid == finished_tid {
+                    if retval_ptr >= 0x10000 {
+                        let _ = backend.mem_write(retval_ptr, &exit_code.to_le_bytes());
+                    }
+                    jt.state = ThreadState::Runnable;
+                    let _ = jt.ctx.write_reg_u64(UC_ARM64_REG_X0, 0);
+                    self.run_queue.push_back(j_idx);
+                }
+            }
+        }
+    }
+
     /// Run all spawned virtual threads cooperatively until completion, deadlock, or `max_total_insns`.
     pub fn run_until_done(
         &mut self,
         backend: &mut Unicorn2Backend,
         memory: &mut LayeredMemory,
+        max_total_insns: u64,
+    ) -> Result<SchedulerRunReport, BackendError> {
+        self.run_until_done_with_boundary(backend, memory, None, 0, max_total_insns)
+    }
+
+    /// Run all spawned virtual threads cooperatively with optional `BoundaryManager` hybrid
+    /// stub & syscall callbacks (powering real compiled `pthread_create`/`pthread_join`/mutex/condvar `.so`s).
+    pub fn run_until_done_with_boundary(
+        &mut self,
+        backend: &mut Unicorn2Backend,
+        memory: &mut LayeredMemory,
+        mut boundary: Option<&mut BoundaryManager>,
+        session_id: u64,
         max_total_insns: u64,
     ) -> Result<SchedulerRunReport, BackendError> {
         let mut intr_state = Box::new(IntrStopState {
@@ -455,12 +715,21 @@ impl CooperativeScheduler {
         let ud = intr_state.as_mut() as *mut IntrStopState as *mut c_void;
         let h_intr = backend.hook_add_intr(cb_sched_intr, ud)?;
         let h_block = backend.hook_add_block(cb_sched_block, ud, 1, 0)?;
+        let _ = backend.flush_tb();
+
+        let mem_ptr: *mut LayeredMemory = memory;
+        if let Some(bm) = boundary.as_deref_mut() {
+            bm.begin_run_stub_only(session_id, mem_ptr, 0);
+        }
 
         let mut total_slices = 0u64;
         let mut total_est_insns = 0u64;
         let mut syscalls_handled = 0u64;
         let mut stop_reason = "completed".to_string();
         let mut deadlocked = false;
+        let mut main_finished_early = false;
+        let mut main_return_x0 = 0u64;
+        let mut main_final_pc = 0u64;
 
         let run_result = (|| -> Result<(), BackendError> {
             while let Some(tidx) = self.run_queue.pop_front() {
@@ -475,7 +744,7 @@ impl CooperativeScheduler {
 
                 // Restore thread context
                 backend.context_restore(&self.threads[tidx].ctx)?;
-                let start_pc = self.threads[tidx].pc;
+                let mut cur_pc = self.threads[tidx].pc;
                 let sentinel = self.threads[tidx].exit_sentinel;
                 let remaining = (max_total_insns - total_est_insns) as usize;
                 let slice_budget = self.quantum_insns.min(remaining.max(1));
@@ -486,7 +755,61 @@ impl CooperativeScheduler {
                 intr_state.insns_in_slice = 0;
                 let _ = memory.take_last_fault();
 
-                let emu_res = backend.emu_start(start_pc, sentinel, 0, slice_budget);
+                let mut pending_slice_action = SchedSliceAction::None;
+                let mut boundary_stop: Option<BoundaryStopReason> = None;
+                let mut emu_res: Result<(), BackendError> = Ok(());
+
+                // Execute slice, seamlessly following stub trampoline redirections (`ResumeAt`)
+                let mut resumes = 0u32;
+                loop {
+                    if sentinel != 0 && cur_pc == sentinel {
+                        let _ = backend.reg_write_u64(UC_ARM64_REG_PC, sentinel);
+                        break;
+                    }
+                    if let Some(bm) = boundary.as_deref_mut() {
+                        bm.state.pending_stop = None;
+                        bm.state.until_pc = sentinel;
+                    }
+                    let sched_ptr: *mut CooperativeScheduler = self;
+                    let backend_ptr: *mut Unicorn2Backend = backend;
+                    let action_ptr: *mut SchedSliceAction = &mut pending_slice_action;
+                    {
+                        let _sched_guard = ActiveSchedGuard::enter(ActiveSchedCtx {
+                            session_id,
+                            scheduler: sched_ptr,
+                            backend: backend_ptr,
+                            current_tidx: tidx,
+                            slice_action: action_ptr,
+                        });
+                        emu_res = backend.emu_start(cur_pc, sentinel, 0, slice_budget);
+                    }
+                    if pending_slice_action != SchedSliceAction::None {
+                        break;
+                    }
+                    if let Some(bm) = boundary.as_deref_mut() {
+                        if let Some(bstop) = bm.state.pending_stop.take() {
+                            match bstop {
+                                BoundaryStopReason::ResumeAt(next_pc) => {
+                                    resumes += 1;
+                                    if resumes > 4096 {
+                                        boundary_stop = Some(BoundaryStopReason::Unhandled(
+                                            "boundary trampoline resume limit exceeded in scheduler"
+                                                .to_string(),
+                                        ));
+                                        break;
+                                    }
+                                    cur_pc = next_pc;
+                                    continue;
+                                }
+                                other => {
+                                    boundary_stop = Some(other);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
 
                 total_slices += 1;
                 let slice_insns = intr_state.insns_in_slice.max(1);
@@ -495,155 +818,294 @@ impl CooperativeScheduler {
                 self.threads[tidx].est_insns += slice_insns;
 
                 let mut requeue = true;
+                let mut resume_pc_override: u64 = 0;
 
-                if let Some(intno) = intr_state.pending_intno.take() {
+                if pending_slice_action != SchedSliceAction::None {
+                    match pending_slice_action {
+                        SchedSliceAction::Exit(retval) => {
+                            self.finish_thread(backend, tidx, retval);
+                            requeue = false;
+                        }
+                        SchedSliceAction::Park { resume_pc } => {
+                            resume_pc_override = resume_pc;
+                            requeue = false;
+                        }
+                        SchedSliceAction::Yield { resume_pc } => {
+                            resume_pc_override = resume_pc;
+                            requeue = true;
+                        }
+                        SchedSliceAction::StopAllOk => {
+                            let x0 = backend.reg_read_u64(UC_ARM64_REG_X0).unwrap_or(0);
+                            self.finish_thread(backend, tidx, x0);
+                            self.run_queue.clear();
+                            requeue = false;
+                        }
+                        SchedSliceAction::None => {}
+                    }
+                } else if let Some(bstop) = boundary_stop {
+                    match bstop {
+                        BoundaryStopReason::StopOk => {
+                            let pc_now = backend.reg_read_u64(UC_ARM64_REG_PC)?;
+                            if pc_now == sentinel {
+                                let x0 = backend.reg_read_u64(UC_ARM64_REG_X0)?;
+                                self.finish_thread(backend, tidx, x0);
+                                requeue = false;
+                            } else {
+                                let x0 = backend.reg_read_u64(UC_ARM64_REG_X0)?;
+                                self.finish_thread(backend, tidx, x0);
+                                self.run_queue.clear();
+                                requeue = false;
+                            }
+                        }
+                        BoundaryStopReason::Unhandled(msg) => {
+                            stop_reason = msg;
+                            self.finish_thread(backend, tidx, 255);
+                            requeue = false;
+                        }
+                        BoundaryStopReason::ResumeAt(_) => {}
+                    }
+                } else if let Some(intno) = intr_state.pending_intno.take() {
                     match intno {
                         2 => {
-                            // ARM64 SVC #0 (PC already points to svc_pc + 4)
+                            // ARM64 SVC (`SVC #0` Linux or `SVC #0x80` Darwin)
                             syscalls_handled += 1;
                             let gprs = backend.read_gprs()?;
+                            let mut svc_imm: u32 = 0;
+                            let mut ib = [0u8; 4];
+                            if backend.mem_read(gprs.pc.wrapping_sub(4), &mut ib).is_ok() {
+                                let w = u32::from_le_bytes(ib);
+                                if (w & 0xFFE0_001F) == 0xD400_0001 {
+                                    svc_imm = (w >> 5) & 0xFFFF;
+                                }
+                            }
                             let nr = gprs.x[8];
-                            match nr {
-                                SYS_EXIT => {
-                                    self.threads[tidx].state = ThreadState::Exited(gprs.x[0]);
-                                    requeue = false;
-                                }
-                                SYS_EXIT_GROUP => {
-                                    let code = gprs.x[0];
-                                    for t in &mut self.threads {
-                                        if !matches!(t.state, ThreadState::Exited(_)) {
-                                            t.state = ThreadState::Exited(code);
-                                        }
+                            let is_native_sched_sc = svc_imm == 0
+                                && matches!(
+                                    nr,
+                                    SYS_EXIT
+                                        | SYS_EXIT_GROUP
+                                        | SYS_SCHED_YIELD
+                                        | SYS_GETTID
+                                        | SYS_FUTEX
+                                        | SYS_RT_SIGACTION
+                                        | SYS_RT_SIGRETURN
+                                        | SYS_CLONE
+                                );
+                            if is_native_sched_sc {
+                                match nr {
+                                    SYS_EXIT => {
+                                        self.finish_thread(backend, tidx, gprs.x[0]);
+                                        requeue = false;
                                     }
-                                    self.run_queue.clear();
-                                    requeue = false;
-                                }
-                                SYS_SCHED_YIELD => {
-                                    backend.reg_write_u64(UC_ARM64_REG_X0, 0)?;
-                                }
-                                SYS_GETTID => {
-                                    let tid = self.threads[tidx].tid as u64;
-                                    backend.reg_write_u64(UC_ARM64_REG_X0, tid)?;
-                                }
-                                SYS_GETPID => {
-                                    backend.reg_write_u64(UC_ARM64_REG_X0, 1000)?;
-                                }
-                                SYS_FUTEX => {
-                                    let uaddr = gprs.x[0];
-                                    let op = gprs.x[1] & FUTEX_CMD_MASK;
-                                    let val = gprs.x[2] as u32;
-                                    if op == FUTEX_WAIT {
-                                        let parked = self.futex_wait(backend, tidx, uaddr, val)?;
-                                        if parked {
-                                            requeue = false;
-                                        } else {
-                                            backend.reg_write_u64(UC_ARM64_REG_X0, EAGAIN_NEG)?;
+                                    SYS_EXIT_GROUP => {
+                                        let code = gprs.x[0];
+                                        for i in 0..self.threads.len() {
+                                            if !matches!(self.threads[i].state, ThreadState::Exited(_)) {
+                                                self.threads[i].state = ThreadState::Exited(code);
+                                            }
                                         }
-                                    } else if op == FUTEX_WAKE {
-                                        let woken = self.futex_wake(uaddr, val);
-                                        backend.reg_write_u64(UC_ARM64_REG_X0, woken as u64)?;
-                                    } else {
+                                        self.run_queue.clear();
+                                        requeue = false;
+                                    }
+                                    SYS_SCHED_YIELD => {
                                         backend.reg_write_u64(UC_ARM64_REG_X0, 0)?;
                                     }
-                                }
-                                SYS_RT_SIGACTION => {
-                                    let signo = gprs.x[0] as i32;
-                                    let act_ptr = gprs.x[1];
-                                    if act_ptr != 0 {
-                                        let handler = backend.mem_read_u64(act_ptr)?;
-                                        let flags = backend.mem_read_u64(act_ptr + 8)?;
-                                        let restorer = backend.mem_read_u64(act_ptr + 16)?;
-                                        let mask = backend.mem_read_u64(act_ptr + 24)?;
-                                        self.signals.register_handler(
-                                            signo,
-                                            SigAction {
-                                                handler,
-                                                flags,
-                                                restorer,
-                                                mask,
-                                            },
-                                        );
+                                    SYS_GETTID => {
+                                        let tid = self.threads[tidx].tid as u64;
+                                        backend.reg_write_u64(UC_ARM64_REG_X0, tid)?;
                                     }
-                                    backend.reg_write_u64(UC_ARM64_REG_X0, 0)?;
-                                }
-                                SYS_RT_SIGRETURN => {
-                                    let _restored_pc = self.signals.handle_sigreturn(backend)?;
-                                }
-                                SYS_MMAP => {
-                                    let hint = gprs.x[0];
-                                    let len = gprs.x[1];
-                                    let prot = gprs.x[2] as u32;
-                                    let flags = gprs.x[3];
-                                    let fixed = (flags & 0x10) != 0; // MAP_FIXED
-                                    match memory.mmap.mmap(backend, hint, len, prot, fixed) {
-                                        Ok(addr) => backend.reg_write_u64(UC_ARM64_REG_X0, addr)?,
-                                        Err(_) => {
-                                            backend.reg_write_u64(UC_ARM64_REG_X0, (-12i64) as u64)?
+                                    SYS_FUTEX => {
+                                        let uaddr = gprs.x[0];
+                                        let op = gprs.x[1] & FUTEX_CMD_MASK;
+                                        let val = gprs.x[2] as u32;
+                                        if op == FUTEX_WAIT {
+                                            let parked = self.futex_wait(backend, tidx, uaddr, val)?;
+                                            if parked {
+                                                requeue = false;
+                                            } else {
+                                                backend.reg_write_u64(UC_ARM64_REG_X0, EAGAIN_NEG)?;
+                                            }
+                                        } else if op == FUTEX_WAKE {
+                                            let woken = self.futex_wake(uaddr, val);
+                                            backend.reg_write_u64(UC_ARM64_REG_X0, woken as u64)?;
+                                        } else {
+                                            backend.reg_write_u64(UC_ARM64_REG_X0, 0)?;
                                         }
                                     }
-                                }
-                                SYS_MUNMAP => {
-                                    let rc = memory
-                                        .mmap
-                                        .munmap(backend, gprs.x[0], gprs.x[1])
-                                        .map(|_| 0u64)
-                                        .unwrap_or((-22i64) as u64);
-                                    backend.reg_write_u64(UC_ARM64_REG_X0, rc)?;
-                                }
-                                SYS_MPROTECT => {
-                                    let rc = memory
-                                        .mmap
-                                        .mprotect(backend, gprs.x[0], gprs.x[1], gprs.x[2] as u32)
-                                        .map(|_| 0u64)
-                                        .unwrap_or((-22i64) as u64);
-                                    backend.reg_write_u64(UC_ARM64_REG_X0, rc)?;
-                                }
-                                SYS_CLONE => {
-                                    // Minimal clone(flags, child_stack, ...) support
-                                    let child_sp = gprs.x[1];
-                                    let mut child_gprs = gprs;
-                                    child_gprs.x[0] = 0; // child returns 0
-                                    if child_sp != 0 {
-                                        child_gprs.sp = child_sp;
+                                    SYS_RT_SIGACTION => {
+                                        let signo = gprs.x[0] as i32;
+                                        let act_ptr = gprs.x[1];
+                                        if act_ptr != 0 {
+                                            let handler = backend.mem_read_u64(act_ptr)?;
+                                            let flags = backend.mem_read_u64(act_ptr + 8)?;
+                                            let restorer = backend.mem_read_u64(act_ptr + 16)?;
+                                            let mask = backend.mem_read_u64(act_ptr + 24)?;
+                                            self.signals.register_handler(
+                                                signo,
+                                                SigAction {
+                                                    handler,
+                                                    flags,
+                                                    restorer,
+                                                    mask,
+                                                },
+                                            );
+                                        }
+                                        backend.reg_write_u64(UC_ARM64_REG_X0, 0)?;
                                     }
-                                    let child_tid = self.spawn_thread_with_gprs(
-                                        backend,
-                                        &child_gprs,
-                                        align_down(child_gprs.sp.saturating_sub(0x10000)),
-                                        0x10000,
-                                        sentinel,
-                                    )?;
-                                    backend.reg_write_u64(UC_ARM64_REG_X0, child_tid as u64)?;
+                                    SYS_RT_SIGRETURN => {
+                                        let _restored_pc = self.signals.handle_sigreturn(backend)?;
+                                    }
+                                    SYS_CLONE => {
+                                        let child_sp = gprs.x[1];
+                                        let mut child_gprs = gprs;
+                                        child_gprs.x[0] = 0;
+                                        if child_sp != 0 {
+                                            child_gprs.sp = child_sp;
+                                        }
+                                        let child_tid = self.spawn_thread_with_gprs(
+                                            backend,
+                                            &child_gprs,
+                                            align_down(child_gprs.sp.saturating_sub(0x10000)),
+                                            0x10000,
+                                            sentinel,
+                                        )?;
+                                        backend.reg_write_u64(UC_ARM64_REG_X0, child_tid as u64)?;
+                                    }
+                                    _ => {}
                                 }
-                                _ => {
-                                    // Unhandled syscall returns -ENOSYS (-38)
-                                    backend.reg_write_u64(UC_ARM64_REG_X0, (-38i64) as u64)?;
+                            } else if let Some((sc_cb, sc_ud)) = boundary
+                                .as_deref()
+                                .and_then(|bm| bm.state.syscall_cb.map(|cb| (cb, bm.state.syscall_ud)))
+                            {
+                                // Forward all other Linux / Darwin syscalls to hybrid Python handler
+                                let mut regs = [0u64; 35];
+                                let api = backend.api();
+                                let raw_uc = backend.raw_uc();
+                                let _ = unsafe {
+                                    Unicorn2Backend::read_gprs_batch_raw(api, raw_uc, &mut regs)
+                                };
+                                let mut sc_slice_act = SchedSliceAction::None;
+                                let sched_ptr: *mut CooperativeScheduler = self;
+                                let backend_ptr: *mut Unicorn2Backend = backend;
+                                let mem_p: *mut LayeredMemory = memory;
+                                let action = {
+                                    let _cb_guard = ActiveCallbackGuard::enter(ActiveCallbackCtx {
+                                        session_id,
+                                        api,
+                                        uc: raw_uc,
+                                        memory: mem_p,
+                                        regs_buf: &mut regs as *mut [u64; 35],
+                                    });
+                                    let _sc_guard = ActiveSchedGuard::enter(ActiveSchedCtx {
+                                        session_id,
+                                        scheduler: sched_ptr,
+                                        backend: backend_ptr,
+                                        current_tidx: tidx,
+                                        slice_action: &mut sc_slice_act,
+                                    });
+                                    sc_cb(sc_ud, session_id, intno, svc_imm, regs.as_mut_ptr())
+                                };
+                                if let Some(bm) = boundary.as_deref_mut() {
+                                    bm.state.syscall_callbacks_invoked += 1;
+                                }
+                                let _ = unsafe { Unicorn2Backend::write_gprs_raw(api, raw_uc, &regs) };
+                                match sc_slice_act {
+                                    SchedSliceAction::Exit(retval) => {
+                                        self.finish_thread(backend, tidx, retval);
+                                        requeue = false;
+                                    }
+                                    SchedSliceAction::Park { resume_pc } => {
+                                        resume_pc_override = resume_pc;
+                                        requeue = false;
+                                    }
+                                    SchedSliceAction::Yield { resume_pc } => {
+                                        resume_pc_override = resume_pc;
+                                        requeue = true;
+                                    }
+                                    SchedSliceAction::StopAllOk => {
+                                        self.finish_thread(backend, tidx, regs[0]);
+                                        self.run_queue.clear();
+                                        requeue = false;
+                                    }
+                                    SchedSliceAction::None => match action {
+                                        CALLBACK_CONTINUE => {}
+                                        CALLBACK_STOP_OK => {
+                                            self.finish_thread(backend, tidx, regs[0]);
+                                            self.run_queue.clear();
+                                            requeue = false;
+                                        }
+                                        _ => {
+                                            stop_reason = format!(
+                                                "unhandled syscall (svc_imm={:#x}, x8={})",
+                                                svc_imm, regs[8]
+                                            );
+                                            self.finish_thread(backend, tidx, 255);
+                                            requeue = false;
+                                        }
+                                    },
+                                }
+                            } else {
+                                // Standalone Rust scheduler fallback (when no Python boundary callback is attached)
+                                match nr {
+                                    SYS_GETPID => {
+                                        backend.reg_write_u64(UC_ARM64_REG_X0, 1000)?;
+                                    }
+                                    SYS_MMAP => {
+                                        let hint = gprs.x[0];
+                                        let len = gprs.x[1];
+                                        let prot = gprs.x[2] as u32;
+                                        let flags = gprs.x[3];
+                                        let fixed = (flags & 0x10) != 0;
+                                        match memory.mmap.mmap(backend, hint, len, prot, fixed) {
+                                            Ok(addr) => {
+                                                backend.reg_write_u64(UC_ARM64_REG_X0, addr)?
+                                            }
+                                            Err(_) => backend
+                                                .reg_write_u64(UC_ARM64_REG_X0, (-12i64) as u64)?,
+                                        }
+                                    }
+                                    SYS_MUNMAP => {
+                                        let rc = memory
+                                            .mmap
+                                            .munmap(backend, gprs.x[0], gprs.x[1])
+                                            .map(|_| 0u64)
+                                            .unwrap_or((-22i64) as u64);
+                                        backend.reg_write_u64(UC_ARM64_REG_X0, rc)?;
+                                    }
+                                    SYS_MPROTECT => {
+                                        let rc = memory
+                                            .mmap
+                                            .mprotect(backend, gprs.x[0], gprs.x[1], gprs.x[2] as u32)
+                                            .map(|_| 0u64)
+                                            .unwrap_or((-22i64) as u64);
+                                        backend.reg_write_u64(UC_ARM64_REG_X0, rc)?;
+                                    }
+                                    _ => {
+                                        backend.reg_write_u64(UC_ARM64_REG_X0, (-38i64) as u64)?;
+                                    }
                                 }
                             }
                         }
                         1 => {
-                            // EXCP_UDEF -> SIGILL
                             let fault_pc = intr_state.pending_pc;
                             if !self.signals.deliver_signal(backend, SIGILL, fault_pc, 1)? {
                                 stop_reason = format!("unhandled SIGILL at {:#x}", fault_pc);
-                                self.threads[tidx].state = ThreadState::Exited(128 + SIGILL as u64);
+                                self.finish_thread(backend, tidx, 128 + SIGILL as u64);
                                 requeue = false;
                             }
                         }
                         7 => {
-                            // EXCP_BKPT -> SIGTRAP
                             let fault_pc = intr_state.pending_pc;
                             if !self.signals.deliver_signal(backend, SIGTRAP, fault_pc, 1)? {
                                 stop_reason = format!("unhandled SIGTRAP at {:#x}", fault_pc);
-                                self.threads[tidx].state =
-                                    ThreadState::Exited(128 + SIGTRAP as u64);
+                                self.finish_thread(backend, tidx, 128 + SIGTRAP as u64);
                                 requeue = false;
                             }
                         }
                         other => {
                             let fault_pc = intr_state.pending_pc;
                             stop_reason = format!("unhandled intr {} at {:#x}", other, fault_pc);
-                            self.threads[tidx].state = ThreadState::Exited(128 + other as u64);
+                            self.finish_thread(backend, tidx, 128 + other as u64);
                             requeue = false;
                         }
                     }
@@ -666,41 +1128,63 @@ impl CooperativeScheduler {
                             .unwrap_or(0);
                         let delivered = self.signals.deliver_signal(backend, SIGSEGV, fault_addr, 1)?;
                         if !delivered {
-                            stop_reason = format!("unhandled SIGSEGV (addr={:#x}): {}", fault_addr, err);
-                            self.threads[tidx].state = ThreadState::Exited(128 + SIGSEGV as u64);
+                            stop_reason =
+                                format!("unhandled SIGSEGV (addr={:#x}): {}", fault_addr, err);
+                            self.finish_thread(backend, tidx, 128 + SIGSEGV as u64);
                             requeue = false;
                         }
                     } else {
                         stop_reason = format!("emulation error: {}", err);
-                        self.threads[tidx].state = ThreadState::Exited(255);
+                        self.finish_thread(backend, tidx, 255);
                         requeue = false;
                     }
                 } else {
                     // Normal stop: check if thread reached exit_sentinel
-                    let cur_pc = backend.reg_read_u64(UC_ARM64_REG_PC)?;
-                    if cur_pc == sentinel {
+                    let cur_pc_now = backend.reg_read_u64(UC_ARM64_REG_PC)?;
+                    if cur_pc_now == sentinel {
                         let x0 = backend.reg_read_u64(UC_ARM64_REG_X0)?;
-                        self.threads[tidx].state = ThreadState::Exited(x0);
+                        self.finish_thread(backend, tidx, x0);
                         requeue = false;
                     }
                 }
 
-                // Save updated thread context & PC
-                let next_pc = backend.reg_read_u64(UC_ARM64_REG_PC)?;
+                // Save updated thread context & PC (honoring explicit resume_pc from stub hooks)
+                let next_pc = if resume_pc_override != 0 {
+                    resume_pc_override
+                } else {
+                    backend.reg_read_u64(UC_ARM64_REG_PC)?
+                };
                 self.threads[tidx].pc = next_pc;
                 backend.context_save(&mut self.threads[tidx].ctx)?;
+                let _ = self.threads[tidx].ctx.write_reg_u64(UC_ARM64_REG_PC, next_pc);
+
+                if tidx == 0 {
+                    if let ThreadState::Exited(code) = self.threads[0].state {
+                        main_return_x0 = code;
+                        main_final_pc = next_pc;
+                        if self.stop_when_main_exits {
+                            main_finished_early = true;
+                            break;
+                        }
+                    }
+                }
 
                 if requeue && self.threads[tidx].state == ThreadState::Runnable {
                     self.run_queue.push_back(tidx);
                 }
             }
 
-            // Detect deadlock (non-exited threads still parked in FutexWait)
+            // Detect deadlock (non-exited threads still parked in FutexWait/Joining/Parked)
             if self.run_queue.is_empty()
-                && self
-                    .threads
-                    .iter()
-                    .any(|t| matches!(t.state, ThreadState::FutexWait { .. }))
+                && !main_finished_early
+                && self.threads.iter().any(|t| {
+                    matches!(
+                        t.state,
+                        ThreadState::FutexWait { .. }
+                            | ThreadState::Joining { .. }
+                            | ThreadState::Parked { .. }
+                    )
+                })
             {
                 deadlocked = true;
                 stop_reason = "futex_deadlock".to_string();
@@ -708,14 +1192,38 @@ impl CooperativeScheduler {
             Ok(())
         })();
 
+        // Restore thread 0 context into backend so caller sees main thread's final registers
+        if let Some(t0) = self.threads.first() {
+            let _ = backend.context_restore(&t0.ctx);
+            if let ThreadState::Exited(code) = t0.state {
+                main_return_x0 = code;
+                main_final_pc = t0.pc;
+            } else {
+                main_return_x0 = backend.reg_read_u64(UC_ARM64_REG_X0).unwrap_or(0);
+                main_final_pc = t0.pc;
+            }
+        }
+
+        let (sc_cbs, st_cbs) = if let Some(bm) = boundary.as_deref_mut() {
+            bm.end_run()
+        } else {
+            (0, 0)
+        };
         let _ = backend.hook_del(h_intr);
         let _ = backend.hook_del(h_block);
+        let _ = backend.flush_tb();
         run_result?;
 
-        let completed = self
-            .threads
-            .iter()
-            .all(|t| matches!(t.state, ThreadState::Exited(_)));
+        let completed = if self.stop_when_main_exits {
+            self.threads
+                .first()
+                .map(|t| matches!(t.state, ThreadState::Exited(_)))
+                .unwrap_or(true)
+        } else {
+            self.threads
+                .iter()
+                .all(|t| matches!(t.state, ThreadState::Exited(_)))
+        };
         let thread_results = self
             .threads
             .iter()
@@ -729,6 +1237,10 @@ impl CooperativeScheduler {
             total_est_insns,
             syscalls_handled,
             signals_delivered: self.signals.events.len(),
+            syscall_callbacks_invoked: sc_cbs,
+            stub_callbacks_invoked: st_cbs,
+            main_return_x0,
+            main_final_pc,
             thread_results,
             stop_reason,
         })

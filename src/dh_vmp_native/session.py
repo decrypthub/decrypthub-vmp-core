@@ -460,18 +460,78 @@ class NativeEmuSession:
         quantum_insns: int = 50_000,
         max_total_insns: int = 10_000_000,
         exit_sentinel: int = 0x7FFF_8000,
+        stop_when_main_exits: bool = False,
+        main_tid: int | None = None,
+        use_boundary: bool = True,
     ) -> dict[str, Any]:
-        payload = {
+        payload: dict[str, Any] = {
             "threads": threads,
             "sigactions": sigactions or [],
             "quantumInsns": quantum_insns,
             "maxTotalInsns": max_total_insns,
             "exitSentinel": exit_sentinel,
+            "stopWhenMainExits": bool(stop_when_main_exits),
+            "useBoundary": bool(use_boundary),
         }
+        if main_tid is not None:
+            payload["mainTid"] = int(main_tid)
         return take_json(
             self._lib,
             self._lib.dh_session_run_threaded(self._handle, json.dumps(payload).encode("utf-8")),
         )
+
+    def sched_current_tid(self) -> int:
+        if hasattr(self._lib, "dh_sched_current_tid"):
+            return int(self._lib.dh_sched_current_tid(self._handle))
+        return 0
+
+    def sched_spawn(
+        self,
+        entry_pc: int,
+        arg0: int,
+        stack_base: int,
+        stack_size: int,
+        tpidr_el0: int,
+        exit_sentinel: int,
+    ) -> int:
+        if not hasattr(self._lib, "dh_sched_spawn"):
+            return 0
+        return int(
+            self._lib.dh_sched_spawn(
+                self._handle,
+                int(entry_pc),
+                int(arg0),
+                int(stack_base),
+                int(stack_size),
+                int(tpidr_el0),
+                int(exit_sentinel),
+            )
+        )
+
+    def sched_join(self, target_tid: int, retval_ptr: int = 0, resume_pc: int = 0) -> int:
+        if not hasattr(self._lib, "dh_sched_join"):
+            return -1
+        return int(self._lib.dh_sched_join(self._handle, int(target_tid), int(retval_ptr), int(resume_pc)))
+
+    def sched_yield(self, resume_pc: int = 0) -> int:
+        if not hasattr(self._lib, "dh_sched_yield"):
+            return -1
+        return int(self._lib.dh_sched_yield(self._handle, int(resume_pc)))
+
+    def sched_exit(self, retval: int = 0) -> int:
+        if not hasattr(self._lib, "dh_sched_exit"):
+            return -1
+        return int(self._lib.dh_sched_exit(self._handle, int(retval) & 0xFFFF_FFFF_FFFF_FFFF))
+
+    def sched_park_wait(self, wait_key: int, resume_pc: int = 0) -> int:
+        if not hasattr(self._lib, "dh_sched_park_wait"):
+            return -1
+        return int(self._lib.dh_sched_park_wait(self._handle, int(wait_key), int(resume_pc)))
+
+    def sched_wake(self, wait_key: int, max_wake: int = 1) -> int:
+        if not hasattr(self._lib, "dh_sched_wake"):
+            return 0
+        return int(self._lib.dh_sched_wake(self._handle, int(wait_key), int(max_wake)))
 
     # ---- Multi-Core Parallel Differential Stage Locator ----
 

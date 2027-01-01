@@ -135,5 +135,5 @@ The top-level package `decrypthub_vmp_core` re-exports all stable public symbols
 | `vm_devirt.py` | `reconstruct_virtual_cfg_and_format`, `build_virtual_disasm_and_pseudo_c` (varlen & encrypted rolling-key bytecode) |
 | `vm_handler_lifter.py` | Dispatcher-prelude bitfield decoder & symbolic handler lifter |
 | `os/vfs.py` | `VirtualFS`, `DeterministicPrng`, Linux/Darwin `stat` packers |
-| `os/android/*` | `syscalls.py` (`LinuxSyscallDispatcher`), `properties.py` (`AndroidSystemProperties`), `linker.py` (`AndroidSysrootLinker`, `setup_bionic_tls`), `jni_ext.py`, `java_stdlib.py` (offline `MessageDigest`/`Mac`/`Cipher`/`Base64`/`CRC32`/`Context`/`PackageManager`/`Build`), `hooks.py` (OpenSSL/zlib/`FILE*`/`dl_iterate_phdr`) |
+| `os/android/*` | `syscalls.py` (`LinuxSyscallDispatcher`), `properties.py` (`AndroidSystemProperties`), `linker.py` (`AndroidSysrootLinker`, `setup_bionic_tls`), `pthreads.py` (`PthreadManager` wired to Rust `CooperativeScheduler` & Python Unicorn), `jni_ext.py`, `java_stdlib.py` (offline `MessageDigest`/`Mac`/`Cipher`/`Base64`/`CRC32`/`Context`/`PackageManager`/`Build`), `hooks.py` (OpenSSL/zlib/`FILE*`/`dl_iterate_phdr`) |
 | `os/ios/*` | `syscalls.py` (`DarwinSyscallDispatcher`), `objc.py` (`ObjcRuntime`), `frameworks.py` (`IOSFrameworks` streaming `CCCryptor*`/Keychain/`MGCopyAnswer`/`sysctl`) |

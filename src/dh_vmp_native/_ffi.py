@@ -243,6 +243,28 @@ def _bind_prototypes(lib: ctypes.CDLL) -> None:
     lib.dh_session_run_threaded.argtypes = [u64, cp]
     lib.dh_session_run_threaded.restype = vp
 
+    if hasattr(lib, "dh_sched_current_tid"):
+        lib.dh_sched_current_tid.argtypes = [u64]
+        lib.dh_sched_current_tid.restype = u32
+    if hasattr(lib, "dh_sched_spawn"):
+        lib.dh_sched_spawn.argtypes = [u64, u64, u64, u64, u64, u64, u64]
+        lib.dh_sched_spawn.restype = u32
+    if hasattr(lib, "dh_sched_join"):
+        lib.dh_sched_join.argtypes = [u64, u32, u64, u64]
+        lib.dh_sched_join.restype = i32
+    if hasattr(lib, "dh_sched_yield"):
+        lib.dh_sched_yield.argtypes = [u64, u64]
+        lib.dh_sched_yield.restype = i32
+    if hasattr(lib, "dh_sched_exit"):
+        lib.dh_sched_exit.argtypes = [u64, u64]
+        lib.dh_sched_exit.restype = i32
+    if hasattr(lib, "dh_sched_park_wait"):
+        lib.dh_sched_park_wait.argtypes = [u64, u64, u64]
+        lib.dh_sched_park_wait.restype = i32
+    if hasattr(lib, "dh_sched_wake"):
+        lib.dh_sched_wake.argtypes = [u64, u64, u32]
+        lib.dh_sched_wake.restype = u32
+
     lib.dh_session_diff_stages.argtypes = [u64, cp]
     lib.dh_session_diff_stages.restype = vp
 

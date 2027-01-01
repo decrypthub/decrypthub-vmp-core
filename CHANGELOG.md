@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.8.0] — 2027-01-01
+
+### Added
+- **End-to-End Multi-Threaded POSIX (`pthread_*`) Emulation Wired to Rust `CooperativeScheduler` & Pure-Python Unicorn (`os/android/pthreads.py`, `native/src/{scheduler,observer,c_api}.rs`, `dh_vmp_native/{_ffi,session}.py`, `native_bridge.py`, `emu_workbench.py`, `mcp_tools.py`)**:
+  - Upgraded Rust `CooperativeScheduler` with `BoundaryManager` hybrid stub & syscall callbacks, `ThreadState::{Joining, Parked}`, explicit `resume_pc` slice saving, `stopWhenMainExits` / `mainTid` controls, and 7 re-entrant C-ABI primitives (`dh_sched_current_tid`, `dh_sched_spawn`, `dh_sched_join`, `dh_sched_yield`, `dh_sched_exit`, `dh_sched_park_wait`, `dh_sched_wake`).
+  - Added modular `PthreadManager` (`os/android/pthreads.py`) supporting `pthread_create`, `pthread_join` (with `void **retval` writeback), `pthread_detach`, `pthread_self`, `pthread_equal`, `pthread_exit`, `pthread_attr_*`, contended `pthread_mutex_*` (normal & recursive), 2-phase `pthread_cond_*` (`wait`/`timedwait`/`signal`/`broadcast`), `pthread_rwlock_*`, isolated per-thread `TPIDR_EL0` Bionic TLS pages + `pthread_key_*` (`create`/`delete`/`setspecific`/`getspecific`), `sched_yield`/`usleep`/`nanosleep`, `SYS_FUTEX`, lock-free atomic spinlock quantum preemption, and deterministic `pthread_deadlock` detection.
+  - Added automatic `pthread_create` import detection + optional `enable_threading` and `thread_quantum_insns` parameters on `Arm64EmuWorkbench.run_call` and `vmp_emu_run`, with transparent pure-Python `uc.context_save`/`context_restore` cooperative fallback when `dh_vmp_native` is absent.
+
+### Fixed
+- **Custom-mapped RWX region sync in `native_bridge.py`**: `_sync_native_session_back_to_workbench` now syncs caller-mapped `wb.uc.mem_map(...)` regions back from `NativeEmuSession` into `wb.uc` alongside heap, writable segments, and anonymous mmap regions.
+
+---
+
 ## [0.7.0] — 2027-01-01
 
 ### Added

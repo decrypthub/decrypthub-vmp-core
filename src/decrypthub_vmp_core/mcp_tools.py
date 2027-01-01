@@ -290,6 +290,8 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
                     "resume_checkpoint_id": {"type": "string", "description": "Restore a previously saved named COW checkpoint before executing this run (requires session_id)"},
                     "close_session": {"type": "boolean", "description": "Close and evict `session_id` after completing this call (default false)"},
                     "use_native": {"type": "boolean", "description": "Prefer optional Rust `dh_vmp_native` backend when installed (default true, transparently falls back to Python Unicorn)"},
+                    "enable_threading": {"type": "boolean", "description": "Force cooperative multi-threaded scheduling (Rust CooperativeScheduler / Python PthreadManager) for pthread_create/SYS_CLONE/futex binaries; omitted auto-detects pthread_create imports"},
+                    "thread_quantum_insns": {"type": "integer", "minimum": 100, "maximum": 5000000, "description": "Per-thread instruction quantum for cooperative multi-threaded scheduling (default 20000)"},
                     "include_diagnostics": {"type": "boolean", "description": "Include runtime environment, native backend, and user patch overlay diagnostics in response (default false)"},
                     "sysroot_dir": {"type": "string", "description": "Optional Android sysroot directory for automatic recursive DT_NEEDED library loading"},
                     "android_api_level": {"type": "integer", "minimum": 21, "maximum": 40, "description": "Android API level for ~/.decrypthub/sysroot/android-api-<N>/ lookup (default 34)"},
@@ -1030,6 +1032,8 @@ def dispatch_vmp_tool(
                         max_insns=int(args.get("max_insns", 25_000_000)),
                         outbufs=outbufs,
                         scan_aes_schedules=bool(args.get("scan_aes_schedules", True)),
+                        enable_threading=args.get("enable_threading"),
+                        thread_quantum_insns=int(args.get("thread_quantum_insns", 20_000)),
                     )
                 if handled_nat and nat_res is not None:
                     if args.get("record_boundaries"):
@@ -1083,6 +1087,8 @@ def dispatch_vmp_tool(
             checkpoint_seq=int(args.get("checkpoint_seq", 0)),
             phase_bucket_insns=int(args.get("phase_bucket_insns", 1_000_000)),
             record_boundaries=want_record_boundaries,
+            enable_threading=args.get("enable_threading"),
+            thread_quantum_insns=int(args.get("thread_quantum_insns", 20_000)),
             replay_boundaries=replay_list,
             scan_aes_schedules=bool(args.get("scan_aes_schedules", True)),
             max_trace_rows=int(args.get("max_trace_rows", 262144)),

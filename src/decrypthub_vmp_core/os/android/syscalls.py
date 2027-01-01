@@ -449,7 +449,15 @@ class LinuxSyscallDispatcher:
             return 0
 
         # --- Process / Thread / Signals / System Info ---
-        @reg(93)  # exit
+        @reg(93)  # exit (thread exit in multi-threaded mode)
+        def sc_exit_thread(wb: "Arm64EmuWorkbench", a: list[int], d: dict[str, Any], _ow: list[dict[str, Any]]) -> int:
+            d["exitCode"] = _s32(a[0])
+            pm = getattr(wb, "pthreads", None)
+            if pm is not None and pm._py_active:
+                pm._sched_exit(a[0])
+            wb.uc.emu_stop()
+            return 0
+
         @reg(94)  # exit_group
         def sc_exit(wb: "Arm64EmuWorkbench", a: list[int], d: dict[str, Any], _ow: list[dict[str, Any]]) -> int:
             d["exitCode"] = _s32(a[0])
@@ -458,13 +466,31 @@ class LinuxSyscallDispatcher:
 
         @reg(96)  # set_tid_address
         def sc_set_tid_address(wb: "Arm64EmuWorkbench", _a: list[int], _d: dict[str, Any], _ow: list[dict[str, Any]]) -> int:
+            pm = getattr(wb, "pthreads", None)
+            if pm is not None and pm.is_multithreaded_active():
+                return pm.current_tid()
             return wb.vfs.pid
 
         @reg(98)  # futex
+        def sc_futex(wb: "Arm64EmuWorkbench", a: list[int], _d: dict[str, Any], _ow: list[dict[str, Any]]) -> int:
+            pm = getattr(wb, "pthreads", None)
+            if pm is not None and pm._py_active:
+                pc_now = int(wb.uc.reg_read(A.UC_ARM64_REG_PC))
+                return pm.python_futex(a[0], int(a[1]), int(a[2]), pc_now)
+            return 0
+
+        @reg(124)  # sched_yield
+        def sc_sched_yield(wb: "Arm64EmuWorkbench", _a: list[int], _d: dict[str, Any], _ow: list[dict[str, Any]]) -> int:
+            pm = getattr(wb, "pthreads", None)
+            if pm is not None and pm._py_active:
+                pc_now = int(wb.uc.reg_read(A.UC_ARM64_REG_PC))
+                pm._sched_yield(pc_now)
+                wb.uc.emu_stop()
+            return 0
+
         @reg(99)  # set_robust_list
         @reg(117)  # ptrace
         @reg(122)  # sched_setaffinity
-        @reg(124)  # sched_yield
         @reg(129)  # kill
         @reg(130)  # tkill
         @reg(131)  # tgkill
@@ -510,8 +536,14 @@ class LinuxSyscallDispatcher:
             return 0o022
 
         @reg(172)  # getpid
-        @reg(178)  # gettid
         def sc_getpid(wb: "Arm64EmuWorkbench", _a: list[int], _d: dict[str, Any], _ow: list[dict[str, Any]]) -> int:
+            return wb.vfs.pid
+
+        @reg(178)  # gettid
+        def sc_gettid(wb: "Arm64EmuWorkbench", _a: list[int], _d: dict[str, Any], _ow: list[dict[str, Any]]) -> int:
+            pm = getattr(wb, "pthreads", None)
+            if pm is not None and pm.is_multithreaded_active():
+                return pm.current_tid()
             return wb.vfs.pid
 
         @reg(173)  # getppid

@@ -73,12 +73,12 @@ pub fn active_callback_ctx(session_id: u64) -> Option<ActiveCallbackCtx> {
     })
 }
 
-struct ActiveCallbackGuard {
+pub(crate) struct ActiveCallbackGuard {
     prev: Option<ActiveCallbackCtx>,
 }
 
 impl ActiveCallbackGuard {
-    fn enter(ctx: ActiveCallbackCtx) -> Self {
+    pub(crate) fn enter(ctx: ActiveCallbackCtx) -> Self {
         let prev = ACTIVE_CB_CTX.with(|c| c.replace(Some(ctx)));
         Self { prev }
     }
@@ -102,6 +102,7 @@ pub struct BoundaryHookState {
     pub session_id: u64,
     pub memory_ptr: *mut LayeredMemory,
     pub active: bool,
+    pub allow_intr: bool,
     pub until_pc: u64,
     pub syscall_cb: Option<SyscallCallbackFn>,
     pub syscall_ud: *mut c_void,
@@ -134,6 +135,7 @@ impl BoundaryManager {
                 session_id: 0,
                 memory_ptr: std::ptr::null_mut(),
                 active: false,
+                allow_intr: true,
                 until_pc: 0,
                 syscall_cb: None,
                 syscall_ud: std::ptr::null_mut(),
@@ -218,7 +220,19 @@ impl BoundaryManager {
         self.state.syscall_callbacks_invoked = 0;
         self.state.stub_callbacks_invoked = 0;
         self.state.pending_stop = None;
+        self.state.allow_intr = true;
         self.state.active = self.has_any();
+    }
+
+    pub fn begin_run_stub_only(&mut self, session_id: u64, memory: *mut LayeredMemory, until_pc: u64) {
+        self.state.session_id = session_id;
+        self.state.memory_ptr = memory;
+        self.state.until_pc = until_pc;
+        self.state.syscall_callbacks_invoked = 0;
+        self.state.stub_callbacks_invoked = 0;
+        self.state.pending_stop = None;
+        self.state.allow_intr = false;
+        self.state.active = self.state.stub_cb.is_some();
     }
 
     pub fn end_run(&mut self) -> (u64, u64) {
@@ -236,7 +250,7 @@ extern "C" fn cb_boundary_intr(uc: UcEngine, intno: u32, user_data: *mut c_void)
         return;
     }
     let st = unsafe { &mut *(user_data as *mut BoundaryHookState) };
-    if !st.active || intno != 2 {
+    if !st.active || !st.allow_intr || intno != 2 {
         return;
     }
     let Some(cb) = st.syscall_cb else {

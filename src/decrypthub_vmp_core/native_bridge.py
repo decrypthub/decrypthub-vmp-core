@@ -845,6 +845,13 @@ def _sync_native_session_back_to_workbench(
         f_len = _align_up(max(int(f_sz), _PAGE))
         wb._map_missing_range(f_lo, f_lo + f_len, UC_PROT_ALL)
 
+    # 3b. Custom-mapped regions (e.g., caller `wb.uc.mem_map(...)` buffers)
+    for c_lo, c_sz in getattr(sess, "_dh_custom_regions", ()):
+        try:
+            wb.uc.mem_write(c_lo, sess.mem_read(c_lo, c_sz))
+        except Exception:
+            pass
+
     # 4. Explicit output buffers (even if located on stack or custom ranges)
     out_records: list[dict[str, Any]] = []
     for idx, ptr, sz in outbufs:
@@ -1059,6 +1066,7 @@ def build_native_session_from_workbench(
                     _record_mapped(lo, hi, rwx)
 
         # 5. Any remaining custom-mapped code/data regions on wb.uc (excluding stack/heap/tls/stubs)
+        custom_regions: list[tuple[int, int]] = []
         for r_lo, r_hi, _r_perm in wb.uc.mem_regions():
             lo = _align_down(int(r_lo))
             hi = _align_up(int(r_hi) + 1)
@@ -1075,6 +1083,8 @@ def build_native_session_from_workbench(
             if not _ranges_overlap(lo, hi, mapped_ranges):
                 sess.map_segment(lo, hi - lo, rwx, bytes(wb.uc.mem_read(lo, hi - lo)))
                 _record_mapped(lo, hi, rwx)
+                custom_regions.append((lo, hi - lo))
+        sess._dh_custom_regions = custom_regions
 
         # 6. TLS region (4 pages, includes Bionic self-pointer + stack canary at +0x28)
         tls_blob = bytes(wb.uc.mem_read(_TLS_BASE, _PAGE * 4))
@@ -1222,6 +1232,145 @@ def _scan_native_session_crypto_schedules(
     return found
 
 
+def _workbench_imports_pthreads(wb: Arm64EmuWorkbench) -> bool:
+    """Return True if the primary or any extra loaded image imports `pthread_create`."""
+    imgs: list[LoadedImage] = []
+    if wb.img is not None:
+        imgs.append(wb.img)
+    imgs.extend(img_obj for img_obj, _ in wb.extra_images)
+    for img_obj in imgs:
+        for sym_name in img_obj.imports.values():
+            base = sym_name.split("@", 1)[0]
+            if base in ("pthread_create", "_pthread_create"):
+                return True
+    return False
+
+
+def run_native_threaded_from_workbench(
+    wb: Arm64EmuWorkbench,
+    target: str | int,
+    call_args: Sequence[int] = (),
+    *,
+    max_insns: int = 25_000_000,
+    quantum_insns: int = 20_000,
+    outbufs: Sequence[tuple[int, int, int]] = (),
+    scan_aes_schedules: bool = True,
+    enable_hybrid_callbacks: bool = True,
+) -> tuple[bool, dict[str, Any] | None, str | None]:
+    """Run multi-threaded ARM64 code inside Rust `CooperativeScheduler` with full hybrid
+    `BoundaryManager` callbacks (`pthread_create`/`pthread_join`/`pthread_mutex_*`/`pthread_cond_*`,
+    per-thread `TPIDR_EL0` TLS, `SYS_FUTEX`, `SignalDispatcher`, and quantum preemption).
+    """
+    mod = load_native_module()
+    if mod is None:
+        return False, None, "dh_vmp_native unavailable"
+
+    sess = None
+    stub_start_idx = len(wb.stub_calls)
+    sc_start_idx = len(wb.syscalls)
+    pm = getattr(wb, "pthreads", None)
+    if pm is not None:
+        pm.reset_run_state()
+    try:
+        from unicorn import arm64_const as A
+
+        sess, entry_va, sentinel, sp = build_native_session_from_workbench(
+            wb,
+            target,
+            call_args,
+            enable_hybrid_callbacks=enable_hybrid_callbacks,
+        )
+        main_tpidr = int(wb.uc.reg_read(A.UC_ARM64_REG_TPIDR_EL0))
+        if pm is not None:
+            pm.bind_native_session(sess, exit_sentinel=sentinel)
+
+        rep = sess.run_threaded(
+            [
+                {
+                    "entry": entry_va,
+                    "args": [int(a) & 0xFFFF_FFFF_FFFF_FFFF for a in call_args],
+                    "sp": sp,
+                    "stackBase": _STACK_BASE,
+                    "stackSize": _STACK_SIZE,
+                    "tpidrEl0": main_tpidr,
+                    "exitSentinel": sentinel,
+                }
+            ],
+            quantum_insns=max(100, int(quantum_insns)),
+            max_total_insns=int(max_insns),
+            exit_sentinel=sentinel,
+            stop_when_main_exits=True,
+            main_tid=pm.main_tid if pm is not None else 12345,
+            use_boundary=enable_hybrid_callbacks,
+        )
+        if not rep.get("ok") and not rep.get("completed") and rep.get("error"):
+            return False, None, str(rep.get("error"))
+
+        final_pc = int(rep.get("finalPc", 0))
+        return_x0 = int(rep.get("mainReturnX0", rep.get("returnX0", 0)))
+        completed = bool(rep.get("completed", False))
+        deadlocked = bool(rep.get("deadlocked", False))
+        out_records = _sync_native_session_back_to_workbench(
+            sess, wb, outbufs, final_pc=final_pc, return_x0=return_x0
+        )
+
+        aes_scheds = _scan_native_session_crypto_schedules(sess, wb, sp) if scan_aes_schedules else list(wb.aes_schedules_captured)
+        obs_fields = _build_wb_observability_fields(
+            wb, stub_start_idx=stub_start_idx, sc_start_idx=sc_start_idx
+        )
+        res: dict[str, Any] = {
+            "target": hex(entry_va),
+            "returnX0": return_x0,
+            "completed": completed,
+            "endPc": hex(final_pc),
+            "stopReason": (
+                "returned"
+                if completed
+                else ("pthread_deadlock" if deadlocked else str(rep.get("stopReason") or "max_insns_reached"))
+            ),
+            "traceMode": "none",
+            "nativeAccelerated": True,
+            "nativeFallback": False,
+            "nativeBackend": "dh-vmp-native",
+            "nativeTier": "CooperativeScheduler",
+            "backend": "dh-vmp-native",
+            "threading": {
+                "engine": "rust-cooperative-scheduler",
+                "quantumInsns": max(100, int(quantum_insns)),
+                "totalSlices": int(rep.get("totalSlices", 0)),
+                "totalEstInsns": int(rep.get("totalEstInsns", 0)),
+                "syscallsHandled": int(rep.get("syscallsHandled", 0)),
+                "signalsDelivered": int(rep.get("signalsDelivered", 0)),
+                "deadlocked": deadlocked,
+                "threads": list(rep.get("threads") or []),
+            },
+            "threadEvents": list(pm.events) if pm is not None else [],
+            "elapsedMs": float(rep.get("elapsedMs", 0.0)),
+            "syscallCallbacksInvoked": int(rep.get("syscallCallbacksInvoked", 0)),
+            "stubCallbacksInvoked": int(rep.get("stubCallbacksInvoked", 0)),
+            "executedInsns": int(rep.get("totalEstInsns", 0)),
+            "memoryMap": wb.memory_map_summary(),
+            **obs_fields,
+            "aesSchedules": aes_scheds,
+            "traceRows": [],
+        }
+        if out_records:
+            res["outbufs"] = out_records
+        return True, res, None
+    except Exception as exc:  # noqa: BLE001
+        return False, None, f"native threaded scheduler fallback: {exc}"
+    finally:
+        if pm is not None:
+            pm.bind_native_session(None)
+        if sess is not None:
+            try:
+                sess.set_syscall_handler(None)
+                sess.set_stub_handler(0, 0, None)
+            except Exception:
+                pass
+            sess.close()
+
+
 def run_native_l0_from_workbench(
     wb: Arm64EmuWorkbench,
     target: str | int,
@@ -1232,13 +1381,33 @@ def run_native_l0_from_workbench(
     outbufs: Sequence[tuple[int, int, int]] = (),
     scan_aes_schedules: bool = True,
     enable_hybrid_callbacks: bool = True,
+    enable_threading: bool | None = None,
+    thread_quantum_insns: int = 20_000,
 ) -> tuple[bool, dict[str, Any] | None, str | None]:
     """Run L0 bare-metal ARM64 execution in Rust `NativeEmuSession` with optional zero-fallback
-    hybrid syscall + stub callbacks.
+    hybrid syscall + stub callbacks. Automatically upgrades to Rust `CooperativeScheduler` when
+    `enable_threading=True` or when the loaded image imports `pthread_create`.
 
     Returns `(handled, result_dict, fallback_reason)`. Falls back cleanly ONLY if `dh_vmp_native`
     is unavailable or an unrecoverable native runtime error occurs.
     """
+    use_threaded = (
+        bool(enable_threading)
+        if enable_threading is not None
+        else _workbench_imports_pthreads(wb)
+    )
+    if use_threaded:
+        return run_native_threaded_from_workbench(
+            wb,
+            target,
+            call_args,
+            max_insns=max_insns,
+            quantum_insns=thread_quantum_insns,
+            outbufs=outbufs,
+            scan_aes_schedules=scan_aes_schedules,
+            enable_hybrid_callbacks=enable_hybrid_callbacks,
+        )
+
     mod = load_native_module()
     if mod is None:
         return False, None, "dh_vmp_native unavailable"
