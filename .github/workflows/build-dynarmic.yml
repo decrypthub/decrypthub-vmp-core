@@ -58,6 +58,7 @@ jobs:
         run: |
           cmake -S native/dynarmic_bridge -B build-dynarmic -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DBOOST_INCLUDEDIR="${{ github.workspace }}/_ext-boost"
           cmake --build build-dynarmic --parallel
           mkdir -p dist-dynarmic
@@ -71,6 +72,7 @@ jobs:
         run: |
           cmake -S native/dynarmic_bridge -B build-dynarmic `
             -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 `
             -DBOOST_INCLUDEDIR="${{ github.workspace }}/_ext-boost" `
             -A x64
           cmake --build build-dynarmic --config Release --parallel
