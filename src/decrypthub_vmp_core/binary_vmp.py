@@ -386,13 +386,14 @@ def scan_indirect_and_syscalls(img: LoadedImage, *, max_hits: int = 128) -> dict
     """
     md = _make_arm64_cs()
     br_candidates: list[tuple[int, dict[str, Any]]] = []
+    br_total = 0
     svc_sites: list[dict[str, Any]] = []
     crypto_clusters: dict[int, int] = {}
     pac_fn_count = 0
 
     for sec in img.exec_sections():
         raw = img.data[sec.fileoff:sec.fileoff + sec.size]
-        for off in range(0, len(raw) - 4, 4):
+        for off in range(0, len(raw) - 3, 4):
             w = struct.unpack_from("<I", raw, off)[0]
             va = sec.vaddr + off
             # ARM64e `pacibsp` (0xd503237f) / `paciasp` (0xd503233f)
@@ -428,6 +429,7 @@ def scan_indirect_and_syscalls(img: LoadedImage, *, max_hits: int = 128) -> dict
                 rn = (w >> 5) & 0x1F
                 if _is_plt_veneer_br(raw, off, rn):
                     continue
+                br_total += 1
                 if len(br_candidates) < max_hits * 8:
                     lo = max(0, off - 20)
                     pre = [f"{i.address:#x}: {i.mnemonic} {i.op_str}" for i in md.disasm(raw[lo:off + 4], sec.vaddr + lo)]
@@ -471,6 +473,7 @@ def scan_indirect_and_syscalls(img: LoadedImage, *, max_hits: int = 128) -> dict
 
     return {
         "indirectBranches": br_sites,
+        "indirectBranchesTotal": br_total,
         "directSyscalls": svc_sites,
         "pacFunctionCount": pac_fn_count,
         "armv8CryptoPages": [
@@ -520,13 +523,58 @@ def scan_crypto_and_whitebox(img: LoadedImage) -> dict[str, Any]:
                 if len(const_hits) >= 128:
                     break
 
-        # Sliding 4KB high-entropy window scan for White-Box AES / large LUTs
+        # Sliding 4KB high-entropy window scan for White-Box AES / large LUTs.
+        # Compute .rodata background median entropy so encrypted/compressed string pools or packed
+        # sections are calibrated with confidence levels instead of falsely flagged as white-box AES.
         step = 4096
         if len(blob) >= step:
+            win_ents: list[float] = []
+            for off in range(0, len(blob) - step + 1, step):
+                win_ents.append(_shannon_entropy(blob[off:off + step]))
+            sorted_ents = sorted(win_ents)
+            bg_ent = sorted_ents[len(sorted_ents) // 2] if sorted_ents else 0.0
+
+            def _emit_wb_span(start_off: int, ents: list[float]) -> None:
+                span = len(ents) * step
+                if span < 8192:
+                    return
+                avg_e = sum(ents) / len(ents)
+                chunk = blob[start_off:start_off + min(span, 65536)]
+                # Check byte-value uniformity (true white-box LUTs / S-box tables have near-uniform
+                # 256-byte histogram without long ASCII runs or sparse zero-byte bias).
+                counts = [0] * 256
+                for b in chunk:
+                    counts[b] += 1
+                expected = len(chunk) / 256.0
+                chi2_norm = sum(((c - expected) ** 2) / expected for c in counts) / 256.0 if expected > 0 else 999.0
+                # Power-of-two / AES-LUT-aligned sizes (e.g. 16KB..512KB) & contrast vs .rodata background
+                is_lut_aligned = (span % 4096 == 0) and (span >= 16384)
+                contrast = avg_e - bg_ent
+                if avg_e >= 7.85 and chi2_norm <= 2.2 and is_lut_aligned and contrast >= 0.45:
+                    confidence = "high"
+                    hint = "white-box AES / large cryptographic LUT candidate"
+                elif avg_e >= 7.70 and chi2_norm <= 3.5 and contrast >= 0.25:
+                    confidence = "medium"
+                    hint = "high-entropy data span (possible white-box LUT, encrypted bytecode, or compressed blob)"
+                else:
+                    confidence = "low"
+                    hint = "generic high-entropy blob (close to encrypted/compressed .rodata background; verify xrefs before assuming white-box LUT)"
+                wb_candidates.append({
+                    "va": hex(sec.vaddr + start_off),
+                    "end": hex(sec.vaddr + start_off + span),
+                    "sizeBytes": span,
+                    "avgEntropy": round(avg_e, 3),
+                    "rodataBackgroundEntropy": round(bg_ent, 3),
+                    "uniformityScore": round(chi2_norm, 3),
+                    "confidence": confidence,
+                    "section": sec.name,
+                    "hint": hint,
+                })
+
             cur_start: int | None = None
             cur_ents: list[float] = []
-            for off in range(0, len(blob) - step + 1, step):
-                ent = _shannon_entropy(blob[off:off + step])
+            for idx_w, ent in enumerate(win_ents):
+                off = idx_w * step
                 if ent >= 7.55:
                     if cur_start is None:
                         cur_start = off
@@ -535,31 +583,14 @@ def scan_crypto_and_whitebox(img: LoadedImage) -> dict[str, Any]:
                         cur_ents.append(ent)
                 else:
                     if cur_start is not None:
-                        span = len(cur_ents) * step
-                        if span >= 8192:
-                            wb_candidates.append({
-                                "va": hex(sec.vaddr + cur_start),
-                                "end": hex(sec.vaddr + cur_start + span),
-                                "sizeBytes": span,
-                                "avgEntropy": round(sum(cur_ents) / len(cur_ents), 3),
-                                "section": sec.name,
-                                "hint": "white-box AES / large encrypted LUT candidate",
-                            })
+                        _emit_wb_span(cur_start, cur_ents)
                         cur_start = None
                         cur_ents = []
             if cur_start is not None:
-                span = len(cur_ents) * step
-                if span >= 8192:
-                    wb_candidates.append({
-                        "va": hex(sec.vaddr + cur_start),
-                        "end": hex(sec.vaddr + cur_start + span),
-                        "sizeBytes": span,
-                        "avgEntropy": round(sum(cur_ents) / len(cur_ents), 3),
-                        "section": sec.name,
-                        "hint": "white-box AES / large encrypted LUT candidate",
-                    })
+                _emit_wb_span(cur_start, cur_ents)
 
-    wb_candidates.sort(key=lambda x: (-x["sizeBytes"], -x["avgEntropy"]))
+    _conf_rank = {"high": 0, "medium": 1, "low": 2}
+    wb_candidates.sort(key=lambda x: (_conf_rank.get(x.get("confidence", "low"), 2), -x["sizeBytes"], -x["avgEntropy"]))
     return {
         "cryptoConstants": const_hits,
         "whiteboxLutCandidates": wb_candidates[:16],
@@ -705,7 +736,7 @@ def _file_quick_fingerprint(p: Path) -> tuple[int, int, str]:
 class BinaryIndexCache:
     """SQLite persistent binary index cache (<binary>.dhidx.sqlite) for instant repeat queries."""
 
-    SCHEMA_VERSION = 2
+    SCHEMA_VERSION = 3
 
     def __init__(self, binary_path: str | Path, cache_path: str | Path | None = None) -> None:
         self.binary_path = Path(binary_path).resolve()
@@ -725,6 +756,9 @@ class BinaryIndexCache:
                 return None
             if row[0] == self.SCHEMA_VERSION and row[1] == size and row[3] == sha:
                 report = json.loads(row[4])
+                if not report.get("_cacheFull"):
+                    return None
+                report.pop("_cacheFull", None)
                 report["fromCache"] = True
                 report["cachePath"] = str(self.cache_path)
                 return report
@@ -750,9 +784,10 @@ class BinaryIndexCache:
             con.execute("CREATE TABLE symbols (name TEXT, va INTEGER)")
             con.execute("CREATE INDEX idx_sym_name ON symbols(name)")
             con.execute("CREATE INDEX idx_sym_va ON symbols(va)")
+            payload = {**report, "_cacheFull": True}
             con.execute(
                 "INSERT INTO meta VALUES (1, ?, ?, ?, ?, ?)",
-                (self.SCHEMA_VERSION, size, mtime_ns, sha, json.dumps(report, ensure_ascii=False)),
+                (self.SCHEMA_VERSION, size, mtime_ns, sha, json.dumps(payload, ensure_ascii=False)),
             )
             con.executemany("INSERT INTO symbols VALUES (?, ?)", list(img.symbols.items()))
             con.commit()
@@ -772,6 +807,159 @@ class BinaryIndexCache:
                     pass
 
 
+def _parse_eh_frame_hdr_count(img: LoadedImage) -> dict[str, Any] | None:
+    """Parse DWARF `.eh_frame_hdr` header to report the indexed FDE/function count."""
+    sec = next((s for s in img.sections if s.name == ".eh_frame_hdr"), None)
+    if not sec or sec.size < 12:
+        return None
+    raw = img.data[sec.fileoff:sec.fileoff + min(sec.size, 32)]
+    if len(raw) < 12 or raw[0] != 1:
+        return None
+    eh_ptr_enc, fde_cnt_enc = raw[1], raw[2]
+
+    def _enc_size(enc: int) -> int | None:
+        if enc == 0xFF:
+            return 0
+        fmt = enc & 0x0F
+        if fmt in (0x02, 0x0A):
+            return 2
+        if fmt in (0x03, 0x0B):
+            return 4
+        if fmt in (0x04, 0x0C):
+            return 8
+        return None
+
+    s1 = _enc_size(eh_ptr_enc)
+    s2 = _enc_size(fde_cnt_enc)
+    if s1 is None or s2 is None or s2 == 0 or 4 + s1 + s2 > len(raw):
+        return None
+    off = 4 + s1
+    if s2 == 2:
+        cnt = struct.unpack_from("<H", raw, off)[0]
+    elif s2 == 4:
+        cnt = struct.unpack_from("<I", raw, off)[0]
+    else:
+        cnt = struct.unpack_from("<Q", raw, off)[0]
+    if cnt <= 0 or cnt > 5_000_000:
+        return None
+    return {"va": hex(sec.vaddr), "size": sec.size, "fdeCount": int(cnt)}
+
+
+def _read_cstr_ascii(img: LoadedImage, va: int, max_len: int = 160) -> str | None:
+    off = img.va_to_off(va)
+    if off is None:
+        return None
+    raw = img.data[off:min(len(img.data), off + max_len)]
+    if not raw:
+        return None
+    nul = raw.find(b"\x00")
+    if nul <= 0:
+        return None
+    head = raw[:nul]
+    if not all(32 <= b < 127 for b in head):
+        return None
+    return head.decode("ascii", "strict")
+
+
+def _scan_jni_native_tables(img: LoadedImage, limit: int = 64) -> list[dict[str, Any]]:
+    """Detect statically relocated `JNINativeMethod { const char *name, *sig; void *fnPtr; }` triples
+    in `.rela.dyn` / `img.relatives`: three consecutive 8-byte pointer slots at `slot, slot+8, slot+16`
+    where slot+0 -> identifier C-string, slot+8 -> JNI descriptor starting with `(` and containing `)`,
+    and slot+16 -> executable code address.
+    """
+    if not img.relatives:
+        return []
+    exec_ranges = [(s.vaddr, s.vaddr + s.size) for s in img.exec_sections()]
+    if not exec_ranges:
+        exec_ranges = [(g.vaddr, g.vaddr + g.memsz) for g in img.segments if g.executable and g.memsz > 0]
+
+    def _is_exec(va: int) -> bool:
+        return any(lo <= va < hi for lo, hi in exec_ranges)
+
+    hits: list[dict[str, Any]] = []
+    seen_slots: set[int] = set()
+    for slot in sorted(img.relatives.keys()):
+        if slot in seen_slots:
+            continue
+        if (slot + 8) not in img.relatives or (slot + 16) not in img.relatives:
+            continue
+        name_va = img.relatives[slot]
+        sig_va = img.relatives[slot + 8]
+        fn_va = img.relatives[slot + 16]
+        if not _is_exec(fn_va):
+            continue
+        sig_s = _read_cstr_ascii(img, sig_va, 256)
+        if not sig_s or not sig_s.startswith("(") or ")" not in sig_s:
+            continue
+        name_s = _read_cstr_ascii(img, name_va, 128)
+        if not name_s or " " in name_s or len(name_s) < 1:
+            continue
+        seen_slots.update((slot, slot + 8, slot + 16))
+        hits.append({
+            "tableSlotVa": hex(slot),
+            "name": name_s,
+            "signature": sig_s,
+            "fnPtrVa": hex(fn_va),
+            "symbol": img.addr_to_sym.get(fn_va),
+        })
+        if len(hits) >= limit:
+            break
+    return hits
+
+
+_COMPACT_INDIRECT_BRANCH_LIMIT = 24
+_COMPACT_IMPORT_LIMIT = 48
+_FULL_INDIRECT_BRANCH_LIMIT = 512
+_FULL_IMPORT_LIMIT = 2000
+
+
+def _apply_detail_view(report: dict[str, Any], *, detail: bool) -> dict[str, Any]:
+    """Return either the full report (`detail=True`) or a compact MCP-friendly view (`detail=False`)."""
+    out = dict(report)
+    full_br = list(out.get("indirectBranches") or ())
+    total_br = max(int(out.get("indirectBranchesTotal", len(full_br))), len(full_br))
+    full_imp = list(out.get("imports") or ())
+    total_imp = max(int(out.get("importCount", len(full_imp))), len(full_imp))
+
+    if detail:
+        out["indirectBranchesTotal"] = total_br
+        out["indirectBranchesTruncated"] = total_br > len(full_br)
+        out["importCount"] = total_imp
+        out["importsTruncated"] = total_imp > len(full_imp)
+        return out
+
+    x30 = out.get("x30InlineDispatchers") or []
+    if x30:
+        x30_compact: list[dict[str, Any]] = []
+        for d in x30:
+            cs_list = d.get("callSites") or []
+            compact_sites = []
+            for cs in cs_list[:8]:
+                compact_sites.append({
+                    "blVa": cs.get("blVa"),
+                    "tableVa": cs.get("tableVa"),
+                    "startState": cs.get("startState"),
+                    "stateCount": cs.get("stateCount", len(cs.get("states") or {})),
+                    "blockCount": cs.get("blockCount", len(cs.get("blocks") or [])),
+                    **({"viaPltVa": cs["viaPltVa"]} if cs.get("viaPltVa") else {}),
+                })
+            x30_compact.append({
+                **{k: v for k, v in d.items() if k != "callSites"},
+                "callSiteCount": int(d.get("callSiteCount", len(cs_list))),
+                "callSitesTruncated": bool(d.get("callSitesTruncated", len(cs_list) > 8)),
+                "callSites": compact_sites,
+            })
+        out["x30InlineDispatchers"] = x30_compact
+
+    out["indirectBranchesTotal"] = total_br
+    out["indirectBranchesTruncated"] = total_br > _COMPACT_INDIRECT_BRANCH_LIMIT
+    out["indirectBranches"] = full_br[:_COMPACT_INDIRECT_BRANCH_LIMIT]
+    out["importCount"] = total_imp
+    out["importsTruncated"] = total_imp > _COMPACT_IMPORT_LIMIT
+    out["imports"] = full_imp[:_COMPACT_IMPORT_LIMIT]
+    return out
+
+
 def analyze_binary_vmp(
     path: str | Path,
     *,
@@ -781,11 +969,11 @@ def analyze_binary_vmp(
 ) -> dict[str, Any]:
     """Full offline VMP & cryptographic triage report for an ELF or Mach-O ARM64 binary."""
     p = Path(path).resolve()
-    cache = BinaryIndexCache(p) if (use_cache and not detail) else None
+    cache = BinaryIndexCache(p) if use_cache else None
     if cache is not None and cluster_interpreter is None:
         cached = cache.load_if_fresh()
         if cached is not None:
-            return cached
+            return _apply_detail_view(cached, detail=detail)
 
     img = load_binary(p)
     if cluster_interpreter is not None:
@@ -803,28 +991,7 @@ def analyze_binary_vmp(
         }
 
     x30 = detect_x30_dispatchers(img)
-    if not detail and x30:
-        x30_compact: list[dict[str, Any]] = []
-        for d in x30:
-            cs_list = d.get("callSites") or []
-            compact_sites = []
-            for cs in cs_list[:8]:
-                compact_sites.append({
-                    "blVa": cs.get("blVa"),
-                    "tableVa": cs.get("tableVa"),
-                    "startState": cs.get("startState"),
-                    "stateCount": cs.get("stateCount", len(cs.get("states") or {})),
-                    "blockCount": len(cs.get("blocks") or []),
-                    **({"viaPltVa": cs["viaPltVa"]} if cs.get("viaPltVa") else {}),
-                })
-            x30_compact.append({
-                **{k: v for k, v in d.items() if k != "callSites"},
-                "callSiteCount": len(cs_list),
-                "callSitesTruncated": len(cs_list) > 8,
-                "callSites": compact_sites,
-            })
-        x30 = x30_compact
-    ctrl = scan_indirect_and_syscalls(img)
+    ctrl = scan_indirect_and_syscalls(img, max_hits=_FULL_INDIRECT_BRANCH_LIMIT)
     crypto = scan_crypto_and_whitebox(img)
     sym_entries: list[dict[str, Any]] = []
     for sname, sva in sorted(img.symbols.items(), key=lambda kv: (kv[1], kv[0])):
@@ -836,6 +1003,14 @@ def analyze_binary_vmp(
             "va": hex(sva),
             "section": sec.name if sec else None,
         })
+    import_entries = [
+        {"name": iname, "gotVa": hex(iva)}
+        for iva, iname in sorted(img.imports.items(), key=lambda kv: (kv[0], kv[1]))
+    ]
+    eh_info = _parse_eh_frame_hdr_count(img)
+    jni_tables = _scan_jni_native_tables(img)
+    br_sites = ctrl["indirectBranches"]
+    br_total = int(ctrl.get("indirectBranchesTotal", len(br_sites)))
     out: dict[str, Any] = {
         "path": str(p),
         "format": img.fmt,
@@ -856,15 +1031,29 @@ def analyze_binary_vmp(
         "importCount": len(img.imports),
         "relativeCount": len(img.relatives),
         "symbols": sym_entries[:160],
+        "imports": import_entries[:_FULL_IMPORT_LIMIT],
+        "importsTruncated": len(import_entries) > _FULL_IMPORT_LIMIT,
+        **({"ehFrameHdr": eh_info, "ehFrameFunctionCount": eh_info["fdeCount"]} if eh_info else {}),
+        **({"jniNativeTableCandidates": jni_tables} if jni_tables else {}),
         "pacFunctionCount": ctrl.get("pacFunctionCount", 0),
         "x30InlineDispatchers": x30,
-        "indirectBranches": ctrl["indirectBranches"],
+        "indirectBranchesTotal": br_total,
+        "indirectBranchesTruncated": br_total > len(br_sites),
+        "indirectBranches": br_sites,
         "directSyscalls": ctrl["directSyscalls"],
         "armv8CryptoPages": ctrl["armv8CryptoPages"],
         "cryptoConstants": crypto["cryptoConstants"],
         "whiteboxLutCandidates": crypto["whiteboxLutCandidates"],
         "fromCache": False,
     }
+    if img.truncated_tables:
+        out["partialImage"] = True
+        out["truncatedTables"] = list(dict.fromkeys(img.truncated_tables))
+        out["partialImageWarning"] = (
+            f"Binary appears truncated or __TEXT-only (file bytes={len(img.data)}, missing/truncated: "
+            f"{', '.join(out['truncatedTables'][:8])}); re-pull with idh_pull_image(..., full_macho=true) "
+            "for complete symbols, imports, and __DATA_CONST white-box LUT analysis."
+        )
     if img.fmt == "macho":
         cf = index_macho_cfstrings(img, limit=2000)
         out["cfstringCountSampled"] = len(cf)
@@ -875,7 +1064,7 @@ def analyze_binary_vmp(
     if cache is not None:
         cache.save(img, out)
         out["cachePath"] = str(cache.cache_path)
-    return out
+    return _apply_detail_view(out, detail=detail)
 
 
 def _resolve_inspect_va(img: LoadedImage, target: str | int) -> tuple[int, str | None, str | None]:

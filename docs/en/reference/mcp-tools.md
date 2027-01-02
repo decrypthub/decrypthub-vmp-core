@@ -24,7 +24,7 @@ All tool inputs enforce `"additionalProperties": false`. All responses are JSON 
 
 ## 1. `vmp_analyze_binary`
 
-High-speed PC-side ARM64 ELF/Mach-O VMP static analyzer with optional SQLite index cache. Supports ELF `DT_RELA`/TLS relocations and Mach-O `LC_DYLD_EXPORTS_TRIE` & `LC_ENCRYPTION_INFO_64`.
+High-speed PC-side ARM64 ELF/Mach-O VMP static analyzer with optional SQLite index cache (schema v3 storing full arrays up to 2000 `imports` and 512 `indirectBranches`). Supports ELF `DT_RELA`/TLS relocations, Mach-O `LC_DYLD_EXPORTS_TRIE` & `LC_ENCRYPTION_INFO_64`, compact-by-default `detail=false` caps (24 `indirectBranches` with `indirectBranchesTotal`/`indirectBranchesTruncated`, 48 `imports` with `importCount`/`importsTruncated`), `.eh_frame_hdr` function counts (`ehFrameHdr` / `ehFrameFunctionCount`), `.rela.dyn` 3-pointer `JNINativeMethod` table detection (`jniNativeTableCandidates`), and `.rodata` background-entropy/uniformity-calibrated `whiteboxLutCandidates` (`confidence: "high" | "medium" | "low"`, `rodataBackgroundEntropy`, `uniformityScore`).
 
 - **Annotations**: `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`
 
@@ -32,7 +32,7 @@ High-speed PC-side ARM64 ELF/Mach-O VMP static analyzer with optional SQLite ind
 | --- | --- | --- | --- | --- |
 | `path` | `string` | Yes | — | Local path to ELF (`.so`) or Mach-O binary on PC. |
 | `use_cache` | `boolean` | No | `true` | Persist/reuse `<binary>.dhidx.sqlite` index cache. |
-| `detail` | `boolean` | No | `false` | Include full per-block `x30` callsite disassembly (default returns compact summary). |
+| `detail` | `boolean` | No | `false` | Include full per-block `x30` callsite disassembly, full `indirectBranches` (up to 512 vs. 24 compact), and full `imports` (up to 2000 vs. 48 compact). |
 | `cluster_interpreter` | `string \| integer` | No | `null` | Optional interpreter symbol or hex VA to cluster all `bl` callsites. |
 
 ---
@@ -57,7 +57,7 @@ Static ARM64 ELF/Mach-O inspector and annotated disassembler. Automatically norm
 
 ## 3. `vmp_snapshot_for_emu`
 
-Captures live target registers, stack, register-pointed heap windows, and extra ranges from a connected device into a portable `emu_bundle/` directory. Requires an online `LiveBridge.read_mem` (automatically leverages `LiveBridge.read_mem_batch` when wired).
+Captures live target registers, stack, register-pointed heap windows, and extra ranges from a connected device into a portable `emu_bundle/` directory. Requires an online `LiveBridge.read_mem` (automatically leverages `LiveBridge.read_mem_batch` when wired). Responses include a `consistencyNote` reminding callers that live memory is read at snapshot time while `regs` come from the breakpoint hit.
 
 - **Annotations**: `readOnlyHint: false`, `destructiveHint: false`, `openWorldHint: true`
 
@@ -77,7 +77,7 @@ Captures live target registers, stack, register-pointed heap windows, and extra 
 
 ## 4. `vmp_emu_run`
 
-Executes an ARM64 function inside `Arm64EmuWorkbench` (or optional Rust `dh_vmp_native` accelerator) over a local binary, `emu_bundle/` v1 / `.dhbox` v2 snapshot, or persistent `session_id`.
+Executes an ARM64 function inside `Arm64EmuWorkbench` (or optional Rust `dh_vmp_native` accelerator) over a local binary, `emu_bundle/` v1 / `.dhbox` v2 snapshot, or persistent `session_id`. When a `bundle` with captured `regs` is loaded, mapped `sp`/`x29` and callee-saved/SIMD state are preserved (and `x0..x7` are preserved whenever `args` is omitted/empty), `memoryMap.bundleSegmentsApplied` lists `{va, size, overlaysImage}` for every applied bundle segment, and fatal native thread signals (`exitCode >= 128` off sentinel) report `ok: false`, `completed: false`, `stopReason: "signal_crash"`, and `signal`.
 
 - **Annotations**: `readOnlyHint: false`, `destructiveHint: false`, `openWorldHint: false`
 
@@ -130,7 +130,7 @@ Executes an ARM64 function inside `Arm64EmuWorkbench` (or optional Rust `dh_vmp_
 | `vfs_mounts` | `object` | No | `null` | Optional map of guest path -> host directory or static text content mounted in `VirtualFS`. |
 | `objc_mocks` | `object` | No | `null` | Optional map of `"Class.selector"` -> constant mock value for iOS `ObjcRuntime`. |
 | `jni_callbacks` | `object` | No | `null` | Map of `"Class.method"` / `"Class.field"` / `"method"` to constant return values. |
-| `external_stubs` | `object` | No | `null` | Map of external symbol names to stub specs (`{return, returnCstr, returnBytesHex, outMemWrites, builtin}`). |
+| `external_stubs` | `object` | No | `null` | Map of external symbol names to stub specs (`{return, returnCstr, returnBytesHex, outMemWrites, builtin}`; supported `builtin` values: `adler32`, `compress2`, `crc32`, `md5`, `noop`, `rand_bytes`, `sha256`, `uncompress`). |
 | `patch_hex` | `{target, hex}` | No | `null` | Optional byte patch applied before execution (invalidates Unicorn TB cache). |
 | `hook_pcs` | `array<object>` (max 8) | No | `[]` | Exact-PC breakpoints (`{pc, label?, max_hits?, regs?, deref?: [{reg, size?, offset?}]}`). Fires **before** `pc` executes. |
 | Platform selectors | — | No | `null` | `session` (Android) or `bundleId` / `processGeneration` / `pid` (iOS) for `lazy_live_fetch`. |
@@ -190,7 +190,7 @@ Runs differential Unicorn execution on two inputs (`args_a` vs. `args_b`), repor
 
 ## 7. `vmp_analyze_trace`
 
-Million-scale offline trace analyzer supporting eight specialized modes.
+Million-scale offline trace analyzer supporting eight specialized modes. Both `mode="vmp"` and `mode="profile"` detect indirect-branch / `x30`-ret dispatchers as well as commercial conditional-branch compare-tree dispatchers (`cmp`/`subs`/`tst` + `b.<cc>`/`cbz`/`cbnz`/`tbz`/`tbnz`, surfaced in `cmpTreeDispatchers` and `likelyVmpDispatchers` / `primaryDispatcher` with `kind: "cmp-tree"`, `dispatcherKind: "cmp-tree"`, and actionable `recommendations`).
 
 - **Annotations**: `readOnlyHint: false`, `destructiveHint: false`, `openWorldHint: false`
 

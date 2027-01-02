@@ -845,8 +845,8 @@ def _sync_native_session_back_to_workbench(
         f_len = _align_up(max(int(f_sz), _PAGE))
         wb._map_missing_range(f_lo, f_lo + f_len, UC_PROT_ALL)
 
-    # 3b. Custom-mapped regions (e.g., caller `wb.uc.mem_map(...)` buffers)
-    for c_lo, c_sz in getattr(sess, "_dh_custom_regions", ()):
+    # 3b. Custom-mapped and non-image bundle regions (e.g., caller `wb.uc.mem_map(...)` buffers or bundle stack/heap)
+    for c_lo, c_sz in (*getattr(sess, "_dh_custom_regions", ()), *getattr(sess, "_dh_bundle_regions", ())):
         try:
             wb.uc.mem_write(c_lo, sess.mem_read(c_lo, c_sz))
         except Exception:
@@ -925,16 +925,17 @@ def _build_wb_observability_fields(
 def build_native_session_from_workbench(
     wb: Arm64EmuWorkbench,
     target: str | int,
-    call_args: Sequence[int] = (),
+    call_args: Sequence[int] | None = (),
     *,
     stack_window_bytes: int = 0x100000,
     enable_hybrid_callbacks: bool = False,
+    preserve_bundle_regs: bool | None = None,
 ) -> tuple[Any, int, int, int]:
     """Mirror an initialized `Arm64EmuWorkbench` into a Rust `NativeEmuSession`.
 
     Preserves all already-applied ELF/Mach-O relocations, `extra_binaries`, `patch_hex`,
     `.init_array` / `JNI_OnLoad` state, allocated heap/arg buffers, JNI vtables/objects,
-    TLS canary, anonymous mmap regions, and stack.
+    TLS canary, anonymous mmap regions, and stack (including snapshotted bundle registers/SP).
 
     When `enable_hybrid_callbacks=True`, ALSO maps the workbench's stub page (`_STUB_BASE.._NATIVE_LIBC_BASE`)
     and attaches low-frequency Rust runtime boundary callbacks (`set_syscall_handler` + `set_stub_handler`)
@@ -955,7 +956,9 @@ def build_native_session_from_workbench(
         wb._sync_patch_overlay()
 
     entry_va = wb.resolve_symbol(target)
-    sp = _STACK_BASE + _STACK_SIZE - 0x4000
+    sp, x29, x0_x7, spill_args = wb._resolve_call_frame(
+        call_args, preserve_bundle_regs=preserve_bundle_regs
+    )
     rw = int(mod.UC_PROT_READ | mod.UC_PROT_WRITE)
     rx = int(mod.UC_PROT_READ | mod.UC_PROT_EXEC)
     rwx = int(mod.UC_PROT_ALL)
@@ -968,6 +971,29 @@ def build_native_session_from_workbench(
         def _record_mapped(lo: int, hi: int, perm: int) -> None:
             mapped_ranges.append((lo, hi))
             mapped_regions_with_perms.append((lo, hi, perm))
+
+        def _map_missing_from_wb(lo: int, hi: int, perm: int, *, zero_fill: bool = False) -> list[tuple[int, int]]:
+            lo_a = _align_down(lo)
+            hi_a = _align_up(max(hi, lo_a + 1))
+            overlaps = sorted((m_lo, m_hi) for m_lo, m_hi in mapped_ranges if m_hi > lo_a and m_lo < hi_a)
+            added: list[tuple[int, int]] = []
+            cur = lo_a
+            for o_lo, o_hi in overlaps:
+                if o_lo > cur:
+                    sz_s = o_lo - cur
+                    blob_s = (b"\x00" * sz_s) if zero_fill else bytes(wb.uc.mem_read(cur, sz_s))
+                    sess.map_segment(cur, sz_s, perm, blob_s)
+                    _record_mapped(cur, o_lo, perm)
+                    added.append((cur, sz_s))
+                if o_hi > cur:
+                    cur = o_hi
+            if cur < hi_a:
+                sz_s = hi_a - cur
+                blob_s = (b"\x00" * sz_s) if zero_fill else bytes(wb.uc.mem_read(cur, sz_s))
+                sess.map_segment(cur, sz_s, perm, blob_s)
+                _record_mapped(cur, hi_a, perm)
+                added.append((cur, sz_s))
+            return added
 
         # 1. Primary + extra images (read already-relocated bytes directly from wb.uc!)
         raw_img_intervals: list[tuple[int, int, int]] = []
@@ -1020,20 +1046,18 @@ def build_native_session_from_workbench(
             sess.map_segment(lo, hi - lo, perm, bytes(arr))
             _record_mapped(lo, hi, perm)
 
-        # 2. Bundle segments / cached lazy pages (if present and non-overlapping)
+        # 2. Bundle segments / cached lazy pages (maps any non-overlapping sub-intervals cleanly;
+        #    image-overlaying bytes were already copied via `wb.uc.mem_read` in step 1!)
+        bundle_regions: list[tuple[int, int]] = []
         if wb.bundle is not None:
             for seg in wb.bundle.segments:
                 lo = _align_down(seg.va)
                 hi = _align_up(seg.va + max(seg.size, 1))
-                if not _ranges_overlap(lo, hi, mapped_ranges):
-                    sess.map_segment(lo, hi - lo, rwx, bytes(wb.uc.mem_read(lo, hi - lo)))
-                    _record_mapped(lo, hi, rwx)
+                bundle_regions.extend(_map_missing_from_wb(lo, hi, rwx))
             for page_va, _blob in wb.bundle.list_lazy_pages():
                 lo = _align_down(page_va)
-                hi = lo + _PAGE
-                if not _ranges_overlap(lo, hi, mapped_ranges):
-                    sess.map_segment(lo, _PAGE, rwx, bytes(wb.uc.mem_read(lo, _PAGE)))
-                    _record_mapped(lo, hi, rwx)
+                bundle_regions.extend(_map_missing_from_wb(lo, lo + _PAGE, rwx))
+        sess._dh_bundle_regions = bundle_regions
 
         # 3. Active heap region (map full `_heap_mapped_end` when hybrid callbacks enabled so
         #    `wb.malloc` inside Python stubs never touches an unmapped tail page in Rust!)
@@ -1091,12 +1115,13 @@ def build_native_session_from_workbench(
         sess.map_segment(_TLS_BASE, _PAGE * 4, rw, tls_blob)
         _record_mapped(_TLS_BASE, _TLS_BASE + _PAGE * 4, rw)
 
-        # 7. Generous stack window in Layer 0
-        st_lo = max(_STACK_BASE, _align_down(sp - max(0x10000, int(stack_window_bytes))))
+        # 7. Generous synthetic stack window in Layer 0 (safely handles non-default bundle SPs too!)
+        synth_sp = _STACK_BASE + _STACK_SIZE - 0x4000
+        st_lo = max(_STACK_BASE, _align_down(synth_sp - max(0x10000, int(stack_window_bytes))))
+        if _STACK_BASE <= sp <= _STACK_BASE + _STACK_SIZE:
+            st_lo = min(st_lo, max(_STACK_BASE, _align_down(sp - 0x10000)))
         st_hi = _STACK_BASE + _STACK_SIZE
-        st_blob = bytes(wb.uc.mem_read(st_lo, st_hi - st_lo))
-        sess.map_segment(st_lo, st_hi - st_lo, rw, st_blob)
-        _record_mapped(st_lo, st_hi, rw)
+        _map_missing_from_wb(st_lo, st_hi, rw)
 
         # 8. Stub page (when hybrid callbacks enabled) + pure-ARM64 native mini-libc + sentinel page
         # Note address layout inside `_STUB_BASE.._STUB_BASE+_STUB_SIZE`:
@@ -1159,29 +1184,52 @@ def build_native_session_from_workbench(
             stub_hook_hi = max(_STUB_BASE, min(_NATIVE_LIBC_BASE - 4, int(wb._stub_cursor) - 4))
             sess.set_stub_handler(_STUB_BASE, stub_hook_hi, _on_native_stub)
 
-        # 10. Registers & AAPCS64 call frame
+        # 10. Registers & AAPCS64 call frame (copy ALL restored x0..x30, sp, x29, nzcv, tpidr, q0..q31)
         from unicorn import arm64_const as A
 
+        for ri in range(8, 29):
+            reg_id = getattr(A, f"UC_ARM64_REG_X{ri}")
+            sess.reg_write(f"X{ri}", int(wb.uc.reg_read(reg_id)) & 0xFFFF_FFFF_FFFF_FFFF)
         sess.reg_write("SP", sp)
-        sess.reg_write("X29", sp)
+        sess.reg_write("X29", x29)
         sess.reg_write("X30", _SENTINEL)
+        try:
+            sess.reg_write("NZCV", int(wb.uc.reg_read(A.UC_ARM64_REG_NZCV)) & 0xFFFF_FFFF)
+        except Exception:
+            pass
         sess.reg_write("TPIDR_EL0", int(wb.uc.reg_read(A.UC_ARM64_REG_TPIDR_EL0)))
         if hasattr(A, "UC_ARM64_REG_TPIDRRO_EL0"):
             try:
                 sess.reg_write("TPIDRRO_EL0", int(wb.uc.reg_read(A.UC_ARM64_REG_TPIDRRO_EL0)))
             except Exception:
                 pass
-        for fi in range(8):
-            d_id = getattr(A, f"UC_ARM64_REG_D{fi}", None)
-            if d_id is not None:
+        for qi in range(32):
+            q_id = getattr(A, f"UC_ARM64_REG_Q{qi}", None)
+            if q_id is not None:
                 try:
-                    sess.reg_write(int(d_id), int(wb.uc.reg_read(d_id)) & 0xFFFF_FFFF_FFFF_FFFF)
+                    q_val = int(wb.uc.reg_read(q_id)) & ((1 << 128) - 1)
+                    if q_val != 0 or qi < 8:
+                        sess.reg_write(f"Q{qi}", q_val)
+                    continue
                 except Exception:
                     pass
+            if qi < 8:
+                d_id = getattr(A, f"UC_ARM64_REG_D{qi}", None)
+                if d_id is not None:
+                    try:
+                        sess.reg_write(int(d_id), int(wb.uc.reg_read(d_id)) & 0xFFFF_FFFF_FFFF_FFFF)
+                    except Exception:
+                        pass
         for i in range(8):
-            sess.reg_write(f"X{i}", int(call_args[i]) if i < len(call_args) else 0)
-        for i in range(8, len(call_args)):
-            sess.mem_write(sp + (i - 8) * 8, struct.pack("<Q", int(call_args[i]) & 0xFFFFFFFFFFFFFFFF))
+            sess.reg_write(f"X{i}", x0_x7[i])
+        for idx_s, val_s in enumerate(spill_args):
+            sess.mem_write(sp + idx_s * 8, struct.pack("<Q", val_s))
+        sess._dh_call_frame = {
+            "sp": sp,
+            "x29": x29,
+            "x0_x7": list(x0_x7),
+            "spill_args": list(spill_args),
+        }
 
         if wb._page_fetcher is not None:
             sess.set_page_fetcher(wb._page_fetcher, budget=wb._max_lazy_pages)
@@ -1222,13 +1270,26 @@ def _scan_native_session_crypto_schedules(
         except Exception:
             pass
     stack_top = _STACK_BASE + _STACK_SIZE
-    stack_lo = max(_STACK_BASE, _align_down(sp - 0x20000))
-    if stack_top > stack_lo:
-        try:
-            stack_bytes = sess.mem_read(stack_lo, min(stack_top - stack_lo, 0x40000))
-            _collect(stack_bytes, stack_lo, "native-live-stack-scan", unaligned=True)
-        except Exception:
-            pass
+    if _STACK_BASE <= sp <= stack_top:
+        stack_lo = max(_STACK_BASE, _align_down(sp - 0x20000))
+        if stack_top > stack_lo:
+            try:
+                stack_bytes = sess.mem_read(stack_lo, min(stack_top - stack_lo, 0x40000))
+                _collect(stack_bytes, stack_lo, "native-live-stack-scan", unaligned=True)
+            except Exception:
+                pass
+    else:
+        sp_reg = wb._find_mapped_region(sp)
+        if sp_reg is not None:
+            r_lo, r_sz = sp_reg
+            scan_lo = max(r_lo, _align_down(sp - 0x20000))
+            scan_hi = min(r_lo + r_sz, _align_up(sp + 0x20000))
+            if scan_hi > scan_lo:
+                try:
+                    stack_bytes = sess.mem_read(scan_lo, min(scan_hi - scan_lo, 0x40000))
+                    _collect(stack_bytes, scan_lo, "native-live-bundle-stack-scan", unaligned=True)
+                except Exception:
+                    pass
     return found
 
 
@@ -1249,13 +1310,14 @@ def _workbench_imports_pthreads(wb: Arm64EmuWorkbench) -> bool:
 def run_native_threaded_from_workbench(
     wb: Arm64EmuWorkbench,
     target: str | int,
-    call_args: Sequence[int] = (),
+    call_args: Sequence[int] | None = (),
     *,
     max_insns: int = 25_000_000,
     quantum_insns: int = 20_000,
     outbufs: Sequence[tuple[int, int, int]] = (),
     scan_aes_schedules: bool = True,
     enable_hybrid_callbacks: bool = True,
+    preserve_bundle_regs: bool | None = None,
 ) -> tuple[bool, dict[str, Any] | None, str | None]:
     """Run multi-threaded ARM64 code inside Rust `CooperativeScheduler` with full hybrid
     `BoundaryManager` callbacks (`pthread_create`/`pthread_join`/`pthread_mutex_*`/`pthread_cond_*`,
@@ -1273,25 +1335,39 @@ def run_native_threaded_from_workbench(
         pm.reset_run_state()
     try:
         from unicorn import arm64_const as A
+        from .self_heal import build_actionable_error
 
         sess, entry_va, sentinel, sp = build_native_session_from_workbench(
             wb,
             target,
             call_args,
             enable_hybrid_callbacks=enable_hybrid_callbacks,
+            preserve_bundle_regs=preserve_bundle_regs,
         )
+        frame = getattr(sess, "_dh_call_frame", None)
+        if isinstance(frame, dict):
+            eff_args = list(frame.get("x0_x7") or ()) + list(frame.get("spill_args") or ())
+            eff_x29 = int(frame.get("x29", sp))
+        else:
+            _sp_f, eff_x29, x0_x7_f, spill_f = wb._resolve_call_frame(
+                call_args, preserve_bundle_regs=preserve_bundle_regs
+            )
+            eff_args = list(x0_x7_f) + list(spill_f)
+        t_stack_base, t_stack_size = wb._find_mapped_region(sp) or (_STACK_BASE, _STACK_SIZE)
         main_tpidr = int(wb.uc.reg_read(A.UC_ARM64_REG_TPIDR_EL0))
         if pm is not None:
             pm.bind_native_session(sess, exit_sentinel=sentinel)
 
+        main_tid_eff = pm.main_tid if pm is not None else 12345
         rep = sess.run_threaded(
             [
                 {
                     "entry": entry_va,
-                    "args": [int(a) & 0xFFFF_FFFF_FFFF_FFFF for a in call_args],
+                    "args": [int(a) & 0xFFFF_FFFF_FFFF_FFFF for a in eff_args],
                     "sp": sp,
-                    "stackBase": _STACK_BASE,
-                    "stackSize": _STACK_SIZE,
+                    "x29": eff_x29,
+                    "stackBase": t_stack_base,
+                    "stackSize": t_stack_size,
                     "tpidrEl0": main_tpidr,
                     "exitSentinel": sentinel,
                 }
@@ -1300,16 +1376,55 @@ def run_native_threaded_from_workbench(
             max_total_insns=int(max_insns),
             exit_sentinel=sentinel,
             stop_when_main_exits=True,
-            main_tid=pm.main_tid if pm is not None else 12345,
+            main_tid=main_tid_eff,
             use_boundary=enable_hybrid_callbacks,
         )
         if not rep.get("ok") and not rep.get("completed") and rep.get("error"):
             return False, None, str(rep.get("error"))
 
+        threads_list = list(rep.get("threads") or [])
+        main_thread = next(
+            (t for t in threads_list if isinstance(t, dict) and t.get("tid") == main_tid_eff),
+            threads_list[0] if (threads_list and isinstance(threads_list[0], dict)) else None,
+        )
+        main_exit_code = (
+            int(main_thread["exitCode"])
+            if (main_thread is not None and main_thread.get("exitCode") is not None)
+            else None
+        )
         final_pc = int(rep.get("finalPc", 0))
         return_x0 = int(rep.get("mainReturnX0", rep.get("returnX0", 0)))
         completed = bool(rep.get("completed", False))
         deadlocked = bool(rep.get("deadlocked", False))
+        raw_stop_reason = str(rep.get("stopReason") or "")
+        raw_stop_low = raw_stop_reason.strip().lower()
+        is_clean_stop = raw_stop_low in {"", "completed", "returned"}
+
+        crash_signal: int | None = None
+        crash_error: str | None = None
+        if deadlocked:
+            completed = False
+            stop_reason = "pthread_deadlock"
+        elif final_pc != sentinel and main_exit_code is not None and 128 <= main_exit_code < 255:
+            crash_signal = main_exit_code - 128
+            completed = False
+            stop_reason = "signal_crash"
+            crash_error = (
+                f"Native emulator thread exited with fatal signal {crash_signal} "
+                f"(exitCode={main_exit_code}) at {hex(final_pc)}"
+            )
+            if raw_stop_reason and not is_clean_stop:
+                crash_error = f"{crash_error}: {raw_stop_reason}"
+        elif final_pc != sentinel and not is_clean_stop and raw_stop_low != "max_insns_reached":
+            completed = False
+            stop_reason = "signal_crash" if ("sig" in raw_stop_low or "intr" in raw_stop_low) else "uc_error"
+            crash_error = (
+                f"Native emulator thread stopped abnormally ({raw_stop_reason}) at {hex(final_pc)}"
+                + (f" (exitCode={main_exit_code})" if main_exit_code is not None else "")
+            )
+        else:
+            stop_reason = "returned" if completed else (raw_stop_reason or "max_insns_reached")
+
         out_records = _sync_native_session_back_to_workbench(
             sess, wb, outbufs, final_pc=final_pc, return_x0=return_x0
         )
@@ -1323,11 +1438,9 @@ def run_native_threaded_from_workbench(
             "returnX0": return_x0,
             "completed": completed,
             "endPc": hex(final_pc),
-            "stopReason": (
-                "returned"
-                if completed
-                else ("pthread_deadlock" if deadlocked else str(rep.get("stopReason") or "max_insns_reached"))
-            ),
+            "stopReason": stop_reason,
+            **({"signal": crash_signal} if crash_signal is not None else {}),
+            **({"error": crash_error} if crash_error is not None else {}),
             "traceMode": "none",
             "nativeAccelerated": True,
             "nativeFallback": False,
@@ -1342,7 +1455,7 @@ def run_native_threaded_from_workbench(
                 "syscallsHandled": int(rep.get("syscallsHandled", 0)),
                 "signalsDelivered": int(rep.get("signalsDelivered", 0)),
                 "deadlocked": deadlocked,
-                "threads": list(rep.get("threads") or []),
+                "threads": threads_list,
             },
             "threadEvents": list(pm.events) if pm is not None else [],
             "elapsedMs": float(rep.get("elapsedMs", 0.0)),
@@ -1354,6 +1467,15 @@ def run_native_threaded_from_workbench(
             "aesSchedules": aes_scheds,
             "traceRows": [],
         }
+        if crash_error is not None:
+            pdir_opt = wb.patch_overlay.patch_dir if wb.patch_overlay else None
+            cat = "unmapped_memory" if ("SIGSEGV" in crash_error.upper() or "UNMAPPED" in crash_error.upper()) else "emulation_error"
+            res["actionableError"] = build_actionable_error(
+                cat,
+                crash_error,
+                patch_dir=pdir_opt,
+                extra={"crashPc": hex(final_pc), "exitCode": main_exit_code, "signal": crash_signal},
+            )
         if out_records:
             res["outbufs"] = out_records
         return True, res, None
@@ -1374,7 +1496,7 @@ def run_native_threaded_from_workbench(
 def run_native_l0_from_workbench(
     wb: Arm64EmuWorkbench,
     target: str | int,
-    call_args: Sequence[int] = (),
+    call_args: Sequence[int] | None = (),
     *,
     max_insns: int = 25_000_000,
     timeout_us: int = 0,
@@ -1383,6 +1505,7 @@ def run_native_l0_from_workbench(
     enable_hybrid_callbacks: bool = True,
     enable_threading: bool | None = None,
     thread_quantum_insns: int = 20_000,
+    preserve_bundle_regs: bool | None = None,
 ) -> tuple[bool, dict[str, Any] | None, str | None]:
     """Run L0 bare-metal ARM64 execution in Rust `NativeEmuSession` with optional zero-fallback
     hybrid syscall + stub callbacks. Automatically upgrades to Rust `CooperativeScheduler` when
@@ -1406,6 +1529,7 @@ def run_native_l0_from_workbench(
             outbufs=outbufs,
             scan_aes_schedules=scan_aes_schedules,
             enable_hybrid_callbacks=enable_hybrid_callbacks,
+            preserve_bundle_regs=preserve_bundle_regs,
         )
 
     mod = load_native_module()
@@ -1421,9 +1545,10 @@ def run_native_l0_from_workbench(
             target,
             call_args,
             enable_hybrid_callbacks=enable_hybrid_callbacks,
+            preserve_bundle_regs=preserve_bundle_regs,
         )
         r0 = sess.run_l0(entry_va, sentinel, max_insns=int(max_insns), timeout_us=int(timeout_us))
-        if not r0.get("ok"):
+        if not r0.get("ok") or r0.get("error"):
             return False, None, str(r0.get("error") or "native L0 returned ok=False")
 
         final_pc = int(r0.get("finalPc", 0))
@@ -1476,7 +1601,7 @@ def run_native_l0_from_workbench(
 def run_native_heatmap_from_workbench(
     wb: Arm64EmuWorkbench,
     target: str | int,
-    call_args: Sequence[int] = (),
+    call_args: Sequence[int] | None = (),
     *,
     max_insns: int = 25_000_000,
     timeout_us: int = 0,
@@ -1486,6 +1611,7 @@ def run_native_heatmap_from_workbench(
     scan_aes_schedules: bool = True,
     watch_ranges: list[dict[str, Any]] | None = None,
     enable_hybrid_callbacks: bool = True,
+    preserve_bundle_regs: bool | None = None,
 ) -> tuple[bool, dict[str, Any] | None, str | None]:
     """Run L1 Rust native heatmap + Jaccard phase segmentation in `NativeEmuSession` with
     zero-fallback hybrid syscall + stub callbacks.
@@ -1506,6 +1632,7 @@ def run_native_heatmap_from_workbench(
             target,
             call_args,
             enable_hybrid_callbacks=enable_hybrid_callbacks,
+            preserve_bundle_regs=preserve_bundle_regs,
         )
         bucket_blocks = max(64, int(phase_bucket_insns) // 8)
         r1 = mod.run_heatmap(
@@ -1518,7 +1645,7 @@ def run_native_heatmap_from_workbench(
             jaccard_threshold=float(jaccard_threshold),
             watch_ranges=watch_ranges,
         )
-        if not r1.get("ok"):
+        if not r1.get("ok") or r1.get("error"):
             return False, None, str(r1.get("error") or "native L1 heatmap returned ok=False")
 
         final_pc = int(r1.get("finalPc", 0))

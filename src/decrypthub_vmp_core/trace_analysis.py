@@ -78,6 +78,7 @@ from .tracedb import (
 )
 from .vm_devirt import (
     build_virtual_disasm_and_pseudo_c,
+    detect_cmp_tree_dispatchers,
     reconstruct_virtual_cfg_and_format,
 )
 from .vm_handler_lifter import (
@@ -421,7 +422,80 @@ def analyze_vmp_rows(rows: list[dict[str, Any]], *, max_preview: int = 64) -> di
         {k: v for k, v in d.items() if k != "_seqs"}
         for d in all_indirect if d["likelyVmpDispatcher"]
     ][:8]
-    full_vm_stream = fold_vm_stream(rows, {d["pc"] for d in likely_dispatchers}, max_steps=256, already_normalized=True) if likely_dispatchers else []
+
+    lut_ranges = [
+        (_parse_int_addr(c["base"]), _parse_int_addr(c["end"]))
+        for c in lut_candidates
+    ]
+    cmp_tree_raw = detect_cmp_tree_dispatchers(rows, lut_ranges=lut_ranges) if full_rows >= 24 else []
+    cmp_tree_public = [
+        {k: v for k, v in d.items() if not k.startswith("_")}
+        for d in cmp_tree_raw
+    ]
+    seen_likely_pcs = {d["pc"] for d in likely_dispatchers}
+    for ct in cmp_tree_public:
+        if ct["pc"] not in seen_likely_pcs and len(likely_dispatchers) < 8:
+            likely_dispatchers.append(ct)
+            seen_likely_pcs.add(ct["pc"])
+
+    if folded is None and cmp_tree_raw:
+        ct0 = cmp_tree_raw[0]
+        ct_seqs = ct0["_seqs"]
+        ct_spans = [
+            ct_seqs[idx + 1][0] - seq
+            for idx, (seq, _t) in enumerate(ct_seqs)
+            if idx + 1 < len(ct_seqs) and (ct_seqs[idx + 1][0] - seq) > 0
+        ]
+        folded = {
+            "dispatcherPc": ct0["pc"],
+            "dispatcherInsn": ct0["insn"],
+            "dispatcherKind": "cmp-tree",
+            "totalDispatches": ct0["hits"],
+            "uniqueHandlers": ct0["uniqueTargets"],
+            "avgArmInsnsPerHandler": round(sum(ct_spans) / len(ct_spans), 1) if ct_spans else None,
+            "sequenceTruncated": len(ct_seqs) > seq_cap,
+            "sequencePreview": [
+                {
+                    "dispatchIndex": idx,
+                    "dispatchSeq": seq,
+                    "handlerPc": target,
+                    "insnsInHandler": (ct_seqs[idx + 1][0] - seq) if idx + 1 < len(ct_seqs) else None,
+                }
+                for idx, (seq, target) in enumerate(ct_seqs[:seq_cap])
+            ],
+        }
+
+    indirect_likely_pcs = {d["pc"] for d in likely_dispatchers if d.get("kind") != "cmp-tree"}
+    if indirect_likely_pcs:
+        full_vm_stream = fold_vm_stream(rows, indirect_likely_pcs, max_steps=256, already_normalized=True)
+    elif cmp_tree_raw:
+        ct0 = cmp_tree_raw[0]
+        ct_seqs = ct0["_seqs"]
+        full_vm_stream = []
+        for idx, (seq_v, h_pc) in enumerate(ct_seqs):
+            span_i = (ct_seqs[idx + 1][0] - seq_v) if (idx + 1 < len(ct_seqs) and ct_seqs[idx + 1][0] > seq_v) else 1
+            if (
+                full_vm_stream
+                and full_vm_stream[-1]["dispatchPc"] == ct0["pc"]
+                and full_vm_stream[-1]["handlerPc"] == h_pc
+            ):
+                full_vm_stream[-1]["repeatCount"] += 1
+                full_vm_stream[-1]["insnCount"] += span_i
+            else:
+                full_vm_stream.append({
+                    "step": len(full_vm_stream),
+                    "dispatchPc": ct0["pc"],
+                    "handlerPc": h_pc,
+                    "startSeq": seq_v,
+                    "insnCount": span_i,
+                    "memReads": 0,
+                    "memWrites": 0,
+                    "repeatCount": 1,
+                })
+                if len(full_vm_stream) >= 256:
+                    break
+    else:
+        full_vm_stream = []
     vm_stream = full_vm_stream[:prev_cap]
 
     trace_kind = (
@@ -439,6 +513,7 @@ def analyze_vmp_rows(rows: list[dict[str, Any]], *, max_preview: int = 64) -> di
         "totalCryptoOps": total_crypto,
         "cryptoOpRatio": round(total_crypto / len(rows), 3) if rows else 0.0,
         "indirectBranches": [{k: v for k, v in d.items() if k != "_seqs"} for d in all_indirect[:16]],
+        "cmpTreeDispatchers": cmp_tree_public,
         "likelyVmpDispatchers": likely_dispatchers,
         "foldedHandlers": folded,
         "vmStreamTotalSteps": len(full_vm_stream),
@@ -559,6 +634,10 @@ def profile_vm_architecture(
     # For full traces, capture executed instruction mnemonics per handler
     dyn_handler_mnems: dict[str, list[str]] = {}
     dyn_handler_disasm: dict[str, list[str]] = {}
+    # Bounded full-row buffer + page read/write tracker for compare-tree dispatcher detection
+    full_row_buf: list[dict[str, Any]] = []
+    full_row_buf_cap = 200_000
+    prof_pages: dict[int, list[int]] = {}  # page_base -> [reads, writes, min_addr, max_addr]
 
     total_rows = 0
     edge_rows = 0
@@ -649,6 +728,25 @@ def profile_vm_architecture(
             continue
 
         full_rows += 1
+        if len(full_row_buf) < full_row_buf_cap:
+            full_row_buf.append(r)
+            for acc in r.get("mem") or ():
+                a_i = _parse_int_addr(acc["addr"])
+                sz_i = max(1, int(acc.get("size", 1) or 1))
+                pb = a_i & ~0xFFF
+                pp = prof_pages.get(pb)
+                if pp is None:
+                    pp = [0, 0, a_i, a_i + sz_i - 1]
+                    prof_pages[pb] = pp
+                else:
+                    if a_i < pp[2]:
+                        pp[2] = a_i
+                    if a_i + sz_i - 1 > pp[3]:
+                        pp[3] = a_i + sz_i - 1
+                if acc.get("op") in {"r", "rw"}:
+                    pp[0] += 1
+                if acc.get("op") in {"w", "rw"}:
+                    pp[1] += 1
         parts = text_s.split()
         mnem = parts[0].lower() if parts else ""
         is_x30_ret = bool(_RET_OP_RE.match(mnem) and any(_is_lr_compute_insn(t) for t in recent_texts[-3:]))
@@ -738,6 +836,22 @@ def profile_vm_architecture(
 
     primary = next((d for d in ranked if d["likelyVmpDispatcher"]), ranked[0] if ranked else None)
 
+    # Detect compare-tree (`cmp`/`subs`/`tst` + conditional branch) VMP dispatchers alongside indirect dispatchers
+    prof_lut_ranges: list[tuple[int, int]] = [
+        (pp[2], pp[3] + 1)
+        for pp in prof_pages.values()
+        if pp[0] >= 16 and (pp[1] == 0 or pp[0] >= pp[1] * 4)
+    ]
+    cmp_tree_raw = (
+        detect_cmp_tree_dispatchers(full_row_buf, lut_ranges=prof_lut_ranges, max_events=event_cap)
+        if len(full_row_buf) >= 24
+        else []
+    )
+    cmp_tree_public = [
+        {k: v for k, v in d.items() if not k.startswith("_")}
+        for d in cmp_tree_raw
+    ]
+
     # Threaded-code multi-dispatcher unification: merge dispatchers that either (a) jump into an
     # overlapping handler pool (Jaccard >= 0.25 or >= 2 shared targets), or (b) sit inside the tail
     # of a handler targeted by another dispatcher in the group (direct-threaded cycle A -> B -> C).
@@ -795,6 +909,16 @@ def profile_vm_architecture(
             primary_events_with_seq = merged_raw_events[:event_cap]
         else:
             primary_events_with_seq = disp_events_by_pc.get(primary["pc"]) or []
+    elif cmp_tree_raw:
+        ct0 = cmp_tree_raw[0]
+        primary = ct0
+        primary_events_with_seq = list(ct0.get("_events") or ())[:event_cap]
+        for h_pc, mn_list in (ct0.get("_dyn_mnems") or {}).items():
+            if h_pc not in dyn_handler_mnems:
+                dyn_handler_mnems[h_pc] = mn_list
+        for h_pc, ds_list in (ct0.get("_dyn_disasm") or {}).items():
+            if h_pc not in dyn_handler_disasm:
+                dyn_handler_disasm[h_pc] = ds_list
     else:
         primary_events_with_seq = []
 
@@ -1113,17 +1237,33 @@ def profile_vm_architecture(
 
     recs: list[str] = []
     if primary is not None:
-        recs.append(
-            f"Primary VMP dispatcher at {primary['pc']} ({primary['hits']} dispatches across {primary['uniqueTargets']} unique handlers"
-            + (f", avg {avg_insns_overall} ARM64 insns/handler" if avg_insns_overall is not None else "")
-            + ")."
-        )
+        is_cmp_tree = primary.get("kind") == "cmp-tree"
+        if is_cmp_tree:
+            op_note = f", opcodeReg={primary.get('opcodeReg')}" if primary.get("opcodeReg") else ""
+            fetch_note = f", fetch=`{primary.get('fetchInsn')}`" if primary.get("fetchInsn") else ""
+            recs.append(
+                f"Primary compare-tree VMP dispatcher (dispatcherKind='cmp-tree') at {primary['pc']} "
+                f"({primary['hits']} dispatches across {primary['uniqueTargets']} unique handlers via "
+                f"{primary.get('cmpTreeNodeCount', 0)} conditional-branch nodes{op_note}{fetch_note}"
+                + (f", avg {avg_insns_overall} ARM64 insns/handler" if avg_insns_overall is not None else "")
+                + ")."
+            )
+            recs.append(
+                f"Conditional-branch compare-tree dispatchers do not use `br xN`; inspect `{primary['pc']}` via `vmp_disasm` "
+                f"and attach `hook_pcs` (or QBDI `onlyAtPcs=['{primary['pc']}']` with `recordRegs=true`) to capture opcode/VPC values."
+            )
+        else:
+            recs.append(
+                f"Primary VMP dispatcher at {primary['pc']} ({primary['hits']} dispatches across {primary['uniqueTargets']} unique handlers"
+                + (f", avg {avg_insns_overall} ARM64 insns/handler" if avg_insns_overall is not None else "")
+                + ")."
+            )
         if vpc_candidates:
             top_v = vpc_candidates[0]
             recs.append(
                 f"Top VPC candidate: {top_v['reg']} (score={top_v['score']}, stride={top_v['dominantStride']}, range {top_v['minVal']}..{top_v['maxVal']})."
             )
-        elif not reg_samples:
+        elif not reg_samples and not is_cmp_tree:
             recs.append(
                 f"Re-run with trace_mode='dispatcher' and dispatcher_pcs=['{primary['pc']}'] (or QBDI onlyAtPcs+recordRegs) to capture GPRs at dispatch for automated VPC/VM-context identification."
             )
@@ -1142,36 +1282,66 @@ def profile_vm_architecture(
         if not binary_path and trace_kind in {"edge", "dispatcher", "compact"}:
             recs.append("Pass binary='/path/to/lib.so' to disassemble every active handler into the semantic ISA table.")
     else:
-        recs.append("No multi-target indirect dispatcher detected; inspect control-flow hotspots or broaden trace window.")
+        recs.append("No multi-target indirect or compare-tree dispatcher detected; inspect control-flow hotspots or broaden trace window.")
+
+    prof_likely: list[dict[str, Any]] = [
+        {
+            "pc": d["pc"],
+            "insn": d["insn"],
+            "kind": d["kind"],
+            "dispatcherKind": d["kind"],
+            "hits": d["hits"],
+            "uniqueTargets": d["uniqueTargets"],
+        }
+        for d in ranked
+        if d["likelyVmpDispatcher"]
+    ][:8]
+    seen_prof_pcs = {d["pc"] for d in prof_likely}
+    for ct in cmp_tree_public:
+        if ct["pc"] not in seen_prof_pcs and len(prof_likely) < 8:
+            prof_likely.append({
+                "pc": ct["pc"],
+                "insn": ct["insn"],
+                "kind": "cmp-tree",
+                "dispatcherKind": "cmp-tree",
+                "hits": ct["hits"],
+                "uniqueTargets": ct["uniqueTargets"],
+                "cmpTreeNodeCount": ct["cmpTreeNodeCount"],
+                "fetchInsn": ct["fetchInsn"],
+                "opcodeReg": ct["opcodeReg"],
+            })
+            seen_prof_pcs.add(ct["pc"])
 
     return {
         "traceKind": trace_kind,
         "totalRows": total_rows,
+        "dispatcherKind": primary["kind"] if primary is not None else None,
         "primaryDispatcher": (
             {
                 "pc": primary["pc"],
                 "insn": primary["insn"],
                 "kind": primary["kind"],
+                "dispatcherKind": primary["kind"],
                 "hits": primary["hits"],
                 "uniqueHandlers": primary["uniqueTargets"],
                 "avgArmInsnsPerHandler": avg_insns_overall,
                 "regSnapshotsAnalyzed": len(reg_samples),
                 **({"threadedDispatcherPcs": threaded_dispatcher_pcs} if threaded_dispatcher_pcs else {}),
+                **(
+                    {
+                        "cmpTreeNodeCount": primary.get("cmpTreeNodeCount"),
+                        "fetchInsn": primary.get("fetchInsn"),
+                        "opcodeReg": primary.get("opcodeReg"),
+                    }
+                    if primary.get("kind") == "cmp-tree"
+                    else {}
+                ),
             }
             if primary is not None
             else None
         ),
-        "likelyVmpDispatchers": [
-            {
-                "pc": d["pc"],
-                "insn": d["insn"],
-                "kind": d["kind"],
-                "hits": d["hits"],
-                "uniqueTargets": d["uniqueTargets"],
-            }
-            for d in ranked
-            if d["likelyVmpDispatcher"]
-        ][:8],
+        "cmpTreeDispatchers": cmp_tree_public,
+        "likelyVmpDispatchers": prof_likely,
         "vpcCandidates": vpc_candidates[:6],
         "vmContextBaseCandidates": vm_ctx_candidates[:10],
         "vmScratchRegisters": vm_scratch_regs[:10],

@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.8.1] — 2027-01-02
+
+### Added
+- **`cmp`-tree VMP dispatcher detection (`vm_devirt.py`, `trace_analysis.py`)**: Added `detect_cmp_tree_dispatchers()` (`cmpTreeDispatchers`, `kind: "cmp-tree"`) with automatic `primaryDispatcher` promotion producing `virtualCfg`, `handlerIsaTable`, and `virtualPseudoC` for compare-and-branch VM dispatch loops alongside indirect `br xN` and `x30`-ret dispatchers.
+- **Bundle memory overlay & snapshot consistency visibility (`emu_stubs.py`, `emu_workbench.py`, `mcp_tools.py`)**: Added `memoryMap.bundleSegmentsApplied` (reporting exact VA, size, and `overlaysImage` per bundle segment) and `consistencyNote` on `vmp_snapshot_for_emu`.
+- **Compact `vmp_analyze_binary` default view (`binary_vmp.py`, `mcp_tools.py`)**: Default `detail=false` bounds `indirectBranches` (24) and `imports` (48) to keep MCP payloads compact (~12 KiB), while `detail=true` returns full cached arrays (up to 2,000 imports / 512 indirect branches).
+
+### Fixed
+- **Truncated / `__TEXT`-only Mach-O crash (`binary_loader.py`, `binary_vmp.py`)**: Guarded `LC_SYMTAB`, `LC_SEGMENT_64`, section headers, and `__LINKEDIT` tables against out-of-bounds `struct.unpack_from` when analyzing partial/memory-dumped Mach-O binaries, emitting `partialImage: true`, `truncatedTables`, and an actionable `partialImageWarning` instead of crashing with `struct.error`.
+- **Live bundle call-frame preservation (`emu_workbench.py`, `native_bridge.py`, `emu_stubs.py`)**: `vmp_emu_run(bundle=...)` now preserves snapshotted `x0..x7`, `sp`, and `x29` when mapped in an RW bundle stack segment instead of resetting them in `_setup_call_frame` / `run_native_threaded_from_workbench`, and verified AAPCS64 callee-saved safety across builtins.
+- **Honest crash reporting for Rust `dh-vmp-native` (`native_bridge.py`, `mcp_tools.py`)**: Fatal signal terminations (`exitCode >= 128` or `finalPc != sentinel`, e.g., SIGSEGV `exitCode=139`) now accurately report `ok: false`, `completed: false`, `stopReason: "signal_crash"`, and `signal` instead of reporting `ok: true, stopReason: "returned"`.
+- **External stub builtin validation (`emu_stubs.py`, `mcp_tools.py`)**: Unknown stub builtin names now enumerate `SUPPORTED_EXTERNAL_STUB_BUILTINS` directly in `ValueError` and MCP tool schemas.
+
+---
+
 ## [0.8.0] — 2027-01-01
 
 ### Added

@@ -24,7 +24,7 @@
 
 ## 1. `vmp_analyze_binary`
 
-PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引缓存，完整支持 ELF `DT_RELA`/TLS 重定位与 Mach-O `LC_DYLD_EXPORTS_TRIE`、`LC_ENCRYPTION_INFO_64`。
+PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引缓存（Schema v3 完整保存最多 2000 条 `imports` 与 512 条 `indirectBranches`），完整支持 ELF `DT_RELA`/TLS 重定位、Mach-O `LC_DYLD_EXPORTS_TRIE` / `LC_ENCRYPTION_INFO_64`、默认精简视图 `detail=false` 截断上限（`indirectBranches` 上限 24 并返回 `indirectBranchesTotal`/`indirectBranchesTruncated`，`imports` 上限 48 并返回 `importCount`/`importsTruncated`）、`.eh_frame_hdr` 函数计数（`ehFrameHdr` / `ehFrameFunctionCount`）、`.rela.dyn` 三指针 `JNINativeMethod` 表识别（`jniNativeTableCandidates`），以及基于 `.rodata` 背景熵中位数与均匀度校准的 `whiteboxLutCandidates`（`confidence: "high" | "medium" | "low"`、`rodataBackgroundEntropy`、`uniformityScore`）。
 
 - **工具注解**：`readOnlyHint: true`，`destructiveHint: false`，`openWorldHint: false`
 
@@ -32,7 +32,7 @@ PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引�
 | --- | --- | --- | --- | --- |
 | `path` | `string` | 是 | — | 本地 ELF（`.so`）或 Mach-O 文件路径。 |
 | `use_cache` | `boolean` | 否 | `true` | 是否持久化并复用 `<binary>.dhidx.sqlite` 索引缓存。 |
-| `detail` | `boolean` | 否 | `false` | 是否展开每处 `x30` 调用点的完整反汇编（默认返回精简摘要）。 |
+| `detail` | `boolean` | 否 | `false` | 是否展开每处 `x30` 调用点的完整反汇编、完整 `indirectBranches`（最多 512 条，精简模式 24 条）与完整 `imports`（最多 2000 条，精简模式 48 条）。 |
 | `cluster_interpreter` | `string \| integer` | 否 | `null` | 可选：传入解释器符号或十六进制 VA，聚类全部 `bl` 调用点。 |
 
 ---
@@ -57,7 +57,7 @@ PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引�
 
 ## 3. `vmp_snapshot_for_emu`
 
-从在线设备冻结目标寄存器、调用栈、寄存器指针邻域和自定义内存区间，打包为便携 `emu_bundle/`。需宿主注入在线 `LiveBridge.read_mem`（接入 `LiveBridge.read_mem_batch` 时自动批量读取）。
+从在线设备冻结目标寄存器、调用栈、寄存器指针邻域和自定义内存区间，打包为便携 `emu_bundle/`。需宿主注入在线 `LiveBridge.read_mem`（接入 `LiveBridge.read_mem_batch` 时自动批量读取）。返回值附带 `consistencyNote`，提示活体内存是在快照时刻读取而 `regs` 来自断点命中时刻。
 
 - **工具注解**：`readOnlyHint: false`，`destructiveHint: false`，`openWorldHint: true`
 
@@ -77,7 +77,7 @@ PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引�
 
 ## 4. `vmp_emu_run`
 
-在 `Arm64EmuWorkbench`（或可选 Rust `dh_vmp_native` 原生加速器）中基于本地二进制、`emu_bundle/` v1 / `.dhbox` v2 快照或持久 `session_id` 仿真执行目标 ARM64 函数。
+在 `Arm64EmuWorkbench`（或可选 Rust `dh_vmp_native` 原生加速器）中基于本地二进制、`emu_bundle/` v1 / `.dhbox` v2 快照或持久 `session_id` 仿真执行目标 ARM64 函数。加载含 `regs` 的 `bundle` 时会保留已映射的 `sp`/`x29` 与被调用者保存/SIMD 寄存器（未传 `args` 时同时保留 `x0..x7`），并在 `memoryMap.bundleSegmentsApplied` 列出每个已叠加段 `{va, size, overlaysImage}`；原生线程因致命信号退出（非 sentinel 处的 `exitCode >= 128`）会准确返回 `ok: false`、`completed: false`、`stopReason: "signal_crash"` 与 `signal`。
 
 - **工具注解**：`readOnlyHint: false`，`destructiveHint: false`，`openWorldHint: false`
 
@@ -130,7 +130,7 @@ PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引�
 | `vfs_mounts` | `object` | 否 | `null` | 可选 `VirtualFS` 挂载表（客体路径 -> 宿主机目录路径或静态文本内容）。 |
 | `objc_mocks` | `object` | 否 | `null` | 可选 iOS `ObjcRuntime` 常量 Mock 表（`"Class.selector"` -> 返回值）。 |
 | `jni_callbacks` | `object` | 否 | `null` | `"Class.method"` / `"Class.field"` / `"method"` 到常量返回值的映射表。 |
-| `external_stubs` | `object` | 否 | `null` | 外部导入符号到自定义桩配置的映射（`{return, returnCstr, returnBytesHex, outMemWrites, builtin}`）。 |
+| `external_stubs` | `object` | 否 | `null` | 外部导入符号到自定义桩配置的映射（`{return, returnCstr, returnBytesHex, outMemWrites, builtin}`；支持的 `builtin` 取值：`adler32`、`compress2`、`crc32`、`md5`、`noop`、`rand_bytes`、`sha256`、`uncompress`）。 |
 | `patch_hex` | `{target, hex}` | 否 | `null` | 执行前应用的字节补丁（自动失效 Unicorn TB 缓存）。 |
 | `hook_pcs` | `array<object>`（最多 8 项） | 否 | `[]` | 精确 PC 断点（`{pc, label?, max_hits?, regs?, deref?: [{reg, size?, offset?}]}`），在 `pc` 指令**执行前**触发。 |
 | 平台专属参数 | — | 否 | `null` | 用于 `lazy_live_fetch` 的 `session`（Android）或 `bundleId` / `processGeneration` / `pid`（iOS）。 |
@@ -190,7 +190,7 @@ PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引�
 
 ## 7. `vmp_analyze_trace`
 
-纯 PC 侧百万级轨迹分析器，支持 8 种专用分析模式。
+纯 PC 侧百万级轨迹分析器，支持 8 种专用分析模式。`mode="vmp"` 与 `mode="profile"` 除识别间接跳转与 `x30`-ret 分发器外，亦支持识别商业 VMP 条件比较树分发器（`cmp`/`subs`/`tst` + `b.<cc>`/`cbz`/`cbnz`/`tbz`/`tbnz`，通过 `cmpTreeDispatchers` 以及 `likelyVmpDispatchers` / `primaryDispatcher` 中的 `kind: "cmp-tree"`、`dispatcherKind: "cmp-tree"` 和可执行 `recommendations` 输出）。
 
 - **工具注解**：`readOnlyHint: false`，`destructiveHint: false`，`openWorldHint: false`
 

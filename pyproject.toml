@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "decrypthub-vmp-core"
-version = "0.8.0"
+version = "0.8.1"
 description = "Shared PC-side ARM64 VMP static analysis, Unicorn hybrid emulation, symbolic lifting, and Oracle verification core for DecryptHub (ADH & IDH)"
 readme = "README.md"
 requires-python = ">=3.10"

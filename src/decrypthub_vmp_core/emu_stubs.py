@@ -47,6 +47,19 @@ _STUB_SIZE = 0x0010_0000   # 1 MiB
 _SENTINEL = 0x0000_0006_000F_FFF0
 _ZERO_CHUNK = b"\x00" * 65536
 
+_EXTERNAL_STUB_BUILTIN_MAP: dict[str, str] = {
+    "adler32": "adler32",
+    "compress2": "compress2",
+    "crc32": "crc32",
+    "md5": "MD5",
+    "rand_bytes": "RAND_bytes",
+    "sha256": "SHA256",
+    "uncompress": "uncompress",
+}
+SUPPORTED_EXTERNAL_STUB_BUILTINS: tuple[str, ...] = tuple(
+    sorted(["noop", *_EXTERNAL_STUB_BUILTIN_MAP.keys()])
+)
+
 
 def _align_down(v: int, a: int = _PAGE) -> int:
     return v & ~(a - 1)
@@ -421,22 +434,16 @@ class PosixStubsMixin:
             spec = dict(handler)
             builtin_k = str(spec.get("builtin") or "").strip().lower()
             if builtin_k:
-                builtin_map = {
-                    "sha256": "SHA256",
-                    "md5": "MD5",
-                    "crc32": "crc32",
-                    "adler32": "adler32",
-                    "rand_bytes": "RAND_bytes",
-                    "compress2": "compress2",
-                    "uncompress": "uncompress",
-                }
                 if builtin_k == "noop":
                     def _fn() -> None:
                         uc.reg_write(A.UC_ARM64_REG_X0, 0)
                 else:
-                    target_bn = builtin_map.get(builtin_k)
+                    target_bn = _EXTERNAL_STUB_BUILTIN_MAP.get(builtin_k)
                     if not target_bn or target_bn not in self._stub_by_name:
-                        raise ValueError(f"unknown external stub builtin: {builtin_k!r}")
+                        supported = ", ".join(SUPPORTED_EXTERNAL_STUB_BUILTINS)
+                        raise ValueError(
+                            f"unknown external stub builtin: {builtin_k!r} (supported: {supported})"
+                        )
                     _fn = self._stubs[self._stub_by_name[target_bn]][1]
             else:
                 def _fn() -> None:
@@ -1855,7 +1862,7 @@ class PosixStubsMixin:
         return "other"
 
     def memory_map_summary(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "imageBase": hex(self.image_base),
             "imageSlide": hex(self.image_slide),
             "heapBase": hex(_HEAP_BASE),
@@ -1865,6 +1872,9 @@ class PosixStubsMixin:
             "stackTop": hex(_STACK_BASE + _STACK_SIZE),
             "tlsBase": hex(_TLS_BASE),
         }
+        if getattr(self, "_bundle_loaded", False):
+            out["bundleSegmentsApplied"] = list(getattr(self, "_bundle_segments_applied", ()))
+        return out
 
     # ------------------------------------------------------------------
     # ARM64 Direct Syscall Handler: Linux (`svc #0`, X8) & iOS Darwin (`svc #0x80`, X16)

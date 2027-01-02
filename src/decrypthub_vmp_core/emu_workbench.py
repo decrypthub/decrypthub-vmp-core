@@ -175,6 +175,10 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         self._resolved_ifuncs: dict[int, int] = {}
         self._next_extra_slide = _IMG_BASE + 0x4000_0000
         self.bundle: EmuBundle | None = None
+        self._bundle_loaded: bool = False
+        self._bundle_regs: dict[str, int] | None = None
+        self._bundle_mapped_ranges: list[tuple[int, int]] = []
+        self._bundle_segments_applied: list[dict[str, Any]] = []
         self._page_fetcher = page_fetcher
         self._max_lazy_pages = max(0, int(max_lazy_pages))
         self.lazy_pages_fetched: list[dict[str, Any]] = []
@@ -484,25 +488,31 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             return {"executed": 0, "constructors": []}
         ctors = list(self.img.init_array)
         results: list[dict[str, Any]] = []
-        for idx, raw_va in enumerate(ctors):
-            fn_va = (raw_va + self.image_slide) if (self.image_slide and raw_va < self.image_slide) else raw_va
-            r = self.run_call(
-                fn_va,
-                [],
-                max_insns=max_insns_per_ctor,
-                record_trace=False,
-                scan_aes_schedules=False,
-                count_insns=True,
-            )
-            results.append({
-                "index": idx,
-                "va": hex(fn_va),
-                "fileVa": hex(raw_va),
-                "completed": bool(r.get("completed")),
-                "stopReason": r.get("stopReason"),
-                "executedInsns": r.get("executedInsns"),
-                **({"error": r["error"]} if "error" in r else {}),
-            })
+        saved_bundle_ctx = self.uc.context_save() if self._bundle_regs else None
+        try:
+            for idx, raw_va in enumerate(ctors):
+                fn_va = (raw_va + self.image_slide) if (self.image_slide and raw_va < self.image_slide) else raw_va
+                r = self.run_call(
+                    fn_va,
+                    [],
+                    max_insns=max_insns_per_ctor,
+                    record_trace=False,
+                    scan_aes_schedules=False,
+                    count_insns=True,
+                    preserve_bundle_regs=False,
+                )
+                results.append({
+                    "index": idx,
+                    "va": hex(fn_va),
+                    "fileVa": hex(raw_va),
+                    "completed": bool(r.get("completed")),
+                    "stopReason": r.get("stopReason"),
+                    "executedInsns": r.get("executedInsns"),
+                    **({"error": r["error"]} if "error" in r else {}),
+                })
+        finally:
+            if saved_bundle_ctx is not None:
+                self.uc.context_restore(saved_bundle_ctx)
         return {
             "executed": len(results),
             "succeeded": sum(1 for c in results if c["completed"]),
@@ -521,14 +531,20 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         if jni_callbacks:
             self.setup_jni_env(jni_callbacks)
         vm_ptr = self.setup_java_vm()
-        r = self.run_call(
-            sym_name,
-            [vm_ptr, 0],
-            max_insns=max_insns,
-            record_trace=False,
-            scan_aes_schedules=False,
-            count_insns=True,
-        )
+        saved_bundle_ctx = self.uc.context_save() if self._bundle_regs else None
+        try:
+            r = self.run_call(
+                sym_name,
+                [vm_ptr, 0],
+                max_insns=max_insns,
+                record_trace=False,
+                scan_aes_schedules=False,
+                count_insns=True,
+                preserve_bundle_regs=False,
+            )
+        finally:
+            if saved_bundle_ctx is not None:
+                self.uc.context_restore(saved_bundle_ctx)
         return {
             "found": True,
             "symbol": sym_name,
@@ -647,6 +663,21 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         root = Path(bundle_dir).expanduser().resolve()
         manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
         bundle: EmuBundle | None = None
+        applied_segments: list[dict[str, Any]] = []
+        mapped_ranges: list[tuple[int, int]] = []
+
+        def _collect_image_ranges() -> list[tuple[int, int]]:
+            ranges: list[tuple[int, int]] = []
+            if self.img is not None:
+                for iseg in self.img.segments:
+                    if iseg.memsz > 0 and iseg.name != "__PAGEZERO":
+                        ranges.append((iseg.vaddr + self.image_slide, iseg.vaddr + iseg.memsz + self.image_slide))
+            for ex_img, ex_slide in self.extra_images:
+                for iseg in ex_img.segments:
+                    if iseg.memsz > 0 and iseg.name != "__PAGEZERO":
+                        ranges.append((iseg.vaddr + ex_slide, iseg.vaddr + iseg.memsz + ex_slide))
+            return ranges
+
         if manifest.get("schemaVersion"):
             bundle = EmuBundle.load(root)
             self.bundle = bundle
@@ -654,46 +685,79 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             if img_src is not None and self.img is None:
                 self.image_base = bundle.image_base
                 self.load_image(img_src)
+            img_ranges = _collect_image_ranges()
             for seg in bundle.segments:
-                self._map_missing_range(seg.va, seg.va + max(seg.size, 1), UC_PROT_ALL)
-                self.uc.mem_write(seg.va, bundle.read_segment_bytes(seg))
+                seg_bytes = bundle.read_segment_bytes(seg)
+                seg_sz = max(int(seg.size), len(seg_bytes))
+                lo = _align_down(seg.va)
+                hi = _align_up(seg.va + max(seg_sz, 1))
+                self._map_missing_range(seg.va, seg.va + max(seg_sz, 1), UC_PROT_ALL)
+                self.uc.mem_write(seg.va, seg_bytes)
+                overlays = any(seg.va < i_hi and (seg.va + seg_sz) > i_lo for i_lo, i_hi in img_ranges)
+                applied_segments.append({
+                    "va": hex(seg.va),
+                    "size": int(seg_sz),
+                    "overlaysImage": bool(overlays),
+                })
+                mapped_ranges.append((lo, hi))
             for page_va, blob in bundle.list_lazy_pages():
                 self._map_missing_range(page_va, page_va + _PAGE, UC_PROT_ALL)
                 self.uc.mem_write(page_va, blob[:_PAGE].ljust(_PAGE, b"\x00"))
+                p_lo = _align_down(page_va)
+                mapped_ranges.append((p_lo, p_lo + _PAGE))
             regs = bundle.regs
         else:
             if binary_override is not None and self.img is None:
                 self.load_image(binary_override)
+            img_ranges = _collect_image_ranges()
             for seg in manifest.get("segments", []):
                 va_raw = seg.get("va") if "va" in seg else seg["base"]
                 va = int(va_raw, 0) if isinstance(va_raw, str) else int(va_raw)
-                size = max(int(seg["size"]), 1)
                 seg_path = (root / str(seg["file"])).resolve()
                 if not seg_path.is_relative_to(root):
                     raise ValueError(f"emu_bundle segment escapes bundle root: {seg['file']}")
+                seg_bytes = seg_path.read_bytes()
+                size = max(int(seg["size"]), len(seg_bytes), 1)
                 self._map_missing_range(va, va + size, UC_PROT_ALL)
-                self.uc.mem_write(va, seg_path.read_bytes())
+                self.uc.mem_write(va, seg_bytes)
+                overlays = any(va < i_hi and (va + size) > i_lo for i_lo, i_hi in img_ranges)
+                applied_segments.append({
+                    "va": hex(va),
+                    "size": int(size),
+                    "overlaysImage": bool(overlays),
+                })
+                mapped_ranges.append((_align_down(va), _align_up(va + size)))
             regs_raw = json.loads((root / "regs.json").read_text(encoding="utf-8")) if (root / "regs.json").is_file() else {}
             regs = {str(k).lower(): (int(v, 0) if isinstance(v, str) else int(v)) for k, v in regs_raw.items()}
+
+        if "fp" in regs and "x29" not in regs:
+            regs["x29"] = regs["fp"]
+        if "lr" in regs and "x30" not in regs:
+            regs["x30"] = regs["lr"]
 
         for i in range(31):
             k = f"x{i}"
             if k in regs:
-                self.uc.reg_write(_XREGS[i], regs[k])
+                self.uc.reg_write(_XREGS[i], regs[k] & 0xFFFFFFFFFFFFFFFF)
         if "sp" in regs:
-            self.uc.reg_write(A.UC_ARM64_REG_SP, regs["sp"])
+            self.uc.reg_write(A.UC_ARM64_REG_SP, regs["sp"] & 0xFFFFFFFFFFFFFFFF)
         if "pc" in regs:
-            self.uc.reg_write(A.UC_ARM64_REG_PC, regs["pc"])
+            self.uc.reg_write(A.UC_ARM64_REG_PC, regs["pc"] & 0xFFFFFFFFFFFFFFFF)
         if "nzcv" in regs:
             self.uc.reg_write(A.UC_ARM64_REG_NZCV, regs["nzcv"] & 0xFFFFFFFF)
         if "tpidr_el0" in regs:
-            self.uc.reg_write(A.UC_ARM64_REG_TPIDR_EL0, regs["tpidr_el0"])
+            self.uc.reg_write(A.UC_ARM64_REG_TPIDR_EL0, regs["tpidr_el0"] & 0xFFFFFFFFFFFFFFFF)
         if "tpidrro_el0" in regs and hasattr(A, "UC_ARM64_REG_TPIDRRO_EL0"):
-            self.uc.reg_write(A.UC_ARM64_REG_TPIDRRO_EL0, regs["tpidrro_el0"])
+            self.uc.reg_write(A.UC_ARM64_REG_TPIDRRO_EL0, regs["tpidrro_el0"] & 0xFFFFFFFFFFFFFFFF)
         for qi in range(min(32, len(_QREGS))):
             qval = regs.get(f"q{qi}") if f"q{qi}" in regs else regs.get(f"v{qi}")
             if qval is not None:
                 self.uc.reg_write(_QREGS[qi], int(qval) & ((1 << 128) - 1))
+
+        self._bundle_loaded = True
+        self._bundle_regs = dict(regs) if regs else None
+        self._bundle_mapped_ranges = mapped_ranges
+        self._bundle_segments_applied = applied_segments
         return manifest
 
     def _decode_branch_target_reg(self, va: int) -> int | None:
@@ -847,20 +911,98 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             except Exception:
                 pass
 
+    def _is_mapped_rw_sp(self, sp_val: int) -> bool:
+        """Return True iff `sp_val` points into (or at top edge of) a readable+writable Unicorn region."""
+        if sp_val < 0x10000:
+            return False
+        rw = UC_PROT_READ | UC_PROT_WRITE
+        for r_lo, r_hi, r_perm in self.uc.mem_regions():
+            if (r_perm & rw) == rw:
+                if r_lo <= sp_val <= r_hi:
+                    return True
+                if sp_val == r_hi + 1 and r_lo <= (sp_val - 16) <= r_hi:
+                    return True
+        return False
+
+    def _find_mapped_region(self, addr: int) -> tuple[int, int] | None:
+        """Return `(base, size)` of the mapped Unicorn region containing `addr` (or its top edge)."""
+        for r_lo, r_hi, _r_perm in self.uc.mem_regions():
+            if r_lo <= addr <= r_hi:
+                return (int(r_lo), int(r_hi - r_lo + 1))
+            if addr == r_hi + 1 and r_lo <= (addr - 16) <= r_hi:
+                return (int(r_lo), int(r_hi - r_lo + 1))
+        return None
+
+    def _resolve_call_frame(
+        self,
+        args: list[int] | tuple[int, ...] | None = None,
+        *,
+        preserve_bundle_regs: bool | None = None,
+    ) -> tuple[int, int, list[int], list[int]]:
+        """Resolve `(sp, x29, x0_x7, spill_args)` honoring snapshotted bundle registers.
+
+        When a bundle with captured `regs` is loaded (`preserve_bundle_regs` defaults to True):
+        - Keep `bundle.regs["sp"]` if it points into a mapped RW segment (else fall back to synthetic stack).
+        - Keep `bundle.regs["x29"]` (or `"fp"`) when present alongside a mapped bundle `sp` (else `sp`).
+        - When `args` is None or empty, preserve `bundle.regs["x0"]..["x7"]` (never zeroing them).
+        - When non-empty `args` are supplied, populate `x0..x7` from `args` (and stack spills for `args[8:]`)
+          while still preserving `x8..x29` and mapped `sp`.
+        """
+        synth_sp = _STACK_BASE + _STACK_SIZE - 0x4000
+        b_regs = self._bundle_regs
+        use_bundle = bool(b_regs) if preserve_bundle_regs is None else (bool(preserve_bundle_regs) and bool(b_regs))
+        arg_list = list(args) if args is not None else []
+        has_explicit_args = len(arg_list) > 0
+
+        if use_bundle and b_regs is not None:
+            b_sp = b_regs.get("sp")
+            if b_sp is not None and self._is_mapped_rw_sp(b_sp):
+                sp = b_sp & 0xFFFFFFFFFFFFFFFF
+                if "x29" in b_regs:
+                    x29 = b_regs["x29"] & 0xFFFFFFFFFFFFFFFF
+                elif "fp" in b_regs:
+                    x29 = b_regs["fp"] & 0xFFFFFFFFFFFFFFFF
+                else:
+                    cur_x29 = int(self.uc.reg_read(A.UC_ARM64_REG_X29))
+                    x29 = cur_x29 if cur_x29 else sp
+            else:
+                sp = synth_sp
+                x29 = sp
+            x0_x7: list[int] = []
+            if has_explicit_args:
+                for i in range(8):
+                    x0_x7.append((int(arg_list[i]) if i < len(arg_list) else 0) & 0xFFFFFFFFFFFFFFFF)
+            else:
+                for i in range(8):
+                    if f"x{i}" in b_regs:
+                        x0_x7.append(b_regs[f"x{i}"] & 0xFFFFFFFFFFFFFFFF)
+                    else:
+                        x0_x7.append(int(self.uc.reg_read(_XREGS[i])) & 0xFFFFFFFFFFFFFFFF)
+            spill = [int(a) & 0xFFFFFFFFFFFFFFFF for a in arg_list[8:]]
+            return sp, x29, x0_x7, spill
+
+        x0_x7 = [(int(arg_list[i]) if i < len(arg_list) else 0) & 0xFFFFFFFFFFFFFFFF for i in range(8)]
+        spill = [int(a) & 0xFFFFFFFFFFFFFFFF for a in arg_list[8:]]
+        return synth_sp, synth_sp, x0_x7, spill
+
     def _setup_call_frame(
         self,
         target: str | int,
-        args: list[int] | tuple[int, ...] = (),
+        args: list[int] | tuple[int, ...] | None = (),
+        *,
+        preserve_bundle_regs: bool | None = None,
     ) -> int:
         addr = self.resolve_symbol(target)
-        sp = _STACK_BASE + _STACK_SIZE - 0x4000
+        sp, x29, x0_x7, spill_args = self._resolve_call_frame(
+            args, preserve_bundle_regs=preserve_bundle_regs
+        )
         self.uc.reg_write(A.UC_ARM64_REG_SP, sp)
-        self.uc.reg_write(A.UC_ARM64_REG_X29, sp)
+        self.uc.reg_write(A.UC_ARM64_REG_X29, x29)
         self.uc.reg_write(A.UC_ARM64_REG_LR, _SENTINEL)
         for i in range(8):
-            self.uc.reg_write(_XREGS[i], int(args[i]) if i < len(args) else 0)
-        for i in range(8, len(args)):
-            self.uc.mem_write(sp + (i - 8) * 8, struct.pack("<Q", int(args[i]) & 0xFFFFFFFFFFFFFFFF))
+            self.uc.reg_write(_XREGS[i], x0_x7[i])
+        for idx, val in enumerate(spill_args):
+            self.uc.mem_write(sp + idx * 8, struct.pack("<Q", val))
         return addr
 
     def locate_io_window(
@@ -1388,7 +1530,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
     def run_call(
         self,
         target: str | int,
-        args: list[int] | tuple[int, ...] = (),
+        args: list[int] | tuple[int, ...] | None = (),
         *,
         max_insns: int = 25_000_000,
         record_trace: bool = False,
@@ -1415,6 +1557,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         use_native: bool = False,
         enable_threading: bool | None = None,
         thread_quantum_insns: int = 20_000,
+        preserve_bundle_regs: bool | None = None,
     ) -> dict[str, Any]:
         self._sync_patch_overlay()
         stub_start_idx = len(self.stub_calls)
@@ -1450,10 +1593,11 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                         handled_nat, nat_res, fb_reason = run_native_heatmap_from_workbench(
                             self,
                             target,
-                            args,
+                            args or (),
                             max_insns=max_insns,
                             phase_bucket_insns=phase_bucket_insns,
                             scan_aes_schedules=scan_aes_schedules,
+                            preserve_bundle_regs=preserve_bundle_regs,
                         )
                     else:
                         from .native_bridge import run_native_l0_from_workbench
@@ -1461,11 +1605,12 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                         handled_nat, nat_res, fb_reason = run_native_l0_from_workbench(
                             self,
                             target,
-                            args,
+                            args or (),
                             max_insns=max_insns,
                             scan_aes_schedules=scan_aes_schedules,
                             enable_threading=enable_threading,
                             thread_quantum_insns=thread_quantum_insns,
+                            preserve_bundle_regs=preserve_bundle_regs,
                         )
                     if handled_nat and nat_res is not None:
                         if record_boundaries:
@@ -1479,7 +1624,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                     self._replay_boundaries = prev_rep_b
                     self._replay_cursor = prev_rep_c
                     self._replay_stats = prev_rep_s
-        addr = self._setup_call_frame(target, args)
+        addr = self._setup_call_frame(target, args, preserve_bundle_regs=preserve_bundle_regs)
         ff_seq = max(0, int(checkpoint_seq))
         start_pc = addr
         if ff_seq > 0:
@@ -2367,6 +2512,20 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         stack_lo = max(_STACK_BASE, stack_top - 0x20000)
         stack_bytes = bytes(self.uc.mem_read(stack_lo, stack_top - stack_lo))
         _collect(stack_bytes, stack_lo, "live-stack-scan", unaligned=True)
+        # Also scan active bundle stack if SP points outside the synthetic stack region
+        try:
+            cur_sp = int(self.uc.reg_read(A.UC_ARM64_REG_SP))
+            if not (_STACK_BASE <= cur_sp <= stack_top):
+                sp_reg = self._find_mapped_region(cur_sp)
+                if sp_reg is not None:
+                    r_lo, r_sz = sp_reg
+                    scan_lo = max(r_lo, _align_down(cur_sp - 0x20000))
+                    scan_hi = min(r_lo + r_sz, _align_up(cur_sp + 0x20000))
+                    if scan_hi > scan_lo:
+                        b_stack = bytes(self.uc.mem_read(scan_lo, min(scan_hi - scan_lo, 0x40000)))
+                        _collect(b_stack, scan_lo, "live-bundle-stack-scan", unaligned=True)
+        except Exception:
+            pass
         return found
 
     def trace_dispatch(
@@ -2458,14 +2617,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                 except Exception:
                     pass
 
-        sp = _STACK_BASE + _STACK_SIZE - 0x4000
-        self.uc.reg_write(A.UC_ARM64_REG_SP, sp)
-        self.uc.reg_write(A.UC_ARM64_REG_X29, sp)
-        self.uc.reg_write(A.UC_ARM64_REG_LR, _SENTINEL)
-        for i in range(8):
-            self.uc.reg_write(_XREGS[i], int(args[i]) if i < len(args) else 0)
-        for i in range(8, len(args)):
-            self.uc.mem_write(sp + (i - 8) * 8, struct.pack("<Q", int(args[i]) & 0xFFFFFFFFFFFFFFFF))
+        entry_addr = self._setup_call_frame(target, args)
 
         events: list[dict[str, Any]] = []
         handler_counts: dict[str, int] = {}

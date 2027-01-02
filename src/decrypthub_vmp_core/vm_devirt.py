@@ -1,10 +1,403 @@
-"""Virtual Basic-Block CFG reconstruction, Opcode-Field recovery & Virtual Pseudo-C decompiler (`xdec` Phase 2)."""
+"""Virtual Basic-Block CFG reconstruction, Opcode-Field recovery, `cmp`-tree dispatcher detection & Virtual Pseudo-C decompiler (`xdec` Phase 2)."""
 from __future__ import annotations
 
+import re
 from collections import Counter
-from typing import Any
+from typing import Any, Sequence
 
+from .trace_io import (
+    _INDIRECT_BRANCH_RE,
+    _LOAD_RE,
+    _STORE_RE,
+    _canon_reg,
+    _extract_regs,
+    _is_zero_reg,
+    _parse_int_addr,
+)
 from .vm_handler_lifter import _render_lifted_effect
+
+_CMP_FLAG_RE = re.compile(r"^(?:cmp|cmn|tst|subs|adds|ands|bics|ccmp|ccmn)$")
+_B_COND_RE = re.compile(r"^b\.[a-z]+$")
+_DIRECT_COND_BR_RE = re.compile(r"^(?:cbz|cbnz|tbz|tbnz)$")
+_COND_BR_RE = re.compile(r"^(?:b\.[a-z]+|cbz|cbnz|tbz|tbnz)$")
+_BRANCH_BACKEDGE_RE = re.compile(r"^(?:b|b\.[a-z]+|cbz|cbnz|tbz|tbnz)$")
+_CALL_OR_RET_RE = re.compile(r"^(?:bl|blr|blraa|blraaz|blrab|blrabz|ret|retaa|retab|svc)$")
+_TREE_SETUP_RE = re.compile(
+    r"^(?:mov|movz|movk|movn|add|sub|and|orr|eor|bic|mvn|ubfx|sbfx|bfxil|"
+    r"lsl|lsr|asr|uxtb|uxth|uxtw|sxtw|sxtb|sxth|adr|adrp|nop|hint|bti)$"
+)
+_ADVANCE_OP_RE = re.compile(r"^(?:add|adds|sub|subs)$")
+
+
+def _split_mnem_ops(text: str) -> tuple[str, str]:
+    s = text.strip()
+    if not s:
+        return "", ""
+    sp = s.find(" ")
+    if sp < 0:
+        return s.lower(), ""
+    return s[:sp].lower(), s[sp + 1 :].strip().lower()
+
+
+def _parse_load_regs(ops: str) -> tuple[str | None, list[str], bool]:
+    """Return `(dst_canon, addr_regs_canon, has_indexed_or_wb)` for an ARM64 `ldr*` operand string."""
+    lb = ops.find("[")
+    rb = ops.find("]", lb + 1) if lb >= 0 else -1
+    dst_part = ops[:lb] if lb >= 0 else ops
+    dst_tokens = _extract_regs(dst_part)
+    dst_reg = _canon_reg(dst_tokens[0]) if (dst_tokens and not _is_zero_reg(dst_tokens[0])) else None
+    if lb < 0 or rb < 0:
+        return dst_reg, [], False
+    inside = ops[lb + 1 : rb]
+    after = ops[rb + 1 :].strip()
+    addr_tokens = _extract_regs(inside)
+    addr_regs = [
+        _canon_reg(tok)
+        for tok in addr_tokens
+        if not _is_zero_reg(tok) and _canon_reg(tok) not in {"sp", "x29"}
+    ]
+    is_post_or_pre = after.startswith("!") or after.startswith(",")
+    is_reg_indexed = len(addr_tokens) >= 2
+    return dst_reg, addr_regs, (is_post_or_pre or is_reg_indexed)
+
+
+def detect_cmp_tree_dispatchers(
+    rows: Sequence[dict[str, Any]],
+    *,
+    lut_ranges: Sequence[tuple[int, int]] | None = None,
+    max_candidates: int = 24,
+    max_dispatchers: int = 8,
+    max_events: int = 65536,
+) -> list[dict[str, Any]]:
+    """Detect compare-tree / conditional-branch VMP dispatchers (e.g., Clang binary-search
+    `cmp`/`subs`/`tst` + `b.eq`/`b.lt`/`b.gt`/`b.le`/`b.ge`/`cbz`/`cbnz`/`tbz`/`tbnz` switch trees
+    used by commercial VMPs when `br xN` jump tables are absent).
+
+    Criteria for a genuine compare-tree VMP dispatcher:
+      1. Hot loop header visited >= 8 times with non-call/non-ret back-edges from >= 2 distinct PCs;
+      2. Bytecode/table fetch (`ldr*` hitting a `lookupTableCandidates` range, reading >= 3 distinct
+         addresses, or using a post/pre/register-indexed or advancing pointer/index register);
+      3. Conditional comparison tree (>= 2 distinct conditional-branch PCs comparing the fetched/opcode
+         register) dispatching >= 8 cycles to >= 4 distinct leaf handler targets.
+    """
+    n_rows = len(rows)
+    if n_rows < 24:
+        return []
+
+    parsed_addr: list[str] = [""] * n_rows
+    parsed_addr_i: list[int] = [0] * n_rows
+    parsed_mnem: list[str] = [""] * n_rows
+    parsed_ops: list[str] = [""] * n_rows
+    parsed_seq: list[int] = [0] * n_rows
+
+    visits_by_pc: dict[str, list[int]] = {}
+    backedges_by_pc: dict[str, set[str]] = {}
+    has_text_rows = 0
+
+    for i, r in enumerate(rows):
+        addr = str(r.get("addr") or "0x0")
+        addr_i = _parse_int_addr(addr)
+        text = str(r.get("text") or "").strip()
+        mn, ops = _split_mnem_ops(text)
+        seq_v = int(r.get("seq", i))
+        parsed_addr[i] = addr
+        parsed_addr_i[i] = addr_i
+        parsed_mnem[i] = mn
+        parsed_ops[i] = ops
+        parsed_seq[i] = seq_v
+        if not mn:
+            continue
+        has_text_rows += 1
+        visits_by_pc.setdefault(addr, []).append(i)
+        if i > 0 and parsed_mnem[i - 1]:
+            prev_i = parsed_addr_i[i - 1]
+            if prev_i + 4 != addr_i and _BRANCH_BACKEDGE_RE.match(parsed_mnem[i - 1]):
+                backedges_by_pc.setdefault(addr, set()).add(parsed_addr[i - 1])
+
+    if has_text_rows < 24:
+        return []
+
+    cand_pcs = [
+        pc
+        for pc, idxs in visits_by_pc.items()
+        if len(idxs) >= 8 and len(backedges_by_pc.get(pc, ())) >= 2
+    ]
+    if not cand_pcs:
+        return []
+
+    cand_pcs.sort(
+        key=lambda pc: (
+            -len(visits_by_pc[pc]) * len(backedges_by_pc[pc]),
+            -len(visits_by_pc[pc]),
+            pc,
+        )
+    )
+
+    norm_luts: list[tuple[int, int]] = [(int(lo), int(hi)) for lo, hi in (lut_ranges or ())]
+    found: list[dict[str, Any]] = []
+    seen_roots: set[str] = set()
+
+    for cand_pc in cand_pcs[:max_candidates]:
+        v_idxs = visits_by_pc[cand_pc]
+        # If candidate is a bare `b <header>` shared latch, normalize reported root PC to `<header>`
+        bare_trampoline_targets: Counter[str] = Counter()
+        for s_idx in v_idxs[:16]:
+            if parsed_mnem[s_idx] == "b" and s_idx + 1 < n_rows:
+                bare_trampoline_targets[parsed_addr[s_idx + 1]] += 1
+        is_bare_latch = bool(
+            bare_trampoline_targets
+            and bare_trampoline_targets.most_common(1)[0][1] * 10 >= min(len(v_idxs), 16) * 8
+        )
+        root_pc = bare_trampoline_targets.most_common(1)[0][0] if is_bare_latch else cand_pc
+        if root_pc in seen_roots:
+            continue
+
+        handler_targets: Counter[str] = Counter()
+        cycle_seqs: list[tuple[int, str]] = []
+        cycle_events: list[tuple[int, int, str, list[int] | None, int | None, str | None, int]] = []
+        tree_branch_pcs: set[str] = set()
+        fetch_insns: Counter[str] = Counter()
+        opcode_reg_votes: Counter[str] = Counter()
+        fetch_mem_addrs: set[int] = set()
+        lut_hit_count = 0
+        has_indexed_or_advancing_fetch = False
+        dyn_mnems: dict[str, list[str]] = {}
+        dyn_disasm: dict[str, list[str]] = {}
+
+        for ci, s_idx in enumerate(v_idxs):
+            e_idx = v_idxs[ci + 1] if (ci + 1) < len(v_idxs) else min(n_rows, s_idx + 2048)
+            if e_idx <= s_idx + 2:
+                continue
+            root_p = (s_idx + 1) if (is_bare_latch and s_idx + 1 < e_idx) else s_idx
+            limit_p = min(e_idx, root_p + 96)
+
+            # 1. Detect bytecode/table fetch near loop header (or pipelined in preceding latch tail)
+            op_regs: set[str] = set()
+            fetch_ptr_regs: set[str] = set()
+            fetch_found_here = False
+            for fi in range(root_p, min(limit_p, root_p + 12)):
+                fmn = parsed_mnem[fi]
+                if _COND_BR_RE.match(fmn) or _CALL_OR_RET_RE.match(fmn) or _STORE_RE.match(fmn):
+                    break
+                if _LOAD_RE.match(fmn):
+                    dst_r, ptr_rs, idx_or_wb = _parse_load_regs(parsed_ops[fi])
+                    if dst_r:
+                        op_regs.add(dst_r)
+                        opcode_reg_votes[dst_r] += 1
+                    fetch_ptr_regs.update(ptr_rs)
+                    if idx_or_wb:
+                        has_indexed_or_advancing_fetch = True
+                    fetch_insns[f"{fmn} {parsed_ops[fi]}".strip()] += 1
+                    fetch_found_here = True
+                    for acc in rows[fi].get("mem") or ():
+                        if acc.get("op") in {"r", "rw"} and acc.get("addr") is not None:
+                            ma = _parse_int_addr(acc["addr"])
+                            fetch_mem_addrs.add(ma)
+                            if norm_luts and any(lo <= ma < hi for lo, hi in norm_luts):
+                                lut_hit_count += 1
+                    break
+
+            if not fetch_found_here and s_idx > 0:
+                for fi in range(s_idx - 1, max(-1, s_idx - 5), -1):
+                    fmn = parsed_mnem[fi]
+                    if _LOAD_RE.match(fmn):
+                        dst_r, ptr_rs, idx_or_wb = _parse_load_regs(parsed_ops[fi])
+                        if dst_r:
+                            op_regs.add(dst_r)
+                            opcode_reg_votes[dst_r] += 1
+                        fetch_ptr_regs.update(ptr_rs)
+                        if idx_or_wb:
+                            has_indexed_or_advancing_fetch = True
+                        fetch_insns[f"{fmn} {parsed_ops[fi]}".strip()] += 1
+                        for acc in rows[fi].get("mem") or ():
+                            if acc.get("op") in {"r", "rw"} and acc.get("addr") is not None:
+                                ma = _parse_int_addr(acc["addr"])
+                                fetch_mem_addrs.add(ma)
+                                if norm_luts and any(lo <= ma < hi for lo, hi in norm_luts):
+                                    lut_hit_count += 1
+                        break
+
+            if fetch_ptr_regs and not has_indexed_or_advancing_fetch:
+                adv_end = min(e_idx, root_p + 128)
+                for ai in range(s_idx, adv_end):
+                    if _ADVANCE_OP_RE.match(parsed_mnem[ai]):
+                        a_regs = _extract_regs(parsed_ops[ai])
+                        if a_regs and _canon_reg(a_regs[0]) in fetch_ptr_regs:
+                            has_indexed_or_advancing_fetch = True
+                            break
+
+            # 2. Walk conditional compare-tree starting at `root_p` until exiting to a leaf handler
+            p = root_p
+            last_cond_br_idx: int | None = None
+            cycle_branches: list[str] = []
+
+            while p < limit_p:
+                # Clang multi-branch reusing prior `cmp` flags (`cmp w8, #k; b.eq H1; b.gt Right`)
+                if last_cond_br_idx == p - 1 and _B_COND_RE.match(parsed_mnem[p]):
+                    cycle_branches.append(parsed_addr[p])
+                    last_cond_br_idx = p
+                    p += 1
+                    continue
+
+                advanced = False
+                peek_hi = min(limit_p, p + 8)
+                for q in range(p, peek_hi):
+                    mn = parsed_mnem[q]
+                    ops = parsed_ops[q]
+                    if not mn:
+                        break
+                    if _STORE_RE.match(mn) or _CALL_OR_RET_RE.match(mn) or _INDIRECT_BRANCH_RE.match(mn):
+                        break
+                    if _LOAD_RE.match(mn):
+                        if last_cond_br_idx is not None:
+                            break
+                        dst_r, _ptr_rs, _wb = _parse_load_regs(ops)
+                        if dst_r:
+                            op_regs.add(dst_r)
+                        continue
+                    if mn == "b":
+                        if last_cond_br_idx is None and (q - p) <= 2:
+                            p = q + 1
+                            advanced = True
+                        break
+                    if _DIRECT_COND_BR_RE.match(mn):
+                        q_regs = _extract_regs(ops)
+                        treg = _canon_reg(q_regs[0]) if (q_regs and not _is_zero_reg(q_regs[0])) else None
+                        if treg is not None and (last_cond_br_idx is None or not op_regs or treg in op_regs):
+                            op_regs.add(treg)
+                            opcode_reg_votes[treg] += 1
+                            cycle_branches.append(parsed_addr[q])
+                            last_cond_br_idx = q
+                            p = q + 1
+                            advanced = True
+                        break
+                    if _CMP_FLAG_RE.match(mn):
+                        q_regs = [_canon_reg(t) for t in _extract_regs(ops) if not _is_zero_reg(t)]
+                        if mn in {"subs", "adds", "ands", "bics"}:
+                            dst_c = q_regs[0] if q_regs else None
+                            src_cs = q_regs[1:] if len(q_regs) > 1 else q_regs
+                        else:
+                            dst_c = None
+                            src_cs = q_regs
+                        reg_matches = (
+                            last_cond_br_idx is None
+                            or not op_regs
+                            or any(r in op_regs for r in src_cs)
+                        )
+                        if not reg_matches:
+                            break
+                        # Locate following `b.<cc>` (at q+1, or q+2 across one harmless setup insn)
+                        br_q: int | None = None
+                        if q + 1 < limit_p and _B_COND_RE.match(parsed_mnem[q + 1]):
+                            br_q = q + 1
+                        elif (
+                            q + 2 < limit_p
+                            and _B_COND_RE.match(parsed_mnem[q + 2])
+                            and _TREE_SETUP_RE.match(parsed_mnem[q + 1])
+                        ):
+                            br_q = q + 2
+                        if br_q is None:
+                            break
+                        if not op_regs and src_cs:
+                            op_regs.add(src_cs[0])
+                            opcode_reg_votes[src_cs[0]] += 1
+                        if dst_c is not None and any(r in op_regs for r in src_cs):
+                            op_regs.add(dst_c)
+                        cycle_branches.append(parsed_addr[br_q])
+                        last_cond_br_idx = br_q
+                        p = br_q + 1
+                        advanced = True
+                        break
+                    if _TREE_SETUP_RE.match(mn):
+                        q_regs = [_canon_reg(t) for t in _extract_regs(ops) if not _is_zero_reg(t)]
+                        if len(q_regs) >= 2 and any(r in op_regs for r in q_regs[1:]):
+                            op_regs.add(q_regs[0])
+                        continue
+                    break
+
+                if not advanced:
+                    break
+
+            if last_cond_br_idx is None or p >= e_idx:
+                continue
+            handler_pc = parsed_addr[p]
+            if handler_pc == cand_pc or handler_pc == root_pc:
+                continue
+            if _CALL_OR_RET_RE.match(parsed_mnem[p]) and parsed_mnem[p].startswith("ret"):
+                continue
+
+            handler_targets[handler_pc] += 1
+            tree_branch_pcs.update(cycle_branches)
+            if len(cycle_seqs) < max_events:
+                cycle_seqs.append((parsed_seq[root_p], handler_pc))
+
+            # Collect dynamic handler mnemonics/disasm for profile ISA table
+            ml = dyn_mnems.setdefault(handler_pc, [])
+            dl = dyn_disasm.setdefault(handler_pc, [])
+            if len(ml) < 128 or len(dl) < 24:
+                for hi in range(p, min(e_idx, p + 24)):
+                    hmn = parsed_mnem[hi]
+                    if not hmn:
+                        continue
+                    if len(ml) < 128:
+                        ml.append(hmn)
+                    if len(dl) < 24:
+                        dl.append(f"{parsed_addr[hi]}: {hmn} {parsed_ops[hi]}".strip())
+
+            # Preserve register snapshot at header if recorded in trace rows
+            regs_raw = rows[root_p].get("regs")
+            if isinstance(regs_raw, list) and len(regs_raw) >= 29 and len(cycle_events) < max_events:
+                try:
+                    regs_parsed = [_parse_int_addr(v) for v in regs_raw[:29]]
+                    cycle_events.append((ci, parsed_seq[root_p], handler_pc, regs_parsed, None, None, 0))
+                except Exception:
+                    pass
+
+        total_hits = sum(handler_targets.values())
+        unique_handlers = len(handler_targets)
+        has_fetch_evidence = (
+            lut_hit_count > 0
+            or len(fetch_mem_addrs) >= 3
+            or has_indexed_or_advancing_fetch
+        )
+        if total_hits < 8 or unique_handlers < 4 or len(tree_branch_pcs) < 2 or not has_fetch_evidence:
+            continue
+
+        seen_roots.add(root_pc)
+        top_fetch = fetch_insns.most_common(1)[0][0] if fetch_insns else ""
+        top_op_reg = opcode_reg_votes.most_common(1)[0][0] if opcode_reg_votes else None
+        header_sample_idx = (v_idxs[0] + 1) if (is_bare_latch and v_idxs[0] + 1 < n_rows) else v_idxs[0]
+        header_insn = f"{parsed_mnem[header_sample_idx]} {parsed_ops[header_sample_idx]}".strip()
+
+        found.append({
+            "pc": root_pc,
+            "insn": header_insn or top_fetch or "cmp-tree",
+            "kind": "cmp-tree",
+            "dispatcherKind": "cmp-tree",
+            "hits": total_hits,
+            "uniqueTargets": unique_handlers,
+            "likelyVmpDispatcher": True,
+            "backEdgeSources": sorted(backedges_by_pc.get(cand_pc, ()))[:16],
+            "cmpTreeNodeCount": len(tree_branch_pcs),
+            "cmpTreeBranches": sorted(tree_branch_pcs)[:24],
+            "fetchInsn": top_fetch or None,
+            "opcodeReg": top_op_reg,
+            "lutHitCount": lut_hit_count,
+            "topTargets": [
+                {"target": t, "hits": h}
+                for t, h in handler_targets.most_common(24)
+            ],
+            "_targets": dict(handler_targets),
+            "_seqs": cycle_seqs,
+            "_events": cycle_events,
+            "_dyn_mnems": dyn_mnems,
+            "_dyn_disasm": dyn_disasm,
+        })
+        if len(found) >= max_dispatchers:
+            break
+
+    found.sort(key=lambda d: (-d["hits"] * d["uniqueTargets"] * d["uniqueTargets"], -d["uniqueTargets"]))
+    return found
 
 
 def reconstruct_virtual_cfg_and_format(

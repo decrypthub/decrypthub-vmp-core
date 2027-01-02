@@ -116,6 +116,7 @@ class LoadedImage:
     crypt_id: int = 0
     crypt_off: int = 0
     crypt_size: int = 0
+    truncated_tables: list[str] = field(default_factory=list)
     _sec_idx_len: int = field(default=-1, init=False, repr=False, compare=False)
     _sec_sorted: list[Section] = field(default_factory=list, init=False, repr=False, compare=False)
     _sec_starts: list[int] = field(default_factory=list, init=False, repr=False, compare=False)
@@ -783,7 +784,7 @@ def _load_macho(path: Path, data: bytes) -> LoadedImage:
         cmd, cmdsize = struct.unpack_from("<II", slice_data, pos)
         if cmdsize < 8 or pos + cmdsize > len(slice_data):
             break
-        if cmd == 0x19:  # LC_SEGMENT_64
+        if cmd == 0x19 and cmdsize >= 72:  # LC_SEGMENT_64
             segname = slice_data[pos + 8:pos + 24].split(b"\x00", 1)[0].decode("ascii", "replace")
             vmaddr, vmsize, fileoff, filesize, _maxprot, initprot, nsects, _sflags = struct.unpack_from(
                 "<QQQQIIII", slice_data, pos + 24
@@ -794,6 +795,8 @@ def _load_macho(path: Path, data: bytes) -> LoadedImage:
             if segname == "__PAGEZERO" or (initprot == 0 and filesize == 0 and nsects == 0):
                 pos += cmdsize
                 continue
+            if filesize > 0 and fileoff + filesize > len(slice_data):
+                img.truncated_tables.append(f"segment:{segname}")
             img.segments.append(Segment(
                 name=segname,
                 vaddr=vmaddr,
@@ -806,6 +809,8 @@ def _load_macho(path: Path, data: bytes) -> LoadedImage:
             ))
             spos = pos + 72
             for _si in range(nsects):
+                if spos + 80 > pos + cmdsize or spos + 80 > len(slice_data):
+                    break
                 sectname = slice_data[spos:spos + 16].split(b"\x00", 1)[0].decode("ascii", "replace")
                 s_segname = slice_data[spos + 16:spos + 32].split(b"\x00", 1)[0].decode("ascii", "replace")
                 s_addr, s_size, s_off, _align, _reloff, _nreloc, s_flags = struct.unpack_from(
@@ -838,7 +843,7 @@ def _load_macho(path: Path, data: bytes) -> LoadedImage:
                             if rel_off:
                                 img.init_array.append(text_base + rel_off)
                 spos += 80
-        elif cmd == 0x2:  # LC_SYMTAB
+        elif cmd == 0x2 and cmdsize >= 24:  # LC_SYMTAB
             symtab_cmd = struct.unpack_from("<IIII", slice_data, pos + 8)
         elif cmd in (0x22, 0x80000022) and cmdsize >= 48:  # LC_DYLD_INFO / LC_DYLD_INFO_ONLY
             dyld_info_cmd = struct.unpack_from("<10I", slice_data, pos + 8)
@@ -862,20 +867,30 @@ def _load_macho(path: Path, data: bytes) -> LoadedImage:
 
     if symtab_cmd:
         symoff, nsyms, stroff, strsize = symtab_cmd
-        strtab = slice_data[stroff:stroff + strsize]
-        for i in range(min(nsyms, 500000)):
-            n_strx, n_type, _n_sect, _n_desc, n_value = struct.unpack_from("<IBBHQ", slice_data, symoff + i * 16)
-            if n_value > 0 and (n_type & 0x0E) == 0x0E and n_strx < len(strtab):
-                end = strtab.find(b"\x00", n_strx)
-                if end > n_strx:
-                    name = strtab[n_strx:end].decode("utf-8", "replace")
-                    img.symbols[name] = n_value
-                    img.addr_to_sym.setdefault(n_value, name)
+        if nsyms > 0 and (symoff >= len(slice_data) or symoff + min(nsyms, 500000) * 16 > len(slice_data) or stroff + strsize > len(slice_data)):
+            img.truncated_tables.append("LC_SYMTAB")
+        if symoff < len(slice_data) and stroff < len(slice_data):
+            strtab = slice_data[stroff:min(len(slice_data), stroff + strsize)]
+            max_avail = min(nsyms, 500000, max(0, (len(slice_data) - symoff) // 16))
+            for i in range(max_avail):
+                n_strx, n_type, _n_sect, _n_desc, n_value = struct.unpack_from("<IBBHQ", slice_data, symoff + i * 16)
+                if n_value > 0 and (n_type & 0x0E) == 0x0E and n_strx < len(strtab):
+                    end = strtab.find(b"\x00", n_strx)
+                    if end > n_strx:
+                        name = strtab[n_strx:end].decode("utf-8", "replace")
+                        img.symbols[name] = n_value
+                        img.addr_to_sym.setdefault(n_value, name)
     if dyld_info_cmd:
+        if any(off and sz and off + sz > len(slice_data) for off, sz in zip(dyld_info_cmd[0::2], dyld_info_cmd[1::2])):
+            img.truncated_tables.append("LC_DYLD_INFO")
         _parse_macho_dyld_info(slice_data, dyld_info_cmd, raw_segments, img, text_base=text_base)
     if exports_trie_cmd:
+        if exports_trie_cmd[0] and exports_trie_cmd[1] and exports_trie_cmd[0] + exports_trie_cmd[1] > len(slice_data):
+            img.truncated_tables.append("LC_DYLD_EXPORTS_TRIE")
         _parse_macho_exports_trie(slice_data, exports_trie_cmd[0], exports_trie_cmd[1], text_base, img)
     if chained_fixups_cmd:
+        if chained_fixups_cmd[0] and chained_fixups_cmd[1] and chained_fixups_cmd[0] + chained_fixups_cmd[1] > len(slice_data):
+            img.truncated_tables.append("LC_DYLD_CHAINED_FIXUPS")
         _parse_macho_chained_fixups(
             slice_data,
             chained_fixups_cmd[0],

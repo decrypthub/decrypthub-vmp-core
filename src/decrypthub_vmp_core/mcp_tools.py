@@ -17,7 +17,7 @@ from typing import Any, Callable
 from .binary_vmp import analyze_binary_vmp, inspect_binary_vmp
 from .cff_deflatten import deflatten_cff_function
 from .emu_bundle import snapshot_bundle_via_reader
-from .emu_stubs import _STACK_BASE, _STACK_SIZE
+from .emu_stubs import SUPPORTED_EXTERNAL_STUB_BUILTINS, _STACK_BASE, _STACK_SIZE
 from .emu_workbench import DEFAULT_SESSION_MANAGER, Arm64EmuWorkbench, SessionManager
 from .native_bridge import (
     get_native_status,
@@ -137,7 +137,13 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
                 "properties": {
                     "path": {"type": "string", "description": "Local path to ELF (.so) or Mach-O binary on PC"},
                     "use_cache": {"type": "boolean", "description": "Persist/reuse <binary>.dhidx.sqlite cache (default true)"},
-                    "detail": {"type": "boolean", "description": "Include full per-block x30 callsite disassembly (default false, compact summary)"},
+                    "detail": {
+                        "type": "boolean",
+                        "description": (
+                            "Include full per-block x30 callsite disassembly, full indirectBranches (up to 512 vs 24 compact), "
+                            "and full imports (up to 2000 vs 48 compact) (default false, compact summary)"
+                        ),
+                    },
                     "cluster_interpreter": {"type": ["string", "integer"], "description": "Optional interpreter symbol or hex VA to cluster all bl callsites"},
                 },
             },
@@ -303,7 +309,8 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
                     "external_stubs": {
                         "type": "object",
                         "description": (
-                            "Optional map of external `.so` symbol name -> stub spec (`{return, returnCstr, returnBytesHex, outMemWrites, builtin}`), "
+                            "Optional map of external `.so` symbol name -> stub spec (`{return, returnCstr, returnBytesHex, outMemWrites, builtin}`; "
+                            f"supported `builtin` values: {', '.join(SUPPORTED_EXTERNAL_STUB_BUILTINS)}), "
                             "patching GOT targets in-place and participating in `record_boundaries` / `replay_boundaries`."
                         ),
                     },
@@ -408,7 +415,13 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
                     "run_init_arrays": {"type": "boolean", "description": "Execute .init_array / __mod_init_func constructors before diffing (default false)"},
                     "run_jni_onload": {"type": "boolean", "description": "Invoke JNI_OnLoad before diffing (default false)"},
                     "jni_callbacks": {"type": "object", "description": "Optional JNI callback mocks"},
-                    "external_stubs": {"type": "object", "description": "Optional external symbol stub overrides"},
+                    "external_stubs": {
+                        "type": "object",
+                        "description": (
+                            "Optional external symbol stub overrides (`{return, returnCstr, returnBytesHex, outMemWrites, builtin}`; "
+                            f"supported `builtin` values: {', '.join(SUPPORTED_EXTERNAL_STUB_BUILTINS)})"
+                        ),
+                    },
                     "tracer_pid": {"type": "integer", "minimum": 0, "description": "Simulated /proc/self/status TracerPid (default 0)"},
                     "symbol": {"type": ["string", "integer"]},
                     "args_a": {"type": "array", "maxItems": 16},
@@ -546,7 +559,13 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
                     "run_init_arrays": {"type": "boolean", "description": "Execute .init_array / __mod_init_func constructors before oracle runs (default false)"},
                     "run_jni_onload": {"type": "boolean", "description": "Invoke JNI_OnLoad before oracle runs (default false)"},
                     "jni_callbacks": {"type": "object", "description": "Optional JNI callback mocks"},
-                    "external_stubs": {"type": "object", "description": "Optional external symbol stub overrides"},
+                    "external_stubs": {
+                        "type": "object",
+                        "description": (
+                            "Optional external symbol stub overrides (`{return, returnCstr, returnBytesHex, outMemWrites, builtin}`; "
+                            f"supported `builtin` values: {', '.join(SUPPORTED_EXTERNAL_STUB_BUILTINS)})"
+                        ),
+                    },
                     "tracer_pid": {"type": "integer", "minimum": 0, "description": "Simulated /proc/self/status TracerPid (default 0)"},
                     "symbol": {"type": ["string", "integer"], "description": "Target sign function symbol/VA (defaults to 6-arg ABI or custom arg_template)"},
                     "candidate_script": {"type": "string", "description": "Path to candidate Python re-implementation .py file"},
@@ -834,14 +853,20 @@ def dispatch_vmp_tool(
             extra_ranges=extras,
             meta={"source": f"{bridge.platform}-mcp-snapshot"},
         )
+        consistency_note = (
+            "Live memory segments are read at snapshot time while `regs` come from the caller's "
+            "breakpoint hit; capture the snapshot immediately upon hitting the breakpoint "
+            "(or while the target process/thread is paused) if stack or heap buffers mutate rapidly."
+        )
         cap_errs = (res.get("meta") or {}).get("captureErrors") or []
         if res.get("segmentCount", 0) == 0 and cap_errs:
             return {
                 "ok": False,
                 "error": f"all {len(cap_errs)} requested live memory range(s) failed to read (see meta.captureErrors)",
+                "consistencyNote": consistency_note,
                 **res,
             }
-        return {"ok": True, **res}
+        return {"ok": True, "consistencyNote": consistency_note, **res}
 
     if name == "vmp_emu_run":
         binary = args.get("binary")
@@ -1063,10 +1088,11 @@ def dispatch_vmp_tool(
                             nat_res["resumedCheckpointId"] = resume_ckpt_id
                         if close_session:
                             nat_res["sessionClosed"] = sm.close(session_id)
-                    if include_diag or "error" in nat_res:
+                    if include_diag or "error" in nat_res or nat_res.get("stopReason") == "signal_crash":
                         nat_res["diagnostics"] = collect_runtime_diagnostics()
                     _maybe_export_dhbox(nat_res)
-                    return {"ok": "error" not in nat_res, **nat_res}
+                    ok_flag = ("error" not in nat_res) and (nat_res.get("stopReason") != "signal_crash")
+                    return {"ok": ok_flag, **nat_res}
                 native_fallback_reason = fb_reason
             finally:
                 wb._record_boundaries = prev_rec_b
@@ -1164,10 +1190,10 @@ def dispatch_vmp_tool(
                 res["resumedCheckpointId"] = resume_ckpt_id
             if close_session:
                 res["sessionClosed"] = sm.close(session_id)
-        if include_diag or "error" in res:
+        if include_diag or "error" in res or res.get("stopReason") == "signal_crash":
             res["diagnostics"] = collect_runtime_diagnostics()
         _maybe_export_dhbox(res)
-        return {"ok": "error" not in res, **res}
+        return {"ok": ("error" not in res) and (res.get("stopReason") != "signal_crash"), **res}
 
     if name == "vmp_emu_dispatch":
         mode = str(args.get("mode") or "dispatch")
