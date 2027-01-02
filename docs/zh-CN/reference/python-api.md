@@ -91,7 +91,8 @@
 - `is_package_editable(package_name)` — 通过 PEP 610 `direct_url.json` 检测可编辑源码开发模式。
 - `detect_cli_install_method(cli_bin, *, env_var=None, package_name=None)` — 自动识别 `editable`、`uv`、`pipx` 或 `pip` 安装方式。
 - `should_allow_auto_upgrade(install_method, *, package_name=CORE_PACKAGE_NAME, force=False)` — 保护可编辑源码仓免遭自动 PyPI 升级覆写，并保留 `~/.decrypthub/vmp-patches/`。
-- `build_dual_upgrade_commands(method, main_package, ...)` 与 `run_dual_upgrade(...)` — 同步升级主 CLI 与 `decrypthub-vmp-core`（`uv --reinstall-package`、`pipx` + `pipx runpip`、`pip install --upgrade`）。
+- `build_dual_upgrade_commands(method, main_package, *, refresh_install=False, ...)` 与 `run_dual_upgrade(...)` — 同步升级主 CLI 与 `decrypthub-vmp-core`（`uv --reinstall-package`，遇到 `uv-receipt.toml` 版本钉死或 `"Nothing to upgrade"` 时自动回退 `uv tool install --upgrade --refresh` 并保留自定义镜像/Python 选项；`pipx` + `pipx runpip`；`pip install --upgrade`）。
+- `find_uv_tool_receipt(main_package, ...)`、`inspect_uv_tool_receipt(main_package, ...)` 与 `build_uv_reinstall_upgrade_command(main_package, ...)` — 解析 `uv-receipt.toml` 中的版本钉死/本地包来源/镜像配置并构造刷新缓存、解除钉死的 `uv tool install --upgrade --refresh` 命令。
 - `check_dual_package_updates(...)` 与 `build_mcp_update_notice(...)` — 并发双包版本检查与零阻塞结构化 `updateNotice` 构造器（供 MCP `initialize` / `quick_triage` 透传）。
 
 ---

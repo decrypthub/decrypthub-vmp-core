@@ -121,7 +121,7 @@ def _make_minimal_arm64_elf(
 
 
 def test_mcp_9_tool_invariant_platform_isolation_and_parity_schemas() -> None:
-    assert __version__ == "0.8.2"
+    assert __version__ == "0.8.3"
     assert len(VMP_TOOL_NAMES) == 9
 
     for plat in (None, "generic", "android", "ios"):

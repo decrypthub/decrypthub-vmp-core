@@ -71,10 +71,13 @@ from .pkg_updater import (
     DEFAULT_VERSION_SOURCES,
     build_dual_upgrade_commands,
     build_mcp_update_notice,
+    build_uv_reinstall_upgrade_command,
     check_dual_package_updates,
     compare_versions,
     detect_cli_install_method,
     fetch_latest_package_version,
+    find_uv_tool_receipt,
+    inspect_uv_tool_receipt,
     is_newer_version,
     is_package_editable,
     parse_latest_from_payload,
@@ -103,7 +106,7 @@ from .trace_analysis import (
     slice_trace_rows,
 )
 
-__version__ = "0.8.2"
+__version__ = "0.8.3"
 
 __all__ = [
     "__version__",
@@ -137,6 +140,7 @@ __all__ = [
     "build_dual_upgrade_commands",
     "build_mcp_update_notice",
     "build_sanitized_issue_report",
+    "build_uv_reinstall_upgrade_command",
     "check_dual_package_updates",
     "cluster_interpreter_calls",
     "collect_runtime_diagnostics",
@@ -150,11 +154,13 @@ __all__ = [
     "export_patch_pack",
     "export_tracedb",
     "fetch_latest_package_version",
+    "find_uv_tool_receipt",
     "fold_vm_stream",
     "generate_test_vectors",
     "get_default_overlay",
     "get_native_status",
     "index_macho_cfstrings",
+    "inspect_uv_tool_receipt",
     "install_patch_pack",
     "is_newer_version",
     "is_package_editable",

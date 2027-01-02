@@ -1,6 +1,6 @@
 [package]
 name = "dh_vmp_native"
-version = "0.8.2"
+version = "0.8.3"
 edition = "2021"
 description = "DecryptHub Native ARM64 Emulation, High-Speed Observation/Diff/DFA, and SSA Decompilation Engine"
 license = "MIT"

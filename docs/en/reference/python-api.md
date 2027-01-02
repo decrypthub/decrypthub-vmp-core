@@ -91,7 +91,8 @@ The top-level package `decrypthub_vmp_core` re-exports all stable public symbols
 - `is_package_editable(package_name)` — Detect PEP 610 `direct_url.json` editable developer checkouts.
 - `detect_cli_install_method(cli_bin, *, env_var=None, package_name=None)` — Detect `editable`, `uv`, `pipx`, or `pip` installation.
 - `should_allow_auto_upgrade(install_method, *, package_name=CORE_PACKAGE_NAME, force=False)` — Protect editable source checkouts from automatic PyPI overwrite while preserving `~/.decrypthub/vmp-patches/`.
-- `build_dual_upgrade_commands(method, main_package, ...)` & `run_dual_upgrade(...)` — Upgrade both the host CLI and `decrypthub-vmp-core` together (`uv --reinstall-package`, `pipx` + `pipx runpip`, `pip install --upgrade`).
+- `build_dual_upgrade_commands(method, main_package, *, refresh_install=False, ...)` & `run_dual_upgrade(...)` — Upgrade both the host CLI and `decrypthub-vmp-core` together (`uv --reinstall-package` with automatic `uv tool install --upgrade --refresh` fallback on pinned `uv-receipt.toml` / `"Nothing to upgrade"`, `pipx` + `pipx runpip`, `pip install --upgrade`).
+- `find_uv_tool_receipt(main_package, ...)`, `inspect_uv_tool_receipt(main_package, ...)`, & `build_uv_reinstall_upgrade_command(main_package, ...)` — Inspect `uv-receipt.toml` pins/local sources/index options and build a cache-refreshing unpinning `uv tool install --upgrade --refresh` command.
 - `check_dual_package_updates(...)` & `build_mcp_update_notice(...)` — Concurrent dual-package check and non-blocking structured `updateNotice` builder for MCP `initialize` / `quick_triage`.
 
 ---

@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.8.3] — 2027-01-02
+
+### Fixed
+- **Automatic `uv tool` unpin/refresh fallback in `pkg_updater.py`**:
+  - Added `find_uv_tool_receipt()`, `inspect_uv_tool_receipt()`, `build_uv_reinstall_upgrade_command()`, and `run_dual_upgrade()` so `adh update` / `idh update` no longer stall silently with `"Nothing to upgrade"` when `uv-receipt.toml` pins an exact version (`==ver`) or local wheel path or hits stale uv index caches.
+  - Preserves original `--python`, `--default-index`, `--index`, and `--with` receipt options while keeping `build_dual_upgrade_commands("uv", ...)` 100% backward-compatible.
+
+---
+
 ## [0.8.2] — 2027-01-02
 
 ### Fixed
