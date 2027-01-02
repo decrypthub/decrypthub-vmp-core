@@ -23,18 +23,23 @@ from typing import Any
 try:
     from capstone import CS_ARCH_ARM64, CS_MODE_ARM, Cs
     from unicorn import (
+        UC_ARCH_ARM64,
         UC_HOOK_CODE,
         UC_HOOK_MEM_READ_UNMAPPED,
         UC_HOOK_MEM_WRITE_UNMAPPED,
+        UC_MODE_ARM,
+        Uc,
         arm64_const as A,
     )
     _XREGS_ALL = [getattr(A, f"UC_ARM64_REG_X{i}") for i in range(29)]
 except ImportError:  # pragma: no cover
     CS_ARCH_ARM64 = CS_MODE_ARM = Cs = None  # type: ignore[assignment]
+    UC_ARCH_ARM64 = UC_MODE_ARM = Uc = None  # type: ignore[assignment]
     UC_HOOK_CODE = UC_HOOK_MEM_READ_UNMAPPED = UC_HOOK_MEM_WRITE_UNMAPPED = 0
     A = None  # type: ignore[assignment]
     _XREGS_ALL = []
 
+from .binary_vmp import _infer_live_dump_slide, _resolve_call_target_symbol
 from .emu_stubs import _IMG_BASE, _SENTINEL, _STACK_BASE, _STACK_SIZE
 from .emu_workbench import Arm64EmuWorkbench
 
@@ -158,26 +163,106 @@ def _disasm_func_blocks(
     const_reg_vas: dict[str, int] = {}
     cmp_bounds: dict[str, int] = {}
     deferred_brs: list[int] = []
+    indirect_methods: dict[int, str] = {}
+    live_slide = _infer_live_dump_slide(wb.img) if wb.img is not None else 0
 
     def _canon_r(tok: str) -> str:
         t = tok.strip().lower()
         return ("x" + t[1:]) if (t.startswith("w") and t[1:].isdigit()) else t
 
-    def _try_resolve_jt_at(br_pc: int) -> list[int]:
-        """Resolve Clang/LLVM ARM64 PC-relative jump table feeding `br xT` at `br_pc`."""
-        # Collect up to 10 consecutive instructions ending at br_pc
+    def _is_valid_code_target(t_va: int, br_pc: int) -> bool:
+        if t_va == br_pc or not (lo_bound <= t_va < hi_bound) or (t_va & 3):
+            return False
+        try:
+            r4 = bytes(wb.uc.mem_read(t_va, 4))
+        except Exception:
+            r4 = wb.img.read_va(t_va - wb.image_slide, 4) if wb.img is not None else None
+        if not r4 or len(r4) < 4:
+            return False
+        dis_t = list(wb.md.disasm(r4, t_va))
+        return bool(dis_t and dis_t[0].mnemonic.lower() not in {"udf", "brk", "hlt"})
+
+    # Lazily allocated scratch Unicorn instance for fast, fault-isolated dispatch-tail micro-evaluation
+    # (never mutates `wb.uc`, maps data/jump-table pages on demand from `wb.uc`/`wb.img`).
+    tail_uc_box: dict[str, Any] = {"uc": None, "mapped": set(), "sp0": 0x7F008000}
+
+    def _get_tail_uc() -> Any:
+        if tail_uc_box["uc"] is not None:
+            return tail_uc_box["uc"]
+        if Uc is None:
+            return None
+        t_uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+        s_base = 0x7F000000
+        t_uc.mem_map(s_base, 0x10000)
+        mapped: set[int] = {s_base + i * 0x1000 for i in range(16)}
+
+        def _map_page(va_any: int) -> bool:
+            pg = va_any & ~0xFFF
+            if pg in mapped:
+                return True
+            if len(mapped) >= 512:
+                return False
+            try:
+                t_uc.mem_map(pg, 0x1000)
+                blob: bytes | None = None
+                try:
+                    blob = bytes(wb.uc.mem_read(pg, 0x1000))
+                except Exception:
+                    if wb.img is not None:
+                        blob = wb.img.read_va(pg - wb.image_slide, 0x1000)
+                if blob:
+                    t_uc.mem_write(pg, blob)
+                mapped.add(pg)
+                return True
+            except Exception:
+                return False
+
+        def _on_tail_unmap(_u: Any, _acc: int, addr: int, _sz: int, _val: int, _ud: Any) -> bool:
+            return _map_page(addr)
+
+        t_uc.hook_add(UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED, _on_tail_unmap)
+        for pg in range(lo_bound & ~0xFFF, (hi_bound + 0xFFF) & ~0xFFF, 0x1000):
+            _map_page(pg)
+        tail_uc_box["uc"] = t_uc
+        tail_uc_box["mapped"] = mapped
+        return t_uc
+
+    def _normalize_candidate_target(val: int, br_pc: int) -> int | None:
+        clean = val & 0x0000FFFFFFFFFFFF
+        if _is_valid_code_target(clean, br_pc):
+            return clean
+        if live_slide > 0 and clean > live_slide and _is_valid_code_target(clean - live_slide, br_pc):
+            return clean - live_slide
+        return None
+
+    def _collect_block_tail(br_pc: int, max_insns: int = 28) -> list[tuple[int, str, str]]:
         win: list[tuple[int, str, str]] = []
         p_c = br_pc
-        while p_c in insns and len(win) < 10:
-            win.append((p_c, insns[p_c][0], insns[p_c][1]))
+        while p_c in insns and len(win) < max_insns:
+            m_c, o_c = insns[p_c]
+            if p_c != br_pc and (
+                m_c in {"bl", "blr", "blraa", "blrab", "b", "br", "braa", "brab", "braaz", "brabz", "ret", "retaa", "retab", "svc", "udf", "brk"}
+                or m_c.startswith("b.")
+                or m_c in {"cbz", "cbnz", "tbz", "tbnz"}
+            ):
+                break
+            win.append((p_c, m_c, o_c))
             p_c -= 4
         win.reverse()
+        return win
+
+    def _try_resolve_jt_at(br_pc: int) -> tuple[list[int], str]:
+        """Resolve ARM64 jump-table or MBA-computed `br`/`braa` dispatch tail feeding `br_pc`."""
+        win = _collect_block_tail(br_pc, max_insns=28)
         if not win:
-            return []
+            return [], ""
         br_ops = [x.strip() for x in win[-1][2].split(",")]
         tgt_reg = _canon_r(br_ops[0]) if br_ops else ""
-        if not tgt_reg:
-            return []
+        if not tgt_reg or not (tgt_reg.startswith("x") and tgt_reg[1:].isdigit()):
+            return [], ""
+        tgt_reg_idx = int(tgt_reg[1:])
+
+        # 1. Fast static PC-relative jump table decoder (`adr` + `ldrb/ldrh/ldrsw/ldr [xTab, xIdx]` + `add`)
         base_va: int | None = None
         tab_reg: str | None = None
         idx_reg: str | None = None
@@ -196,34 +281,131 @@ def _disasm_func_blocks(
                 if mm:
                     tab_reg = _canon_r(mm.group(1))
                     idx_reg = _canon_r(mm.group(2))
-                    elem_sz = 1 if m_w in {"ldrb", "ldrsb"} else (2 if m_w in {"ldrh", "ldrsh"} else 4)
+                    if m_w in {"ldrb", "ldrsb"}:
+                        elem_sz = 1
+                    elif m_w in {"ldrh", "ldrsh"}:
+                        elem_sz = 2
+                    elif m_w == "ldr" and parts[0].startswith("x"):
+                        elem_sz = 8
+                    else:
+                        elem_sz = 4
                     signed = m_w in {"ldrsb", "ldrsh", "ldrsw"}
             elif m_w == "add" and len(parts) >= 3 and _canon_r(parts[0]) == tgt_reg and _canon_r(parts[1]) == tgt_reg:
                 if len(parts) >= 4:
                     sh_m = re.search(r"#(\d+|0x[0-9a-f]+)", parts[3])
                     if sh_m:
                         shift = int(sh_m.group(1), 0)
-        if base_va is None or tab_reg is None or idx_reg is None or elem_sz == 0:
-            return []
-        tab_va = const_reg_vas.get(tab_reg)
-        if tab_va is None:
-            return []
-        bound = cmp_bounds.get(idx_reg)
-        n_entries = (bound + 1) if (bound is not None and 1 <= bound <= 128) else 64
-        out_tgts: list[int] = []
-        for idx_i in range(n_entries):
+
+        if base_va is not None and tab_reg is not None and idx_reg is not None and elem_sz in (1, 2, 4):
+            tab_va = const_reg_vas.get(tab_reg)
+            if tab_va is not None:
+                bound = cmp_bounds.get(idx_reg)
+                n_entries = (bound + 1) if (bound is not None and 1 <= bound <= 128) else 64
+                out_tgts: list[int] = []
+                for idx_i in range(n_entries):
+                    try:
+                        raw_e = bytes(wb.uc.mem_read(tab_va + idx_i * elem_sz, elem_sz))
+                    except Exception:
+                        break
+                    val_e = int.from_bytes(raw_e, "little", signed=signed)
+                    t_va = (base_va + (val_e << shift)) & 0xFFFFFFFFFFFFFFFF
+                    if _is_valid_code_target(t_va, br_pc):
+                        if t_va not in out_tgts:
+                            out_tgts.append(t_va)
+                    elif bound is None:
+                        break
+                if out_tgts:
+                    return out_tgts, "static_jump_table"
+
+        # 2. Fault-isolated Unicorn tail micro-evaluation:
+        #    Handles Taobao SecurityGuard MBA computed `br` (`adr + ldrsw #lit + eor/mvn/sub + [sp/x29] key + br`),
+        #    Xiaohongshu/Hikari encrypted jump tables (`csel` + `ldr [xTab, wIdx, uxtw #3] + mov/movk + add + br`),
+        #    and general indexed jump-table sweeps!
+        t_uc = _get_tail_uc()
+        if t_uc is None:
+            return [], ""
+        sp0 = tail_uc_box["sp0"]
+
+        csel_cond: str | None = None
+        for _pc_w, m_w, o_w in win[:-1]:
+            if m_w in {"csel", "csinc", "csinv", "csneg"}:
+                c_tok = o_w.split(",")[-1].strip().lower()
+                if c_tok in _ARM64_COND_NZCV:
+                    csel_cond = c_tok
+
+        cand_starts: list[int] = []
+        for idx_w in range(len(win) - 2, -1, -1):
+            mw = win[idx_w][1]
+            if mw in {"csel", "csinc", "csinv", "csneg"}:
+                cand_starts.append(win[max(0, idx_w - 4)][0])
+                break
+        for idx_w in range(len(win) - 2, -1, -1):
+            if win[idx_w][1] == "adr" and br_pc - win[idx_w][0] <= 64:
+                cand_starts.append(win[max(0, idx_w - 5)][0])
+                cand_starts.append(win[max(0, idx_w - 3)][0])
+                break
+        cand_starts.append(win[0][0])
+
+        nzcv_runs = list(_ARM64_COND_NZCV[csel_cond]) if csel_cond else [0]
+        reg_seed_map: dict[int, int] = {}
+        for rname, rva in const_reg_vas.items():
+            if rname.startswith("x") and rname[1:].isdigit():
+                ri = int(rname[1:])
+                if 0 <= ri < 31:
+                    reg_seed_map[ri] = rva
+
+        def _exec_tail(st_pc: int, nzcv_val: int, extra_regs: dict[int, int] | None = None) -> int | None:
+            for r_i in range(31):
+                val_r = reg_seed_map.get(r_i, 0)
+                if extra_regs and r_i in extra_regs:
+                    val_r = extra_regs[r_i]
+                t_uc.reg_write(getattr(A, f"UC_ARM64_REG_X{r_i}"), val_r)
+            t_uc.reg_write(A.UC_ARM64_REG_SP, sp0)
+            t_uc.reg_write(A.UC_ARM64_REG_X29, sp0 + 0x200)
+            t_uc.reg_write(A.UC_ARM64_REG_NZCV, nzcv_val)
+            t_uc.mem_write(sp0 - 0x400, b"\x00" * 0x800)
             try:
-                raw_e = bytes(wb.uc.mem_read(tab_va + idx_i * elem_sz, elem_sz))
+                t_uc.emu_start(st_pc, br_pc, count=64)
             except Exception:
-                break
-            val_e = int.from_bytes(raw_e, "little", signed=signed)
-            t_va = (base_va + (val_e << shift)) & 0xFFFFFFFFFFFFFFFF
-            if lo_bound <= t_va < hi_bound and (t_va & 3) == 0:
-                if t_va not in out_tgts:
-                    out_tgts.append(t_va)
-            elif bound is None:
-                break
-        return out_tgts
+                pass
+            raw_tgt = int(t_uc.reg_read(getattr(A, f"UC_ARM64_REG_X{tgt_reg_idx}")))
+            return _normalize_candidate_target(raw_tgt, br_pc)
+
+        resolved: list[int] = []
+        for st_pc in dict.fromkeys(cand_starts):
+            for nz in nzcv_runs:
+                tgt_va = _exec_tail(st_pc, nz)
+                if tgt_va is not None and tgt_va not in resolved:
+                    resolved.append(tgt_va)
+            if resolved:
+                return resolved, ("tail_csel_fork" if csel_cond and len(resolved) >= 2 else "tail_micro_eval")
+
+        # 3. Variable-index register-indexed jump-table sweep (e.g. switch/CFF `ldr [xTab, wIdx, uxtw #3]; add/xor; br`)
+        if tab_reg is not None and idx_reg is not None and tab_reg in const_reg_vas and idx_reg.startswith("x") and idx_reg[1:].isdigit():
+            idx_reg_num = int(idx_reg[1:])
+            ldr_start = win[0][0]
+            for pc_w, m_w, o_w in win[:-1]:
+                if m_w in {"ldrb", "ldrsb", "ldrh", "ldrsh", "ldrsw", "ldr"} and "[" in o_w:
+                    ldr_start = pc_w
+                    break
+            bound = cmp_bounds.get(idx_reg)
+            n_sweep = (bound + 1) if (bound is not None and 1 <= bound <= 128) else 64
+            swept: list[int] = []
+            misses = 0
+            for idx_i in range(n_sweep):
+                tgt_va = _exec_tail(ldr_start, 0, extra_regs={idx_reg_num: idx_i})
+                if tgt_va is not None:
+                    misses = 0
+                    if tgt_va not in swept:
+                        swept.append(tgt_va)
+                else:
+                    misses += 1
+                    if bound is None and misses >= 4:
+                        break
+            if swept:
+                return swept, "indexed_table_sweep"
+
+        return [], ""
 
     while q and len(insns) < max_func_bytes // 4:
         pc = q.popleft()
@@ -286,13 +468,14 @@ def _disasm_func_blocks(
                 break
             cur += 4
 
-        # Resolve any newly reached indirect `br` jump tables right away and continue BFS!
+        # Resolve any newly reached indirect `br` jump tables / MBA dispatch tails right away and continue BFS!
         while deferred_brs:
             br_pc = deferred_brs.pop()
             if br_pc not in indirect_succs:
-                jt_tgts = _try_resolve_jt_at(br_pc)
+                jt_tgts, jt_method = _try_resolve_jt_at(br_pc)
                 if jt_tgts:
                     indirect_succs[br_pc] = jt_tgts
+                    indirect_methods[br_pc] = jt_method
                     for t_va in jt_tgts:
                         leaders.add(t_va)
                         if t_va not in seen_pc:
@@ -338,14 +521,19 @@ def _disasm_func_blocks(
                 break
             cur += 4
         if blk_insns:
-            blocks[start] = {
+            end_pc = blk_insns[-1][0]
+            blk_entry: dict[str, Any] = {
                 "start": start,
-                "end": blk_insns[-1][0],
+                "end": end_pc,
                 "insns": blk_insns,
                 "succs": succs,
                 "preds": [],
                 "isRet": is_ret,
             }
+            if end_pc in indirect_succs:
+                blk_entry["indirectTargets"] = list(indirect_succs[end_pc])
+                blk_entry["indirectMethod"] = indirect_methods.get(end_pc, "dynamic_trace")
+            blocks[start] = blk_entry
 
     for start, blk in blocks.items():
         for s in blk["succs"]:
@@ -503,6 +691,37 @@ def _is_opaque_parity_fork(blk_info: dict[str, Any], fork_pc: int, mnem: str, op
     return None
 
 
+def _detect_x30_ret_dispatcher_in_insns(blk_insns: list[tuple[int, str, str]]) -> dict[str, Any] | None:
+    """Detect Meituan-style `x30`-return-table OLLVM dispatcher inside a block ending in `ret`:
+    e.g. `ldr wN, [x30, wM, uxtw #2]; add x30, x30, wN, uxtw; ...; ret`.
+    """
+    if not blk_insns:
+        return None
+    last_pc, last_m, _last_o = blk_insns[-1]
+    if last_m not in {"ret", "retaa", "retab"}:
+        return None
+    tail = blk_insns[-10:-1]
+    table_insn: str | None = None
+    add_insn: str | None = None
+    for pc_i, m_i, o_i in tail:
+        ol = o_i.lower()
+        if m_i.startswith(("ldr", "ldur")) and ("[x30," in ol or "[lr," in ol or "[x30]" in ol or "[lr]" in ol):
+            table_insn = f"{pc_i:#x}: {m_i} {o_i}".strip()
+        if m_i in {"add", "adds", "sub", "subs"} and (
+            ol.startswith(("x30, x30,", "lr, lr,", "x30, lr,", "lr, x30,"))
+            or (table_insn is not None and ol.startswith(("x30,", "lr,")))
+        ):
+            add_insn = f"{pc_i:#x}: {m_i} {o_i}".strip()
+    if add_insn is not None and (table_insn is not None or "x30" in add_insn):
+        return {
+            "retVa": last_pc,
+            "tableInsn": table_insn,
+            "addInsn": add_insn,
+            "disasm": [f"{p:#x}: {m} {o}".strip() for p, m, o in blk_insns[-8:]],
+        }
+    return None
+
+
 def _detect_cff_candidates(
     blocks: dict[int, dict[str, Any]],
     entry_va: int,
@@ -523,6 +742,28 @@ def _detect_cff_candidates(
         if not _is_spine_block(blk):
             continue
         spine = _expand_spine(blocks, entry_va, va)
+        # Guard against simple counted/copy/init loops (e.g. arg-copy loop with `subs; add; b.eq; ldr; bl memcpy; b header`):
+        # A genuine CFF switch-hub either has an indirect `br` jump table, >= 2 distinct back-edges returning
+        # to the hub, OR >= 3 non-spine outgoing target blocks dispatched from the switch spine.
+        has_indirect_in_spine = any(
+            m in {"br", "braa", "brab", "braaz", "brabz"}
+            for sp in spine
+            for _, m, _ in blocks[sp]["insns"]
+        )
+        back_preds = [p for p in blk["preds"] if p >= va and p not in spine]
+        spine_exits = {s for sp in spine for s in blocks[sp]["succs"] if s not in spine}
+        if not has_indirect_in_spine:
+            # Simple 1-backedge loop with <= 2 exits (loop body + loop exit): NOT a CFF switch-hub!
+            if len(back_preds) <= 1 and len(spine_exits) <= 2:
+                continue
+            # Tiny copy/init loop whose back-edge bodies are <= 8 insns with `bl` calls and <= 2 exits
+            if len(spine_exits) <= 2 and back_preds and all(
+                len(blocks[bp]["insns"]) <= 8
+                and any(m in {"bl", "blr", "blraa", "blrab"} for _, m, _ in blocks[bp]["insns"])
+                for bp in back_preds
+                if bp in blocks
+            ):
+                continue
         score = n_preds * 4 + n_back * 6 + len(spine) * 3
         cands.append((va, spine, score))
     cands.sort(key=lambda item: (-item[2], item[0]))
@@ -605,19 +846,19 @@ def deflatten_cff_function(
         raise ValueError(f"Could not disassemble ARM64 blocks at {hex(entry_va)}")
 
     cands = _detect_cff_candidates(blocks, entry_va, override_dispatcher_va=override_disp)
-    # Dynamic fallback for obfuscated / computed / encrypted jump-table CFF dispatchers where static
-    # jump-table decoding could not recover `br xR` targets: trace diverse seeds to harvest `br -> target`.
-    if not cands and any(
-        blk["insns"] and blk["insns"][-1][1] in {"br", "braa", "brab", "braaz", "brabz"}
+    # Dynamic fallback ONLY for unresolved indirect `br` blocks where neither static jump-table
+    # decoding nor fault-isolated tail micro-evaluation could recover `br xR` targets.
+    unresolved_br_pcs = {
+        blk["insns"][-1][0]
         for blk in blocks.values()
-    ):
+        if blk["insns"]
+        and blk["insns"][-1][1] in {"br", "braa", "brab", "braaz", "brabz"}
+        and not blk.get("indirectTargets")
+    }
+    if not cands and unresolved_br_pcs:
         lo_dyn = max(0x1000, entry_va - 4096)
         hi_dyn = entry_va + max_func_bytes
-        br_pcs = {
-            blk["insns"][-1][0]
-            for blk in blocks.values()
-            if blk["insns"] and blk["insns"][-1][1] in {"br", "braa", "brab", "braaz", "brabz"}
-        }
+        br_pcs = unresolved_br_pcs
         dyn_targets: dict[int, set[int]] = {}
         snap_dyn = wb.capture_clean_state()
         sp_dyn = _STACK_BASE + _STACK_SIZE - 0x4000
@@ -656,7 +897,272 @@ def deflatten_cff_function(
             )
             cands = _detect_cff_candidates(blocks, entry_va, override_dispatcher_va=override_disp)
 
+    def _build_indirect_jump_table_report() -> dict[str, Any]:
+        # BFS reachable blocks from entry_va using direct + resolved indirect edges
+        reach_order: list[int] = []
+        reach_seen: set[int] = set()
+        rq: deque[int] = deque([entry_va])
+        while rq:
+            bva = rq.popleft()
+            if bva in reach_seen or bva not in blocks:
+                continue
+            reach_seen.add(bva)
+            reach_order.append(bva)
+            for sv in blocks[bva]["succs"]:
+                if sv not in reach_seen and sv in blocks:
+                    rq.append(sv)
+
+        cfg_edges_ind: list[dict[str, Any]] = []
+        indirect_dispatchers_out: list[dict[str, Any]] = []
+        call_counts: dict[int, list[int]] = {}
+        total_calls = 0
+        total_br_blks = 0
+        real_blocks_ind: list[dict[str, Any]] = []
+        lin_disasm_ind: list[str] = []
+
+        for bva in reach_order:
+            blk = blocks[bva]
+            b_insns = blk["insns"]
+            last_pc, last_m, last_o = b_insns[-1]
+            is_br = last_m in {"br", "braa", "brab", "braaz", "brabz"}
+            if is_br:
+                total_br_blks += 1
+            if blk.get("indirectTargets"):
+                indirect_dispatchers_out.append({
+                    "brVa": hex(last_pc),
+                    "brFileVa": hex(_to_fva(last_pc)),
+                    "blockStartFileVa": hex(_to_fva(bva)),
+                    "method": blk.get("indirectMethod", "tail_micro_eval"),
+                    "targets": [hex(_to_fva(t)) for t in blk["indirectTargets"]],
+                })
+
+            blk_calls: list[dict[str, Any]] = []
+            for pc_i, m_i, o_i in b_insns:
+                if m_i == "bl" or (m_i == "b" and (_parse_branch_target(o_i) not in blocks)):
+                    ct = _parse_branch_target(o_i)
+                    if ct is not None:
+                        ct_fva = _to_fva(ct)
+                        csym = _resolve_call_target_symbol(wb.img, ct_fva) if wb.img is not None else None
+                        call_counts.setdefault(ct, []).append(pc_i)
+                        total_calls += 1
+                        blk_calls.append({
+                            "callsiteFileVa": hex(_to_fva(pc_i)),
+                            "targetFileVa": hex(ct_fva),
+                            **({"symbol": csym} if csym else {}),
+                        })
+
+            if is_br and blk.get("indirectTargets"):
+                ind_tgts = blk["indirectTargets"]
+                for t_idx, t_va in enumerate(ind_tgts):
+                    cond_str = "indirect" if len(ind_tgts) == 1 else f"indirect[{t_idx}]"
+                    cfg_edges_ind.append({
+                        "fromVa": hex(bva),
+                        "fromFileVa": hex(_to_fva(bva)),
+                        "toVa": hex(t_va),
+                        "toFileVa": hex(_to_fva(t_va)),
+                        "condition": cond_str,
+                        "via": blk.get("indirectMethod", "tail_micro_eval"),
+                        "branchSiteFileVa": hex(_to_fva(last_pc)),
+                    })
+            elif last_m.startswith("b.") or last_m in {"cbz", "cbnz", "tbz", "tbnz"}:
+                btgt = _parse_branch_target(last_o)
+                ft_va = last_pc + 4
+                cond_tag = last_m[2:] if last_m.startswith("b.") else last_m
+                for sv in blk["succs"]:
+                    lbl = f"true:{cond_tag}" if sv == btgt else (f"false:!{cond_tag}" if sv == ft_va else "branch")
+                    cfg_edges_ind.append({
+                        "fromVa": hex(bva),
+                        "fromFileVa": hex(_to_fva(bva)),
+                        "toVa": hex(sv),
+                        "toFileVa": hex(_to_fva(sv)),
+                        "condition": lbl,
+                        "branchSiteFileVa": hex(_to_fva(last_pc)),
+                    })
+            else:
+                for sv in blk["succs"]:
+                    cfg_edges_ind.append({
+                        "fromVa": hex(bva),
+                        "fromFileVa": hex(_to_fva(bva)),
+                        "toVa": hex(sv),
+                        "toFileVa": hex(_to_fva(sv)),
+                        "condition": "unconditional",
+                    })
+
+            lines = [f"{_to_fva(pc):#x}: {m} {o}".strip() for pc, m, o in b_insns]
+            real_blocks_ind.append({
+                "va": hex(bva),
+                "fileVa": hex(_to_fva(bva)),
+                "endFileVa": hex(_to_fva(blk["end"])),
+                "insnCount": len(lines),
+                "isEntry": bva == entry_va,
+                "isReturn": bool(blk["isRet"]),
+                **({"calls": blk_calls} if blk_calls else {}),
+                **({"resolvedIndirectTargets": [hex(_to_fva(t)) for t in blk["indirectTargets"]]} if blk.get("indirectTargets") else {}),
+                "disasm": lines[:32],
+            })
+            if len(lin_disasm_ind) < 400:
+                lin_disasm_ind.append(f"; === Block {_to_fva(bva):#x} ===")
+                lin_disasm_ind.extend(lines)
+
+        resolved_calls_out: list[dict[str, Any]] = []
+        for ct_va, sites in sorted(call_counts.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            ct_fva = _to_fva(ct_va)
+            csym = _resolve_call_target_symbol(wb.img, ct_fva) if wb.img is not None else None
+            resolved_calls_out.append({
+                "targetVa": hex(ct_va),
+                "targetFileVa": hex(ct_fva),
+                "symbol": csym,
+                "callCount": len(sites),
+                "callsites": [hex(_to_fva(s)) for s in sites[:8]],
+            })
+
+        ind_report: dict[str, Any] = {
+            "target": hex(entry_va),
+            "targetFileVa": hex(_to_fva(entry_va)),
+            "cffDetected": True,
+            "cffStyle": "indirect_jump_table",
+            "totalStaticBlocks": len(blocks),
+            "realBlockCount": len(real_blocks_ind),
+            "indirectBranchCount": total_br_blks,
+            "resolvedIndirectBranchCount": len(indirect_dispatchers_out),
+            "indirectDispatchers": indirect_dispatchers_out,
+            "totalCalls": total_calls,
+            "uniqueCallTargets": len(resolved_calls_out),
+            "resolvedCalls": resolved_calls_out[:128],
+            "backboneBlockCount": len(indirect_dispatchers_out),
+            "backboneFileVas": [d["brFileVa"] for d in indirect_dispatchers_out],
+            "cfgEdgeCount": len(cfg_edges_ind),
+            "cfgEdges": cfg_edges_ind,
+            "realBlocks": real_blocks_ind,
+            "linearizedDisasm": lin_disasm_ind[:400],
+        }
+        if out_dir is not None:
+            od = Path(out_dir).expanduser().resolve()
+            od.mkdir(parents=True, exist_ok=True)
+            ida_script = _write_deflatten_ida_script(od, ind_report)
+            rep_path = od / "deflatten_report.json"
+            rep_path.write_text(json.dumps(ind_report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            ind_report["files"] = {"idaScript": ida_script, "report": str(rep_path)}
+        return ind_report
+
+    def _detect_x30_ret_dispatchers_in_func() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        inline_disps: list[dict[str, Any]] = []
+        bl_callsites: list[dict[str, Any]] = []
+        checked_callees: dict[int, dict[str, Any] | None] = {}
+        for bva, blk in blocks.items():
+            hit = _detect_x30_ret_dispatcher_in_insns(blk["insns"])
+            if hit is not None:
+                inline_disps.append({
+                    "blockStartVa": hex(bva),
+                    "blockStartFileVa": hex(_to_fva(bva)),
+                    "retVa": hex(hit["retVa"]),
+                    "retFileVa": hex(_to_fva(hit["retVa"])),
+                    "tableInsn": hit["tableInsn"],
+                    "addInsn": hit["addInsn"],
+                    "disasm": hit["disasm"],
+                })
+            for pc_i, m_i, o_i in blk["insns"]:
+                if m_i != "bl":
+                    continue
+                ct = _parse_branch_target(o_i)
+                if ct is None:
+                    continue
+                if ct not in checked_callees:
+                    callee_insns: list[tuple[int, str, str]] = []
+                    try:
+                        raw_c = bytes(wb.uc.mem_read(ct, 40))
+                        for ci in wb.md.disasm(raw_c, ct):
+                            cm = ci.mnemonic.lower()
+                            callee_insns.append((ci.address, cm, ci.op_str.strip()))
+                            if cm in {"ret", "retaa", "retab", "b", "br"}:
+                                break
+                    except Exception:
+                        pass
+                    checked_callees[ct] = _detect_x30_ret_dispatcher_in_insns(callee_insns)
+                callee_hit = checked_callees[ct]
+                if callee_hit is not None:
+                    bl_callsites.append({
+                        "callsiteVa": hex(pc_i),
+                        "callsiteFileVa": hex(_to_fva(pc_i)),
+                        "dispatcherVa": hex(ct),
+                        "dispatcherFileVa": hex(_to_fva(ct)),
+                        "tableInsn": callee_hit["tableInsn"],
+                        "addInsn": callee_hit["addInsn"],
+                    })
+        return inline_disps, bl_callsites
+
+    def _build_x30_ret_table_report(
+        x30_disps: list[dict[str, Any]],
+        x30_callsites: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        real_blocks_x30: list[dict[str, Any]] = []
+        lin_disasm_x30: list[str] = []
+        cfg_edges_x30: list[dict[str, Any]] = []
+        for bva in sorted(blocks):
+            blk = blocks[bva]
+            lines = [f"{_to_fva(pc):#x}: {m} {o}".strip() for pc, m, o in blk["insns"]]
+            real_blocks_x30.append({
+                "va": hex(bva),
+                "fileVa": hex(_to_fva(bva)),
+                "endFileVa": hex(_to_fva(blk["end"])),
+                "insnCount": len(lines),
+                "isEntry": bva == entry_va,
+                "isReturn": bool(blk["isRet"]) and not any(d["blockStartVa"] == hex(bva) for d in x30_disps),
+                "disasm": lines[:32],
+            })
+            if len(lin_disasm_x30) < 400:
+                lin_disasm_x30.append(f"; === Block {_to_fva(bva):#x} ===")
+                lin_disasm_x30.extend(lines)
+            for sv in blk["succs"]:
+                cfg_edges_x30.append({
+                    "fromVa": hex(bva),
+                    "fromFileVa": hex(_to_fva(bva)),
+                    "toVa": hex(sv),
+                    "toFileVa": hex(_to_fva(sv)),
+                    "condition": "direct",
+                })
+        backbone_fvas = [d["retFileVa"] for d in x30_disps] + [c["callsiteFileVa"] for c in x30_callsites]
+        x30_rep: dict[str, Any] = {
+            "target": hex(entry_va),
+            "targetFileVa": hex(_to_fva(entry_va)),
+            "cffDetected": True,
+            "cffStyle": "x30_ret_table",
+            "totalStaticBlocks": len(blocks),
+            "realBlockCount": len(real_blocks_x30),
+            "x30RetDispatchers": x30_disps,
+            **({"x30InlineCallsites": x30_callsites} if x30_callsites else {}),
+            "backboneBlockCount": len(backbone_fvas),
+            "backboneFileVas": backbone_fvas,
+            "cfgEdgeCount": len(cfg_edges_x30),
+            "cfgEdges": cfg_edges_x30,
+            "realBlocks": real_blocks_x30,
+            "linearizedDisasm": lin_disasm_x30[:400],
+        }
+        if out_dir is not None:
+            od = Path(out_dir).expanduser().resolve()
+            od.mkdir(parents=True, exist_ok=True)
+            ida_script = _write_deflatten_ida_script(od, x30_rep)
+            rep_path = od / "deflatten_report.json"
+            rep_path.write_text(json.dumps(x30_rep, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            x30_rep["files"] = {"idaScript": ida_script, "report": str(rep_path)}
+        return x30_rep
+
+    indirect_blks = [blk for blk in blocks.values() if blk.get("indirectTargets")]
+    x30_disps, x30_callsites = _detect_x30_ret_dispatchers_in_func()
+    max_hub_back = max(
+        (sum(1 for p in blocks[dv]["preds"] if p >= dv) for dv, _, _ in cands),
+        default=0,
+    )
+    if override_disp is None and len(indirect_blks) >= 2 and max_hub_back < 3:
+        return _build_indirect_jump_table_report()
+    if override_disp is None and (x30_disps or x30_callsites) and max_hub_back < 3:
+        return _build_x30_ret_table_report(x30_disps, x30_callsites)
+
     if not cands:
+        if indirect_blks:
+            return _build_indirect_jump_table_report()
+        if x30_disps or x30_callsites:
+            return _build_x30_ret_table_report(x30_disps, x30_callsites)
         return {
             "target": hex(entry_va),
             "targetFileVa": hex(_to_fva(entry_va)),
@@ -1097,10 +1603,37 @@ def deflatten_cff_function(
         linearized_disasm.append(f"; === Real Block {_to_fva(b_va):#x} ===")
         linearized_disasm.extend(lines)
 
+    if not final_edges and indirect_blks:
+        return _build_indirect_jump_table_report()
+
+    # Post-BFS sanity guard: reject degenerate loop false positives where a tiny switch-hub deletes
+    # >80% of a large function's static blocks while leaving only <= 2 real blocks.
+    if (
+        override_disp is None
+        and len(blocks) >= 12
+        and len(real_blocks_out) <= 2
+        and (len(blocks) - len(real_blocks_out)) > 0.80 * len(blocks)
+    ):
+        if indirect_blks:
+            return _build_indirect_jump_table_report()
+        if x30_disps or x30_callsites:
+            return _build_x30_ret_table_report(x30_disps, x30_callsites)
+        return {
+            "target": hex(entry_va),
+            "targetFileVa": hex(_to_fva(entry_va)),
+            "cffDetected": False,
+            "totalStaticBlocks": len(blocks),
+            "reason": (
+                f"Rejected degenerate loop hub at {hex(_to_fva(disp_va))}: "
+                f"removing it collapsed {len(blocks)} static blocks down to {len(real_blocks_out)} real blocks (>80% loss)."
+            ),
+        }
+
     report: dict[str, Any] = {
         "target": hex(entry_va),
         "targetFileVa": hex(_to_fva(entry_va)),
         "cffDetected": True,
+        "cffStyle": "switch_hub",
         "dispatcherVa": hex(disp_va),
         "dispatcherFileVa": hex(_to_fva(disp_va)),
         **({"otherDispatcherFileVas": other_disps} if other_disps else {}),

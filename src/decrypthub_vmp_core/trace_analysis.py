@@ -115,7 +115,57 @@ def _classify_table_span(span: int) -> str:
     return f"{span}B (read-only lookup table candidate)"
 
 
-def analyze_vmp_rows(rows: list[dict[str, Any]], *, max_preview: int = 64) -> dict[str, Any]:
+_PLT_STUB_SECTIONS = {".plt", ".plt.sec", "__stubs", "__auth_stubs", "__objc_stubs"}
+
+
+def _classify_compact_pc_from_binary(img_obj: Any, pc_va: int, slide: int) -> str | None:
+    """Inspect a candidate dispatcher PC in a loaded ARM64 binary to exclude `ret` and PLT stubs.
+
+    Returns:
+      - `"plt"`: PC lies inside `.plt`/`.plt.sec`/`__stubs`/`__auth_stubs`/`__objc_stubs`
+      - `"x30-ret-table"`: `ret` preceded by an `x30` table computation (genuine dispatcher — keep!)
+      - `"ret"`: ordinary function return (`ret`/`ret xN`/`retaa`/`retab`) — exclude!
+      - `None`: indirect branch or other instruction (keep as candidate)
+    """
+    if img_obj is None:
+        return None
+    fva = pc_va - slide if (slide and pc_va >= slide) else pc_va
+    if img_obj.va_to_off(fva) is None and fva >= 0x1_0000_0000 and img_obj.va_to_off(fva - 0x1_0000_0000) is not None:
+        fva -= 0x1_0000_0000
+    sec = img_obj.section_of(fva)
+    if sec is not None and sec.name in _PLT_STUB_SECTIONS:
+        return "plt"
+    raw4 = img_obj.read_va(fva, 4)
+    if not raw4 or len(raw4) < 4:
+        return None
+    w = int.from_bytes(raw4, "little")
+    # ARM64 ret / ret xN: 1101011 0010 11111 000000 Rn 00000 (0xD65F0000 mask 0xFFFFFC1F)
+    # ARM64 retaa (0xD65F0BFF) / retab (0xD65F0FFF)
+    is_ret_word = ((w & 0xFFFFFC1F) == 0xD65F0000) or (w in (0xD65F0BFF, 0xD65F0FFF))
+    if not is_ret_word:
+        return None
+    # Distinguish Meituan-style `x30`-return-table dispatcher (`add/sub x30, x30, ...` right before `ret`)
+    # from ordinary function returns (`ret` returning to dozens of `bl` callsites).
+    pre_raw = img_obj.read_va(fva - 12, 12) if fva >= 12 else None
+    if pre_raw and len(pre_raw) == 12:
+        for off_p in (0, 4, 8):
+            pw = int.from_bytes(pre_raw[off_p : off_p + 4], "little")
+            # ADD/ADDS/SUB/SUBS (extended/shifted/imm) writing X30 (Rd == 30) with Rn == 30:
+            # Bits [4:0] == 30 (Rd=x30) and [9:5] == 30 (Rn=x30) and opcode in add/sub family
+            if (pw & 0x1F) == 30 and ((pw >> 5) & 0x1F) == 30:
+                op_hi = (pw >> 24) & 0xFF
+                if op_hi in (0x8B, 0xAB, 0xCB, 0xEB, 0x91, 0xB1, 0xD1, 0xF1):
+                    return "x30-ret-table"
+    return "ret"
+
+
+def analyze_vmp_rows(
+    rows: list[dict[str, Any]],
+    *,
+    max_preview: int = 64,
+    binary_path: str | Path | None = None,
+    module_base: int | str = 0,
+) -> dict[str, Any]:
     dispatchers: dict[str, dict[str, Any]] = {}
     compact_edges: dict[str, dict[str, Any]] = {}
     pages: dict[int, dict[str, Any]] = {}
@@ -277,10 +327,45 @@ def analyze_vmp_rows(rows: list[dict[str, Any]], *, max_preview: int = 64) -> di
                 if len(p["writer_pcs"]) < 64 or row["addr"] in p["writer_pcs"]:
                     p["writer_pcs"][row["addr"]] = p["writer_pcs"].get(row["addr"], 0) + 1
 
+    # Detect sparse / filtered PC traces (e.g. `only_at_pcs` hooks) so handler frequencies are not miscomputed
+    is_filtered_sparse = False
+    if len(rows) >= 4 and edge_rows == 0 and dispatcher_rows == 0:
+        big_seq_gaps = sum(1 for k in range(1, len(rows)) if rows[k]["seq"] - rows[k - 1]["seq"] > 1)
+        unique_addrs = len({r["addr"] for r in rows if r.get("addr")})
+        non_seq_pcs = sum(
+            1
+            for k in range(1, len(rows))
+            if _parse_int_addr(rows[k - 1]["addr"]) + 4 != _parse_int_addr(rows[k]["addr"])
+        )
+        if big_seq_gaps >= max(2, len(rows) // 3):
+            is_filtered_sparse = True
+        elif len(rows) >= 8 and unique_addrs <= 8 and non_seq_pcs >= int(0.8 * (len(rows) - 1)):
+            is_filtered_sparse = True
+
     # Merge multi-target non-sequential transitions from edge/compact modes (provably indirect on ARM64)
-    for src_pc, d in compact_edges.items():
-        if len(d["targets"]) >= 2 and src_pc not in dispatchers:
-            dispatchers[src_pc] = d
+    # Skip synthetic compact-jump merges on sparsely filtered PC traces (`only_at_pcs`) to avoid bogus frequencies.
+    # When `binary_path` is provided, inspect candidate compact PCs to exclude ordinary `ret` & PLT stubs!
+    compact_img_obj = None
+    compact_slide = _parse_int_addr(module_base) if module_base else 0
+    compact_filtered_non_disp = 0
+    if binary_path and compact_edges:
+        try:
+            from .binary_vmp import load_binary
+            compact_img_obj = load_binary(binary_path)
+        except Exception:
+            compact_img_obj = None
+
+    if not (is_filtered_sparse and compact_rows > 0 and full_rows == 0):
+        for src_pc, d in compact_edges.items():
+            if len(d["targets"]) >= 2 and src_pc not in dispatchers:
+                if compact_img_obj is not None and d.get("kind") in {"compact-jump", "edge"}:
+                    cls_pc = _classify_compact_pc_from_binary(compact_img_obj, _parse_int_addr(src_pc), compact_slide)
+                    if cls_pc in {"ret", "plt"}:
+                        compact_filtered_non_disp += 1
+                        continue
+                    if cls_pc == "x30-ret-table":
+                        d = {**d, "kind": "x30-ret-table", "insn": "ret (x30-ret-table)"}
+                dispatchers[src_pc] = d
 
     all_indirect = sorted(
         (
@@ -504,7 +589,7 @@ def analyze_vmp_rows(rows: list[dict[str, Any]], *, max_preview: int = 64) -> di
         else ("edge" if edge_rows > 0 and full_rows == 0 else ("compact" if compact_rows > 0 and full_rows == 0 else "full"))
     )
 
-    return {
+    out_vmp: dict[str, Any] = {
         "traceKind": trace_kind,
         "totalInstructions": len(rows),
         "hasMemoryTrace": (total_reads + total_writes) > 0,
@@ -525,6 +610,27 @@ def analyze_vmp_rows(rows: list[dict[str, Any]], *, max_preview: int = 64) -> di
         "cryptoHotspots": hotspots,
         "windows": win_out,
     }
+    if full_rows == 0 and len(rows) > 0:
+        out_vmp["cryptoAnalysisSkippedReason"] = (
+            f"{trace_kind} trace carries PC/edges only (no instruction text); "
+            "use mode='full' or pass binary for crypto opcode analysis"
+        )
+    if compact_rows > 0 and full_rows == 0:
+        if compact_img_obj is not None:
+            out_vmp["compactFilteredNonDispatchers"] = compact_filtered_non_disp
+        else:
+            out_vmp["compactTraceNote"] = (
+                "Compact PC-only trace without binary cannot distinguish function `ret` (returning to multiple `bl` "
+                "callsites) or PLT stubs from indirect `br` VMP dispatchers; pass `binary` and `module_base`/`image_base` "
+                "to filter `ret`/PLT sites."
+            )
+    if is_filtered_sparse:
+        out_vmp["traceFilteredSparse"] = True
+        out_vmp["traceFilteredSparseNote"] = (
+            "Trace appears sparsely filtered (e.g. only_at_pcs); sequential transitions and "
+            "handler frequency counts only reflect sampled PCs."
+        )
+    return out_vmp
 
 
 def fold_vm_stream(
@@ -808,8 +914,25 @@ def profile_vm_architecture(
             _add_disp(dispatchers, p_row["addr"], p_text, "indirect-reg-snapshot", p_row["seq"], p_tgt)
             _record_disp_event(p_row["addr"], p_tgt, p_row)
 
+    prof_img_early = None
+    prof_slide_early = _parse_int_addr(image_base) if image_base else 0
+    prof_compact_filtered = 0
+    if binary_path:
+        try:
+            from .binary_vmp import load_binary
+            prof_img_early = load_binary(binary_path)
+        except Exception:
+            prof_img_early = None
+
     for src, d in compact_edges.items():
         if len(d["targets"]) >= 2 and src not in dispatchers:
+            if prof_img_early is not None and d.get("kind") in {"compact-jump", "edge"}:
+                cls_pc = _classify_compact_pc_from_binary(prof_img_early, _parse_int_addr(src), prof_slide_early)
+                if cls_pc in {"ret", "plt"}:
+                    prof_compact_filtered += 1
+                    continue
+                if cls_pc == "x30-ret-table":
+                    d = {**d, "kind": "x30-ret-table", "insn": "ret (x30-ret-table)"}
             dispatchers[src] = d
 
     ranked = sorted(
@@ -976,34 +1099,62 @@ def profile_vm_architecture(
                 neg_ratio = len(neg_small) / len(deltas)
                 dominant_stride, stride_cnt = Counter(deltas).most_common(1)[0]
                 stride_consistency = stride_cnt / len(deltas)
+                uniq_cnt = len(uniq)
+                min_v, max_v = min(vals), max(vals)
+                span_v = max_v - min_v
+                is_ptr_like = min_v >= 0x10000
+                # Check if pointer-like values sit inside static non-executable .data/.rodata with tiny span
+                in_static_data = False
+                if is_ptr_like and prof_img_early is not None:
+                    check_fva = min_v - prof_slide_early if (prof_slide_early and min_v >= prof_slide_early) else min_v
+                    sec_v = prof_img_early.section_of(check_fva)
+                    if sec_v is not None and not sec_v.executable:
+                        in_static_data = True
+
+                def _apply_vpc_cardinality_weight(raw_score: float) -> float:
+                    # Reward high unique-value coverage (e.g. monotonic bytecode index/pointer across 480 states)
+                    # and strongly penalize low-cardinality pointer-like registers (e.g. descriptor ptr cycling
+                    # over 6 static .data slots across 7000+ dispatches).
+                    cov_bonus = min(0.25, 0.03 * math.log2(max(1, uniq_cnt)))
+                    weighted = raw_score + cov_bonus
+                    if n_samp >= 100 and uniq_cnt <= 16:
+                        weighted *= (0.45 if is_ptr_like else 0.60)
+                    elif n_samp >= 40 and uniq_cnt <= 6 and (uniq_cnt / n_samp) < 0.15:
+                        weighted *= (0.55 if is_ptr_like else 0.70)
+                    if is_ptr_like and span_v <= 256 and n_samp >= 64 and uniq_cnt <= 16:
+                        weighted *= 0.75
+                    if in_static_data and span_v <= 512 and uniq_cnt <= 16 and n_samp >= 40:
+                        weighted *= 0.75
+                    return round(min(1.0, weighted), 3)
+
                 # VPC advances forward with small positive stride (bytecode pointer or VPC index)
                 if pos_ratio >= 0.55 and (1 <= dominant_stride <= 32 or pos_ratio >= 0.70):
-                    score = round(pos_ratio * 0.6 + stride_consistency * 0.4, 3)
+                    score = _apply_vpc_cardinality_weight(pos_ratio * 0.50 + stride_consistency * 0.25)
                     vpc_candidates.append({
                         "reg": f"x{ri}",
                         "score": score,
                         "dominantStride": dominant_stride,
                         "positiveSmallStepRatio": round(pos_ratio, 3),
                         "strideConsistency": round(stride_consistency, 3),
-                        "uniqueValues": len(uniq),
-                        "minVal": hex(min(vals)),
-                        "maxVal": hex(max(vals)),
-                        "isPointerLike": min(vals) >= 0x10000,
+                        "uniqueValues": uniq_cnt,
+                        "minVal": hex(min_v),
+                        "maxVal": hex(max_v),
+                        "isPointerLike": is_ptr_like,
                         "sampleValues": [hex(v) for v in vals[:6]],
                     })
                     continue
                 if neg_ratio >= 0.70 and -32 <= dominant_stride <= -1:
-                    score = round((neg_ratio * 0.5 + stride_consistency * 0.3), 3)
+                    score = _apply_vpc_cardinality_weight(neg_ratio * 0.42 + stride_consistency * 0.20)
                     vpc_candidates.append({
                         "reg": f"x{ri}",
                         "score": score,
                         "dominantStride": dominant_stride,
                         "positiveSmallStepRatio": 0.0,
                         "strideConsistency": round(stride_consistency, 3),
-                        "uniqueValues": len(uniq),
-                        "minVal": hex(min(vals)),
-                        "maxVal": hex(max(vals)),
-                        "isPointerLike": min(vals) >= 0x10000,
+                        "uniqueValues": uniq_cnt,
+                        "minVal": hex(min_v),
+                        "maxVal": hex(max_v),
+                        "isPointerLike": is_ptr_like,
                         "sampleValues": [hex(v) for v in vals[:6]],
                     })
                     continue
@@ -1015,7 +1166,7 @@ def profile_vm_architecture(
                     "sampleValues": [hex(v) for v in vals[:4]],
                 })
 
-        vpc_candidates.sort(key=lambda c: (-c["score"], -(1 if c["isPointerLike"] else 0), -c["uniqueValues"]))
+        vpc_candidates.sort(key=lambda c: (-c["score"], -c["uniqueValues"], -(1 if c["isPointerLike"] else 0)))
         vm_ctx_candidates.sort(key=lambda c: (-c["stabilityRatio"], c["reg"]))
 
     # 1B. Per-Handler Dynamic Register-Delta & VPC-Transition Behavior + Virtual CFG + Opcode-Field Recovery
@@ -1281,8 +1432,17 @@ def profile_vm_architecture(
             recs.append(f"Constant pointer candidates (VM state / jump table / S-box bases): {ctxs}.")
         if not binary_path and trace_kind in {"edge", "dispatcher", "compact"}:
             recs.append("Pass binary='/path/to/lib.so' to disassemble every active handler into the semantic ISA table.")
+        if trace_kind == "compact" and prof_img_early is None:
+            recs.append(
+                "Compact PC-only trace without binary cannot distinguish function `ret` (returning to multiple `bl` callsites) "
+                "or PLT stubs from indirect `br` VMP dispatchers; pass `binary` and `image_base`/`module_base` to filter `ret`/PLT sites."
+            )
     else:
         recs.append("No multi-target indirect or compare-tree dispatcher detected; inspect control-flow hotspots or broaden trace window.")
+        if trace_kind == "compact" and prof_img_early is None:
+            recs.append(
+                "Compact PC-only trace without binary cannot distinguish function `ret` or PLT stubs from indirect `br` VMP dispatchers."
+            )
 
     prof_likely: list[dict[str, Any]] = [
         {
@@ -1315,6 +1475,17 @@ def profile_vm_architecture(
     return {
         "traceKind": trace_kind,
         "totalRows": total_rows,
+        **({"compactFilteredNonDispatchers": prof_compact_filtered} if (trace_kind == "compact" and prof_img_early is not None) else {}),
+        **(
+            {
+                "compactTraceNote": (
+                    "Compact PC-only trace without binary cannot distinguish function `ret` (returning to multiple `bl` "
+                    "callsites) or PLT stubs from indirect `br` VMP dispatchers; pass `binary` and `image_base`/`module_base`."
+                )
+            }
+            if (trace_kind == "compact" and prof_img_early is None)
+            else {}
+        ),
         "dispatcherKind": primary["kind"] if primary is not None else None,
         "primaryDispatcher": (
             {

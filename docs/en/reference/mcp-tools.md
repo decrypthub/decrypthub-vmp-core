@@ -24,7 +24,7 @@ All tool inputs enforce `"additionalProperties": false`. All responses are JSON 
 
 ## 1. `vmp_analyze_binary`
 
-High-speed PC-side ARM64 ELF/Mach-O VMP static analyzer with optional SQLite index cache (schema v3 storing full arrays up to 2000 `imports` and 512 `indirectBranches`). Supports ELF `DT_RELA`/TLS relocations, Mach-O `LC_DYLD_EXPORTS_TRIE` & `LC_ENCRYPTION_INFO_64`, compact-by-default `detail=false` caps (24 `indirectBranches` with `indirectBranchesTotal`/`indirectBranchesTruncated`, 48 `imports` with `importCount`/`importsTruncated`), `.eh_frame_hdr` function counts (`ehFrameHdr` / `ehFrameFunctionCount`), `.rela.dyn` 3-pointer `JNINativeMethod` table detection (`jniNativeTableCandidates`), and `.rodata` background-entropy/uniformity-calibrated `whiteboxLutCandidates` (`confidence: "high" | "medium" | "low"`, `rodataBackgroundEntropy`, `uniformityScore`).
+High-speed PC-side ARM64 ELF/Mach-O VMP static analyzer with optional SQLite index cache (schema v3 storing full arrays up to 2000 `imports` and 512 `indirectBranches`). Supports ELF `DT_RELA`/TLS relocations, Mach-O `LC_DYLD_EXPORTS_TRIE` & `LC_ENCRYPTION_INFO_64`, OLLVM/CFF register-indexed jump-table flattening clustering (`cffJumpTableCandidates` / `cffJumpTableTotalFunctions` grouped by enclosing function), compact-by-default `detail=false` caps (24 `indirectBranches` with `indirectBranchesTotal`/`indirectBranchesTruncated`, 16 `cffJumpTableCandidates`, 48 `imports` with `importCount`/`importsTruncated`), `.eh_frame_hdr` function counts (`ehFrameHdr` / `ehFrameFunctionCount`), `.rela.dyn` 3-pointer `JNINativeMethod` table detection (`jniNativeTableCandidates`), and `.rodata` background-entropy/uniformity-calibrated `whiteboxLutCandidates` (`confidence: "high" | "medium" | "low"`, `rodataBackgroundEntropy`, `uniformityScore`).
 
 - **Annotations**: `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`
 
@@ -39,25 +39,28 @@ High-speed PC-side ARM64 ELF/Mach-O VMP static analyzer with optional SQLite ind
 
 ## 2. `vmp_disasm`
 
-Static ARM64 ELF/Mach-O inspector and annotated disassembler. Automatically normalizes Unicorn runtime VAs (e.g., `0x100029464`) to file VAs.
+Static ARM64 ELF/Mach-O inspector, function-boundary browser, fast xref scanner, and annotated disassembler. Automatically normalizes Unicorn runtime VAs (e.g., `0x100029464`) to file VAs and annotates Mach-O `__stubs`/`__auth_stubs`/`__objc_stubs` and ELF `.plt`/`.plt.sec` calls.
 
 - **Annotations**: `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `path` | `string` | Yes | — | Local path to ELF (`.so`) or Mach-O binary. |
-| `mode` | `"disasm" \| "bytes" \| "symbols" \| "strings"` | No | `"disasm"` | Inspection mode. |
-| `target` | `string \| integer` | Conditional | — | Symbol name, file VA, or `0x100000000+` runtime VA (required for `disasm` and `bytes`). |
-| `count` | `integer` (`1..400`) | No | `80` | Instruction count for `mode="disasm"`. |
+| `mode` | `"disasm" \| "bytes" \| "symbols" \| "strings" \| "functions" \| "xrefs"` | No | `"disasm"` | Inspection mode (`mode="functions"` parses Mach-O `LC_FUNCTION_STARTS`, ELF `.symtab`, and falls back to ELF `.eh_frame`/`.eh_frame_hdr` FDE boundaries with `source="elf_eh_frame"` on stripped `.so` binaries). |
+| `target` | `string \| integer` | Conditional | — | Symbol name, file VA, comma-separated VAs (for `xrefs`), or `0x100000000+` runtime VA (required for `disasm` and `bytes`). |
+| `query` | `string` | No | `null` | Substring for one-shot `mode="xrefs"` (scans Mach-O `__cstring`/`__const`/`__objc_methname` + `__cfstring` or ELF `.rodata`/`.dynstr`, then finds code xrefs). |
+| `xref_kind` | `"all" \| "data" \| "call"` | No | `"all"` | Xref kind filter for `mode="xrefs"` (`ADRP+ADD/LDR/STR` + `ADR` vs. `BL`/`B`); also accepts alias `kind`. |
+| `end_va` | `string \| integer` | No | `null` | Optional exclusive end VA for range listing in `mode="functions"`. |
+| `count` | `integer` (`1..500`) | No | `80` (`disasm`) | Instruction count for `mode="disasm"` (max `400`) or function count for `mode="functions"`. |
 | `size` | `integer` (`1..4096`) | No | `256` | Byte length for `mode="bytes"`. |
-| `filter` | `string` | No | `null` | Case-insensitive substring filter for `symbols` or `strings`. |
-| `limit` | `integer` (`1..500`) | No | `200` | Maximum items returned for `symbols` or `strings`. |
+| `filter` | `string` | No | `null` | Case-insensitive substring filter for `symbols`, `strings`, or `functions`. |
+| `limit` | `integer` (`1..500`) | No | `200` / `100` / `80` | Maximum items returned (`200` for `symbols`/`strings`, `100` for `functions`, `80` for `xrefs`). |
 
 ---
 
 ## 3. `vmp_snapshot_for_emu`
 
-Captures live target registers, stack, register-pointed heap windows, and extra ranges from a connected device into a portable `emu_bundle/` directory. Requires an online `LiveBridge.read_mem` (automatically leverages `LiveBridge.read_mem_batch` when wired). Responses include a `consistencyNote` reminding callers that live memory is read at snapshot time while `regs` come from the breakpoint hit.
+Captures live target registers, stack, register-pointed heap windows, and extra ranges from a connected device into a portable `emu_bundle/` directory. Requires an online `LiveBridge.read_mem` (automatically leverages `LiveBridge.read_mem_batch` when wired). Responses include a `consistencyNote` reminding callers that live memory is read at snapshot time while `regs` come from the breakpoint hit, automatically filter non-pointer values (such as printable 8-byte ASCII strings or small integers) from automatic `x0..x28` pointer-window reads, deduplicate overlapping page-aligned segments (emitting `segmentOverlapWarnings` if two non-hit segments differ on an overlapping range), overlay optional hit-time `hit_buffers` and `stack_hex`/`stack_addr` bytes LAST so they always win over stale live reads, automatically detect un-restored ARM64 inline-hook trampolines at `regs["pc"]` (`inlineHookTrampolineWarning`), apply optional `restore_patches` (`restoredHooks`), and persist optional runtime `liveSymbols` (with ARM64e PAC top-16 bits stripped) in `manifest.json`.
 
 - **Annotations**: `readOnlyHint: false`, `destructiveHint: false`, `openWorldHint: true`
 
@@ -70,6 +73,11 @@ Captures live target registers, stack, register-pointed heap windows, and extra 
 | `stack_bytes` | `integer` (`4096..262144`) | No | `32768` | Stack window size in bytes. |
 | `pointer_window_bytes` | `integer` (`4096..65536`) | No | `4096` | Window size around each pointer-like `x0..x28` register. |
 | `extra_ranges` | `array<object>` (max 32) | No | `[]` | Extra memory ranges (`{va, size: 1..1048576, label?}`), e.g., anonymous `mmap` bytecode or LUTs. |
+| `hit_buffers` | `array<object>` (max 64) | No | `[]` | Optional hit-time memory captures (`[{va, hex \| bytes_hex \| base64, label?}]`) overlaid onto page-aligned segments overriding stale post-hit live memory reads (and recorded as `hitBuffers` in `manifest.json`). |
+| `stack_hex` | `string` | No | `null` | Optional hex-encoded stack bytes captured at hook hit time; overlaid at `stack_addr` (defaulting to `regs["sp"]`) overriding stale live stack reads. |
+| `stack_addr` | `string \| integer` | No | `regs["sp"]` | Optional guest VA where `stack_hex` starts. |
+| `restore_patches` | `array<object>` (max 64) | No | `[]` | Optional original prologue byte patches (`[{va, bytes_hex}]`) overwriting live inline-hook trampolines (e.g. Dobby `ldr x17, #8; br x17`) in captured segments and recording `restoredHooks` in `manifest.json`. |
+| `live_symbols` | `object` | No | `null` | Optional map of runtime library symbol name -> runtime VA (hex or int; ARM64e PAC bits stripped) stored as `liveSymbols` in `manifest.json` so `vmp_emu_run` auto-binds HLE stubs (`malloc`, `free`, `memcpy`, `pthread_*`, `os_unfair_lock_*`, `CCCrypt`, `objc_*`) even when `imagePath` is `null`. |
 | `session` *(Android only)* | `string` | No | `null` | Attached when `platform="android"` (ADH multi-session selector). |
 | `bundleId`, `processGeneration`, `pid` *(iOS only)* | `string` / `integer` | No | `null` | Attached when `platform="ios"` (IDH target selector; `pid >= 2` enables Mode-0 out-of-process reads). |
 
@@ -77,13 +85,14 @@ Captures live target registers, stack, register-pointed heap windows, and extra 
 
 ## 4. `vmp_emu_run`
 
-Executes an ARM64 function inside `Arm64EmuWorkbench` (or optional Rust `dh_vmp_native` accelerator) over a local binary, `emu_bundle/` v1 / `.dhbox` v2 snapshot, or persistent `session_id`. When a `bundle` with captured `regs` is loaded, mapped `sp`/`x29` and callee-saved/SIMD state are preserved (and `x0..x7` are preserved whenever `args` is omitted/empty), `memoryMap.bundleSegmentsApplied` lists `{va, size, overlaysImage}` for every applied bundle segment, and fatal native thread signals (`exitCode >= 128` off sentinel) report `ok: false`, `completed: false`, `stopReason: "signal_crash"`, and `signal`.
+Executes an ARM64 function inside `Arm64EmuWorkbench` (or optional Rust `dh_vmp_native` accelerator) over a local binary, `emu_bundle/` v1 / `.dhbox` v2 snapshot, or persistent `session_id`. When a `bundle` with captured `regs` is loaded, mapped `sp`/`x29` and callee-saved/SIMD state are preserved (and `x0..x7` are preserved whenever `args` is omitted/empty), Android TBI top bytes (`0xb4...`) are stripped on loaded registers and aliased cleanly on runtime data accesses, iOS runs automatically map a read-only synthetic commpage at `0xFFFFFC000` (for `mach_continuous_time`) and provide `libc++` HLE stubs (`_Znwm`/`_Znam`/`_ZdlPv`/`_ZdaPv`, `std::__1::__call_once`, and Apple ARM64 SSO `std::__1::basic_string<char>`), `memoryMap.bundleSegmentsApplied` lists `{va, size, overlaysImage, overlaysGot?}` for every applied bundle segment and automatically re-patches Unicorn HLE import stubs into any overlaid ELF `.got`/`.got.plt` or Mach-O `__la_symbol_ptr`/`__got`/`__auth_got` import slots (`memoryMap.gotSlotsPreserved`), `manifest.json` `liveSymbols` and `restoredHooks` are automatically bound/re-applied (including across lazy-fetched pages), `crashDiagnostics` includes exact `faultAddr`, `faultAccess`, `faultSize`, and `lazyFetchError` on unmapped/prot faults, Android `SIGILL`/`SIGSEGV` crashes with live heap/MTE `x0` emit a `hint` recommending `args: [{"type": "jni_env"}, ...]`, and fatal native thread signals (`exitCode >= 128` off sentinel) report `ok: false`, `completed: false`, `stopReason: "signal_crash"`, and `signal`.
 
 - **Annotations**: `readOnlyHint: false`, `destructiveHint: false`, `openWorldHint: false`
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `symbol` | `string \| integer` | Yes | — | Export symbol name, `RegisterNatives` method name, or hex VA to invoke. |
+| `va_space` | `"auto" \| "runtime" \| "file"` | No | `"auto"` | How numeric/hex `symbol` addresses are interpreted when `imageSlide != 0`: `"file"` adds `imageSlide`, `"runtime"` uses the exact VA, and `"auto"` slides unslid VAs below `imageBase` while emitting `vaSpaceWarning` if an overlap-zone VA matches a file-VA function start. |
 | `binary` | `string` | Conditional | `null` | Local ELF/Mach-O path (at least one of `binary`, `bundle`, or active `session_id` is required). |
 | `extra_binaries` | `array<string>` (max 8) | No | `[]` | Companion `.so`/`.dylib` images mounted alongside the primary binary (re-binds matching GOT imports and `dlsym`). |
 | `bundle` | `string` | Conditional | `null` | Path to an `emu_bundle/` v1 or `.dhbox` v2 directory. |
@@ -129,6 +138,8 @@ Executes an ARM64 function inside `Arm64EmuWorkbench` (or optional Rust `dh_vmp_
 | `system_properties` | `object` | No | `null` | Optional Android system property overrides for `__system_property_get/find/read/read_callback`. |
 | `vfs_mounts` | `object` | No | `null` | Optional map of guest path -> host directory or static text content mounted in `VirtualFS`. |
 | `objc_mocks` | `object` | No | `null` | Optional map of `"Class.selector"` -> constant mock value for iOS `ObjcRuntime`. |
+| `live_symbols` | `object` | No | `null` | Optional map of runtime symbol name -> VA (merges with bundle `manifest.json` `liveSymbols`) to bind built-in HLE stubs even when `imagePath` is `null`. |
+| `restore_patches` | `array<object>` (max 64) | No | `[]` | Optional original prologue byte patches (`[{va, bytes_hex}]`) overlaid onto mapped and lazy-fetched pages. |
 | `jni_callbacks` | `object` | No | `null` | Map of `"Class.method"` / `"Class.field"` / `"method"` to constant return values. |
 | `external_stubs` | `object` | No | `null` | Map of external symbol names to stub specs (`{return, returnCstr, returnBytesHex, outMemWrites, builtin}`; supported `builtin` values: `adler32`, `compress2`, `crc32`, `md5`, `noop`, `rand_bytes`, `sha256`, `uncompress`). |
 | `patch_hex` | `{target, hex}` | No | `null` | Optional byte patch applied before execution (invalidates Unicorn TB cache). |
@@ -139,7 +150,7 @@ Executes an ARM64 function inside `Arm64EmuWorkbench` (or optional Rust `dh_vmp_
 
 ## 5. `vmp_emu_dispatch`
 
-Dispatcher analysis and OLLVM Control-Flow Flattening (CFF) deflattening inside Unicorn. Supports `mode="dispatch"` (trace a VMP indirect dispatcher at `dispatch_pc`, collect handler frequencies, and optionally probe opcodes `0..probe_range-1`) and `mode="deflatten"` (hybrid static + force-branch micro-emulation OLLVM CFF deflattener with opaque-predicate collapsing and optional IDA Pro script export).
+Dispatcher analysis and OLLVM Control-Flow Flattening (CFF) deflattening inside Unicorn. Supports `mode="dispatch"` (trace a VMP indirect dispatcher at `dispatch_pc` with optional `lazy_live_fetch`, collect handler frequencies, report structured `crashDiagnostics` on faults, and optionally probe opcodes `0..probe_range-1`) and `mode="deflatten"` (hybrid static + force-branch micro-emulation OLLVM CFF deflattener supporting classic direct back-edge hubs, indirect jump-table `br` dispatchers, and `x30`-return-table dispatchers `cffStyle: "x30_ret_table"`, with opaque-predicate collapsing and optional IDA Pro script export).
 
 - **Annotations**: `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`
 
@@ -157,6 +168,8 @@ Dispatcher analysis and OLLVM Control-Flow Flattening (CFF) deflattening inside 
 | `probe_opcodes` | `boolean` | No | `false` | Snapshot at first hit and actively probe opcodes `0..probe_range-1`. |
 | `probe_range` | `integer` (`1..256`) | No | `256` | Number of opcode values to probe. |
 | `max_insns` | `integer` (`1..20000000`) | No | `20000000` | Instruction budget (`mode="dispatch"`). |
+| `lazy_live_fetch` | `boolean` | No | `false` | Fetch unmapped 4 KiB pages on-demand from `LiveBridge.read_mem` during `mode="dispatch"`. |
+| `max_lazy_pages` | `integer` (`0..65536`) | No | `2048` | Maximum demand-paged 4 KiB pages fetched when `lazy_live_fetch=true` in `mode="dispatch"`. |
 | `max_func_bytes` | `integer` (`256..262144`) | No | `65536` | Max byte span statically carved (`mode="deflatten"`). |
 | `max_blocks` | `integer` (`4..2048`) | No | `512` | Max static basic blocks to carve (`mode="deflatten"`). |
 | `max_explored_states` | `integer` (`4..512`) | No | `128` | Max BFS micro-emulation state hops (`mode="deflatten"`). |
@@ -166,7 +179,7 @@ Dispatcher analysis and OLLVM Control-Flow Flattening (CFF) deflattening inside 
 
 ## 6. `vmp_emu_diff`
 
-Runs differential Unicorn execution on two inputs (`args_a` vs. `args_b`), reporting first PC divergence, first memory access divergence, and byte-level output comparison.
+Runs differential Unicorn execution on two inputs (`args_a` vs. `args_b`), reporting first PC divergence, first memory access divergence, byte-level output comparison, `traceTruncated` (whether either trace hit `maxTraceRows`), and `memDiffNote` when memory divergence was not recorded or was truncated before output divergence.
 
 - **Annotations**: `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`
 
@@ -190,7 +203,7 @@ Runs differential Unicorn execution on two inputs (`args_a` vs. `args_b`), repor
 
 ## 7. `vmp_analyze_trace`
 
-Million-scale offline trace analyzer supporting eight specialized modes. Both `mode="vmp"` and `mode="profile"` detect indirect-branch / `x30`-ret dispatchers as well as commercial conditional-branch compare-tree dispatchers (`cmp`/`subs`/`tst` + `b.<cc>`/`cbz`/`cbnz`/`tbz`/`tbnz`, surfaced in `cmpTreeDispatchers` and `likelyVmpDispatchers` / `primaryDispatcher` with `kind: "cmp-tree"`, `dispatcherKind: "cmp-tree"`, and actionable `recommendations`).
+Million-scale offline trace analyzer supporting eight specialized modes. Both `mode="vmp"` and `mode="profile"` detect indirect-branch / `x30`-ret dispatchers as well as commercial conditional-branch compare-tree dispatchers (`cmp`/`subs`/`tst` + `b.<cc>`/`cbz`/`cbnz`/`tbz`/`tbnz`, surfaced in `cmpTreeDispatchers` and `likelyVmpDispatchers` / `primaryDispatcher` with `kind: "cmp-tree"`, `dispatcherKind: "cmp-tree"`, and actionable `recommendations`). In `mode="vmp"` and `mode="profile"`, compact/PC-only traces automatically exclude ordinary ARM64 `ret` and PLT stub sites from `likelyVmpDispatchers` when `binary` + `module_base`/`image_base` are supplied (emitting `compactTraceNote` when no binary is passed), compact traces emit `cryptoAnalysisSkippedReason` instead of silent zeros, sparsely filtered traces (`only_at_pcs`) emit `traceFilteredSparse: true`, and `vpcCandidates` penalize low-cardinality pointer-like registers so high-cardinality monotonic VPC counters rank first. In `mode="decompile_native"`, ARM64 acquire/release loads and stores (`ldar`/`ldarh`/`ldarb`/`ldaxr`/`stlr`/`stlrh`/`stlrb`) are lifted as single-threaded memory ops, and responses include `"degraded": true` plus an explicit `"warning"` whenever `bitExactVerified` is `false`.
 
 - **Annotations**: `readOnlyHint: false`, `destructiveHint: false`, `openWorldHint: false`
 
@@ -224,7 +237,7 @@ Million-scale offline trace analyzer supporting eight specialized modes. Both `m
 
 ## 8. `vmp_probe_crypto`
 
-Differential black-box/white-box cryptographic probe inside Unicorn, with optional Rust multi-core parallel COW differential stage segmentation and automated White-Box AES-128 & SM4-128 DFA key recovery.
+Differential black-box/white-box cryptographic probe inside Unicorn, with optional Rust multi-core parallel COW differential stage segmentation and automated White-Box AES-128 & SM4-128 DFA key recovery. Returns `classification: "unknown"` plus a `warning` when `baseOutputHex` is unchanged/all-zero across perturbations, suppresses misaligned `modified-*-iv` false positives within +/- 16 bytes of an exact standard hash IV, and returns structured `"reason": "no-whitebox-block-cipher-detected"` / `"native-backend-unavailable"` with an actionable `hint` when `run_dfa=true` fails on non-whitebox targets or without `dh_vmp_native`.
 
 - **Annotations**: `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`
 

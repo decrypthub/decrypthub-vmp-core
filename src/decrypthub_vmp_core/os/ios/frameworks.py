@@ -341,6 +341,53 @@ class IOSFrameworks:
                     return
             uc.reg_write(A.UC_ARM64_REG_X0, 0)
 
+        # ------------------------------------------------------------------
+        # 5. Darwin Locks (`os_unfair_lock_*` / `OSSpinLock*`), GCD Semaphores & Random
+        # ------------------------------------------------------------------
+        def s_unfair_lock_lock() -> None:
+            lock_p = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            if lock_p >= 0x10000:
+                try:
+                    uc.mem_write(lock_p, struct.pack("<I", 1))
+                except Exception:
+                    pass
+            uc.reg_write(A.UC_ARM64_REG_X0, 0)
+
+        def s_unfair_lock_trylock() -> None:
+            lock_p = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            if lock_p >= 0x10000:
+                try:
+                    uc.mem_write(lock_p, struct.pack("<I", 1))
+                except Exception:
+                    pass
+            uc.reg_write(A.UC_ARM64_REG_X0, 1)
+
+        def s_unfair_lock_unlock() -> None:
+            lock_p = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            if lock_p >= 0x10000:
+                try:
+                    uc.mem_write(lock_p, struct.pack("<I", 0))
+                except Exception:
+                    pass
+            uc.reg_write(A.UC_ARM64_REG_X0, 0)
+
+        def s_dispatch_semaphore_create() -> None:
+            val = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            ptr = wb.malloc(16)
+            uc.mem_write(ptr, struct.pack("<Qq", val, 0))
+            uc.reg_write(A.UC_ARM64_REG_X0, ptr)
+
+        def s_arc4random_buf() -> None:
+            dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            n = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            if dst >= 0x10000 and 0 < n <= 65536:
+                uc.mem_write(dst, bytes((i * 37 + 11) & 0xFF for i in range(n)))
+            uc.reg_write(A.UC_ARM64_REG_X0, 0)
+
+        def s_arc4random_uniform() -> None:
+            upper = int(uc.reg_read(A.UC_ARM64_REG_X0)) & 0xFFFFFFFF
+            uc.reg_write(A.UC_ARM64_REG_X0, (0x13579BDF % upper) if upper > 0 else 0)
+
         for nm, fn in [
             ("CCCryptorCreate", s_cccryptor_create),
             ("CCCryptorUpdate", s_cccryptor_update),
@@ -363,6 +410,20 @@ class IOSFrameworks:
             ("CFRelease", s_cf_release),
             ("sysctl", s_sysctl),
             ("sysctlbyname", s_sysctlbyname),
+            ("os_unfair_lock_lock", s_unfair_lock_lock),
+            ("os_unfair_lock_lock_with_options", s_unfair_lock_lock),
+            ("os_unfair_lock_trylock", s_unfair_lock_trylock),
+            ("os_unfair_lock_unlock", s_unfair_lock_unlock),
+            ("os_unfair_lock_assert_owner", lambda: uc.reg_write(A.UC_ARM64_REG_X0, 0)),
+            ("os_unfair_lock_assert_not_owner", lambda: uc.reg_write(A.UC_ARM64_REG_X0, 0)),
+            ("OSSpinLockLock", s_unfair_lock_lock),
+            ("OSSpinLockTry", s_unfair_lock_trylock),
+            ("OSSpinLockUnlock", s_unfair_lock_unlock),
+            ("dispatch_semaphore_create", s_dispatch_semaphore_create),
+            ("dispatch_semaphore_wait", lambda: uc.reg_write(A.UC_ARM64_REG_X0, 0)),
+            ("dispatch_semaphore_signal", lambda: uc.reg_write(A.UC_ARM64_REG_X0, 0)),
+            ("arc4random_buf", s_arc4random_buf),
+            ("arc4random_uniform", s_arc4random_uniform),
         ]:
             wb._register_stub(nm, fn)
 

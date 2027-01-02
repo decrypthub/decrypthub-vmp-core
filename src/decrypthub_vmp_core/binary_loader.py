@@ -45,7 +45,15 @@ def decode_arm64_stub_got_va(raw: bytes, stub_va: int) -> int | None:
     """
     if not raw or len(raw) < 8:
         return None
-    w0, w1 = struct.unpack_from("<II", raw, 0)
+    w0 = struct.unpack_from("<I", raw, 0)[0]
+    # Skip optional ARM64 BTI landing pad (e.g. `bti c` = 0xD503245F in Android NDK .plt)
+    if (w0 & 0xFFFFFF3F) == 0xD503241F:
+        if len(raw) < 12:
+            return None
+        raw = raw[4:]
+        stub_va += 4
+        w0 = struct.unpack_from("<I", raw, 0)[0]
+    w1 = struct.unpack_from("<I", raw, 4)[0]
     if (w0 & 0x9F000000) != 0x90000000:
         return None
     base_reg = w0 & 0x1F
@@ -195,13 +203,18 @@ class LoadedImage:
     symbols: dict[str, int] = field(default_factory=dict)
     addr_to_sym: dict[int, str] = field(default_factory=dict)
     imports: dict[int, str] = field(default_factory=dict)  # got/slot vaddr -> symbol
+    stub_symbols: dict[int, str] = field(default_factory=dict)  # __stubs/__auth_stubs/.plt vaddr -> symbol
     import_addends: dict[int, int] = field(default_factory=dict)  # optional non-zero addend on bind slot
     relatives: dict[int, int] = field(default_factory=dict)  # R_AARCH64_RELATIVE / Mach-O rebase slot vaddr -> target VA
     irelatives: dict[int, int] = field(default_factory=dict)  # R_AARCH64_IRELATIVE slot vaddr -> resolver VA
     ifunc_symbols: set[str] = field(default_factory=set)  # ELF STT_GNU_IFUNC exported symbol names
+    elf_func_sizes: dict[int, int] = field(default_factory=dict)  # ELF STT_FUNC vaddr -> st_size
     init_array: list[int] = field(default_factory=list)  # .init_array / __mod_init_func constructor VAs
     tls_relocs: dict[int, dict[str, Any]] = field(default_factory=dict)  # ARM64 TLS relocations (TPREL64 / TLSDESC / DTPMOD64 / DTPREL64)
     needed_libs: list[str] = field(default_factory=list)  # ELF DT_NEEDED / Mach-O LC_LOAD_DYLIB names
+    text_base: int = 0  # Mach-O __TEXT segment vmaddr (base for LC_FUNCTION_STARTS)
+    func_starts_off: int = 0  # Mach-O LC_FUNCTION_STARTS file offset (slice-relative)
+    func_starts_size: int = 0  # Mach-O LC_FUNCTION_STARTS byte size
     encrypted: bool = False  # Mach-O LC_ENCRYPTION_INFO(_64) cryptid != 0
     crypt_id: int = 0
     crypt_off: int = 0
@@ -215,6 +228,7 @@ class LoadedImage:
     _seg_sorted: list[Segment] = field(default_factory=list, init=False, repr=False, compare=False)
     _seg_starts: list[int] = field(default_factory=list, init=False, repr=False, compare=False)
     _seg_prefix_end: list[int] = field(default_factory=list, init=False, repr=False, compare=False)
+    _live_dump_slide: int | None = field(default=None, init=False, repr=False, compare=False)
 
     def _ensure_sec_index(self) -> None:
         n = len(self.sections)
@@ -296,7 +310,7 @@ class LoadedImage:
         return False
 
     def exec_sections(self) -> list[Section]:
-        res = [s for s in self.sections if s.executable and s.size > 0 and s.name not in {".plt", "__stubs", "__auth_stubs", "__objc_stubs"}]
+        res = [s for s in self.sections if s.executable and s.size > 0 and s.name not in {".plt", ".plt.sec", "__stubs", "__auth_stubs", "__objc_stubs"}]
         if res:
             return res
         return [
@@ -613,6 +627,21 @@ def _load_elf(path: Path, data: bytes) -> LoadedImage:
                                 st_t = sym["st_info"]["type"]
                                 if st_t in ("STT_GNU_IFUNC", "STT_LOOS", 10):
                                     img.ifunc_symbols.add(sym.name)
+                                if st_t in ("STT_FUNC", "STT_GNU_IFUNC", "STT_LOOS", 2, 10):
+                                    st_sz = int(sym["st_size"])
+                                    prev_sz = img.elf_func_sizes.get(val, -1)
+                                    if st_sz > prev_sz:
+                                        img.elf_func_sizes[val] = st_sz
+                            except Exception:
+                                pass
+                        elif val > 0:
+                            try:
+                                st_t = sym["st_info"]["type"]
+                                if st_t in ("STT_FUNC", "STT_GNU_IFUNC", "STT_LOOS", 2, 10):
+                                    st_sz = int(sym["st_size"])
+                                    prev_sz = img.elf_func_sizes.get(val, -1)
+                                    if st_sz > prev_sz:
+                                        img.elf_func_sizes[val] = st_sz
                             except Exception:
                                 pass
                 except Exception:
@@ -772,14 +801,18 @@ def _load_elf(path: Path, data: bytes) -> LoadedImage:
             raw_sym = img.read_va(symtab_va + idx * syment, 24)
             if not raw_sym or len(raw_sym) < 24:
                 return ""
-            st_name, st_info, _st_other, _st_shndx, st_value, _st_size = struct.unpack("<IBBHQQ", raw_sym)
+            st_name, st_info, _st_other, _st_shndx, st_value, st_size = struct.unpack("<IBBHQQ", raw_sym)
             sname = _read_cstr_at(strtab_va, st_name, strsz)
             dyn_sym_names[idx] = sname
             if sname and st_value > 0:
                 img.symbols.setdefault(sname, st_value)
                 img.addr_to_sym.setdefault(st_value, sname)
-                if (st_info & 0x0F) == 10:  # STT_GNU_IFUNC
+                st_type = st_info & 0x0F
+                if st_type == 10:  # STT_GNU_IFUNC
                     img.ifunc_symbols.add(sname)
+                if st_type in (2, 10):  # STT_FUNC / STT_GNU_IFUNC
+                    if st_size > img.elf_func_sizes.get(st_value, -1):
+                        img.elf_func_sizes[st_value] = int(st_size)
             return sname
 
         if dynsym is None and symtab_va and strtab_va:
@@ -891,6 +924,30 @@ def _load_elf(path: Path, data: bytes) -> LoadedImage:
                 reconciled.append(fn_va)
         if reconciled:
             img.init_array = reconciled
+
+    # Populate cached ELF `.plt` / `.plt.sec` stub_va -> imported symbol map
+    if img.imports:
+        for sec in img.sections:
+            if sec.name not in (".plt", ".plt.sec") or sec.size < 8 or sec.fileoff >= len(data):
+                continue
+            raw_plt = data[sec.fileoff:min(len(data), sec.fileoff + sec.size)]
+            end_off = len(raw_plt) - 7
+            for off_p in range(0, end_off, 4):
+                w = struct.unpack_from("<I", raw_plt, off_p)[0]
+                if (w & 0x9F000000) != 0x90000000 or (w & 0x1F) not in (16, 17):
+                    continue
+                stub_va = sec.vaddr + off_p
+                got_va = decode_arm64_stub_got_va(raw_plt[off_p:off_p + 16], stub_va)
+                if got_va is None:
+                    continue
+                sname = img.imports.get(got_va)
+                if not sname:
+                    continue
+                if off_p >= 4:
+                    prev_w = struct.unpack_from("<I", raw_plt, off_p - 4)[0]
+                    if (prev_w & 0xFFFFFF3F) == 0xD503241F:  # BTI landing pad
+                        img.stub_symbols.setdefault(stub_va - 4, sname)
+                img.stub_symbols.setdefault(stub_va, sname)
     return img
 
 
@@ -968,6 +1025,7 @@ def _load_macho(path: Path, data: bytes) -> LoadedImage:
             raw_segments.append((segname, vmaddr, fileoff, filesize))
             if segname == "__TEXT":
                 text_base = vmaddr
+                img.text_base = vmaddr
             if segname == "__PAGEZERO" or (initprot == 0 and filesize == 0 and nsects == 0):
                 pos += cmdsize
                 continue
@@ -1034,6 +1092,10 @@ def _load_macho(path: Path, data: bytes) -> LoadedImage:
             exports_trie_cmd = struct.unpack_from("<II", slice_data, pos + 8)
         elif cmd == 0x80000034 and cmdsize >= 16:  # LC_DYLD_CHAINED_FIXUPS
             chained_fixups_cmd = struct.unpack_from("<II", slice_data, pos + 8)
+        elif cmd == 0x26 and cmdsize >= 16:  # LC_FUNCTION_STARTS
+            fs_off, fs_sz = struct.unpack_from("<II", slice_data, pos + 8)
+            img.func_starts_off = int(fs_off)
+            img.func_starts_size = int(fs_sz)
         elif cmd in (0x21, 0x2C) and cmdsize >= 20:  # LC_ENCRYPTION_INFO / LC_ENCRYPTION_INFO_64
             c_off, c_sz, c_id = struct.unpack_from("<III", slice_data, pos + 8)
             img.crypt_off = int(c_off)
@@ -1122,12 +1184,30 @@ def _load_macho(path: Path, data: bytes) -> LoadedImage:
                         if not sname:
                             continue
                         stub_va = s_addr + i * stub_sz
+                        img.stub_symbols.setdefault(stub_va, sname)
                         stub_off = s_off + i * stub_sz
                         if 0 <= stub_off and stub_off + 8 <= len(slice_data):
                             stub_raw = slice_data[stub_off:min(len(slice_data), stub_off + stub_sz)]
                             got_va = decode_arm64_stub_got_va(stub_raw, stub_va)
                             if got_va is not None:
                                 img.imports.setdefault(got_va, sname)
+    # Fallback: populate stub_symbols for __stubs / __auth_stubs from img.imports when LC_DYSYMTAB was absent/incomplete
+    if img.imports and indirect_sections:
+        for sec_type, _sectname, s_addr, s_size, s_off, _res1, res2 in indirect_sections:
+            if sec_type != 0x8:
+                continue
+            stub_sz = res2 if res2 >= 8 else 12
+            cnt = s_size // stub_sz
+            for i in range(cnt):
+                stub_va = s_addr + i * stub_sz
+                if stub_va in img.stub_symbols:
+                    continue
+                stub_off = s_off + i * stub_sz
+                if 0 <= stub_off and stub_off + 8 <= len(slice_data):
+                    stub_raw = slice_data[stub_off:min(len(slice_data), stub_off + stub_sz)]
+                    got_va = decode_arm64_stub_got_va(stub_raw, stub_va)
+                    if got_va is not None and got_va in img.imports:
+                        img.stub_symbols[stub_va] = img.imports[got_va]
     # Reconcile __mod_init_func entries whose raw on-disk value was a chained rebase slot
     if img.init_array and img.relatives:
         mod_sec = next((s for s in img.sections if s.name == "__mod_init_func"), None)

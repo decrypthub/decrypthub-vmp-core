@@ -26,7 +26,7 @@ from .aes_scanner import (
 )
 from .cff_deflatten import deflatten_cff_function
 from .dhbox import DhBox
-from .emu_bundle import BundleSegment, EmuBundle, snapshot_bundle_via_reader
+from .emu_bundle import BundleSegment, EmuBundle, detect_arm64_inline_hook_trampoline, snapshot_bundle_via_reader
 from .emu_workbench import DEFAULT_SESSION_MANAGER, Arm64EmuWorkbench, SessionManager
 from .mcp_tools import (
     LiveBridge,
@@ -106,7 +106,7 @@ from .trace_analysis import (
     slice_trace_rows,
 )
 
-__version__ = "0.8.3"
+__version__ = "0.8.4"
 
 __all__ = [
     "__version__",
@@ -146,6 +146,7 @@ __all__ = [
     "collect_runtime_diagnostics",
     "compare_versions",
     "deflatten_cff_function",
+    "detect_arm64_inline_hook_trampoline",
     "detect_cli_install_method",
     "detect_modified_crypto_tables",
     "detect_x30_dispatchers",

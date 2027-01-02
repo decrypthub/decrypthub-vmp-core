@@ -191,10 +191,40 @@ def _scan_buffer_tables(buf: bytes, base_va: int, region: str) -> dict[str, list
             pos += 1
 
     # 3. Standard & Partially-Modified Hash IV scanner (MD5 / SHA1 / SHA256 / SM3 in LE & BE)
-    if n >= 16:
-        word_count = n // 4
+    # Two-pass per endianness: find all 4-byte-aligned exact standard IVs first, then suppress
+    # false-positive modified-* hits whose VA falls within +/- 16 bytes of any exact standard IV.
+    align_pad = (-base_va) & 3
+    if n - align_pad >= 16:
+        word_count = (n - align_pad) // 4
+        aligned_base = base_va + align_pad
         for endian, fmt_ch in (("le", "<"), ("be", ">")):
-            words = struct.unpack_from(f"{fmt_ch}{word_count}I", buf, 0)
+            words = struct.unpack_from(f"{fmt_ch}{word_count}I", buf, align_pad)
+            std_iv_vas: list[int] = []
+            # Pass 1: exact standard IV matches
+            for algo, std_iv, _min_hits in _HASH_IVS:
+                iv_len = len(std_iv)
+                if word_count < iv_len:
+                    continue
+                first_w = std_iv[0]
+                idx = 0
+                while idx <= word_count - iv_len:
+                    if words[idx] == first_w and words[idx:idx + iv_len] == std_iv:
+                        hit_va = aligned_base + idx * 4
+                        std_iv_vas.append(hit_va)
+                        iv_hits.append({
+                            "algo": algo,
+                            "kind": f"standard-{algo.lower()}-iv",
+                            "endian": endian,
+                            "va": hex(hit_va),
+                            "region": region,
+                            "matchedWords": iv_len,
+                            "totalWords": iv_len,
+                            "actualIvHex": [hex(w) for w in std_iv],
+                        })
+                        idx += iv_len
+                        continue
+                    idx += 1
+            # Pass 2: modified IV matches (skipping any misaligned window within +/- 16B of a standard IV)
             for algo, std_iv, min_hits in _HASH_IVS:
                 iv_len = len(std_iv)
                 if word_count < iv_len:
@@ -207,28 +237,30 @@ def _scan_buffer_tables(buf: bytes, base_va: int, region: str) -> dict[str, list
                         continue
                     win = words[idx:idx + iv_len]
                     exact_pos = sum(1 for a, b in zip(win, std_iv) if a == b)
+                    if exact_pos == iv_len:
+                        idx += iv_len
+                        continue
                     set_hits = sum(1 for w in set(win) if w in std_set)
                     if exact_pos >= min_hits or set_hits >= max(min_hits + 1, iv_len - 1):
-                        if exact_pos == iv_len:
-                            kind = f"standard-{algo.lower()}-iv"
-                            mod_words: list[dict[str, Any]] = []
-                        else:
-                            kind = f"modified-{algo.lower()}-iv"
-                            mod_words = [
-                                {"index": j, "standard": hex(std_iv[j]), "actual": hex(win[j])}
-                                for j in range(iv_len)
-                                if win[j] != std_iv[j]
-                            ]
+                        hit_va = aligned_base + idx * 4
+                        if any(abs(hit_va - s_va) <= 16 for s_va in std_iv_vas):
+                            idx += 1
+                            continue
+                        mod_words = [
+                            {"index": j, "standard": hex(std_iv[j]), "actual": hex(win[j])}
+                            for j in range(iv_len)
+                            if win[j] != std_iv[j]
+                        ]
                         iv_hits.append({
                             "algo": algo,
-                            "kind": kind,
+                            "kind": f"modified-{algo.lower()}-iv",
                             "endian": endian,
-                            "va": hex(base_va + idx * 4),
+                            "va": hex(hit_va),
                             "region": region,
                             "matchedWords": exact_pos,
                             "totalWords": iv_len,
                             "actualIvHex": [hex(w) for w in win],
-                            **({"modifiedWords": mod_words} if mod_words else {}),
+                            "modifiedWords": mod_words,
                         })
                         idx += iv_len
                         continue

@@ -808,6 +808,30 @@ fn decode_arm64_op(pc: u64, insn: u32) -> Arm64Op {
         let rt = (insn & 0x1F) as u8;
         let rn = ((insn >> 5) & 0x1F) as u8;
 
+        // Load-Acquire / Store-Release / Load-Acquire-Exclusive single-threaded semantics:
+        // LDAR / LDARH / LDARB / LDAXR / LDAXRH / LDAXRB / LDXR / LDXRH / LDXRB / STLR / STLRH / STLRB
+        // Encoding: [29:24] == 001000, o1 ([21]) == 0, size = [31:30] -> 1<<size bytes.
+        if ((insn >> 24) & 0x3F) == 0b00_1000 {
+            let size = (insn >> 30) & 0x3;
+            let o2 = (insn >> 23) & 1;
+            let is_load = ((insn >> 22) & 1) != 0;
+            let o1 = (insn >> 21) & 1;
+            let o0 = (insn >> 15) & 1;
+            if o1 == 0 && ((o2 == 1 && o0 == 1) || (o2 == 0 && is_load)) {
+                return Arm64Op::LoadStore {
+                    is_load,
+                    is_simd: false,
+                    sign_extend: false,
+                    sign_extend_64: false,
+                    size_bytes: 1u8 << size,
+                    rt,
+                    rn,
+                    offset: 0,
+                    mode: MemIndexMode::UnsignedOffset,
+                };
+            }
+        }
+
         // NEON LD1 / ST1 (multiple structures): [31]=0, [29:24]=001100
         if (insn >> 31) == 0 && ((insn >> 24) & 0x3F) == 0b00_1100 {
             let is_128 = ((insn >> 30) & 1) != 0;

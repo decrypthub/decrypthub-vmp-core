@@ -17,7 +17,7 @@ from typing import Any, Callable
 from .binary_vmp import analyze_binary_vmp, inspect_binary_vmp
 from .cff_deflatten import deflatten_cff_function
 from .emu_bundle import snapshot_bundle_via_reader
-from .emu_stubs import SUPPORTED_EXTERNAL_STUB_BUILTINS, _STACK_BASE, _STACK_SIZE
+from .emu_stubs import SUPPORTED_EXTERNAL_STUB_BUILTINS, _HEAP_BASE, _HEAP_SIZE, _STACK_BASE, _STACK_SIZE
 from .emu_workbench import DEFAULT_SESSION_MANAGER, Arm64EmuWorkbench, SessionManager
 from .native_bridge import (
     get_native_status,
@@ -99,6 +99,52 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
             },
             "description": "Extra memory ranges to include (e.g., anonymous mmap VM bytecode or white-box table)",
         },
+        "restore_patches": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "va": {"type": ["string", "integer"]},
+                    "address": {"type": ["string", "integer"]},
+                    "bytes_hex": {"type": "string"},
+                    "bytesHex": {"type": "string"},
+                    "origBytesHex": {"type": "string"},
+                    "label": {"type": "string"},
+                    "hookId": {"type": "string"},
+                    "symbol": {"type": "string"},
+                },
+            },
+            "description": "Optional original prologue byte patches ([{va, bytes_hex}]) to overwrite live inline-hook trampolines (e.g. Dobby ldr x17,#8; br x17) in the snapshot and record restoredHooks in manifest.json",
+        },
+        "live_symbols": {
+            "type": "object",
+            "description": "Optional map of runtime library symbol name -> runtime VA (hex or int; ARM64e PAC bits stripped) stored as liveSymbols in manifest.json so vmp_emu_run auto-binds HLE stubs (malloc/free/memcpy/pthread/os_unfair_lock/CCCrypt/ObjC) even when imagePath is null",
+        },
+        "hit_buffers": {
+            "type": "array",
+            "maxItems": 32,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "va": {"type": ["string", "integer"]},
+                    "address": {"type": ["string", "integer"]},
+                    "hex": {"type": "string"},
+                    "bytes_hex": {"type": "string"},
+                    "base64": {"type": "string"},
+                    "label": {"type": "string"},
+                },
+            },
+            "description": "Optional hit-time memory buffers (e.g. from hook_inline capture_multi / root_watch) overlaid into page-aligned snapshot segments overriding stale post-return live reads",
+        },
+        "stack_hex": {
+            "type": "string",
+            "description": "Optional hit-time stack bytes as hex (overlaid at stack_addr or regs['sp'])",
+        },
+        "stack_addr": {
+            "type": ["string", "integer"],
+            "description": "Optional base VA for stack_hex (defaults to regs['sp'])",
+        },
     }
     emu_run_platform_properties: dict[str, Any] = {}
     if platform == "android":
@@ -126,6 +172,7 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
             "description": (
                 "PC-side high-speed ARM64 ELF/Mach-O VMP static analyzer with optional SQLite index cache. "
                 "Lists sections & exported symbols, detects x30-relative inline jump-table dispatchers (+ BFS devirtualization), "
+                "OLLVM/CFF register-indexed jump-table flattening hotspots (`cffJumpTableCandidates` grouped by function), "
                 "indirect `br`/`braa` dispatchers, direct `svc #0/#0x80` syscalls (with syscall names), ARM64e PAC usage, "
                 "ARMv8 crypto clusters, crypto constants, 8KB-512KB white-box LUT entropy spans, Mach-O __cfstring, "
                 "and multi-program interpreter callsites."
@@ -152,11 +199,14 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
         {
             "name": "vmp_disasm",
             "description": (
-                "Static ARM64 ELF/Mach-O binary inspector & disassembler. Supports four modes: "
-                "`disasm` (annotated ARM64 disassembly resolving symbols, PLT stubs, adrp+add/ldr data/strings, and syscall names; "
+                "Static ARM64 ELF/Mach-O binary inspector & disassembler. Supports six modes: "
+                "`disasm` (annotated ARM64 disassembly resolving symbols, Mach-O __stubs/__auth_stubs/__objc_stubs & ELF .plt/.plt.sec imports, adrp+add/ldr/str & adr data/strings, and syscall names; "
                 "auto-normalizes Unicorn runtime VAs like 0x100029464 to file VAs), "
                 "`bytes` (hex + ASCII + u32/u64 word dump of rodata/tables/bytecode blobs), "
-                "`symbols` (search/list defined symbols), and `strings` (search printable ASCII strings in data sections)."
+                "`symbols` (search/list defined symbols), "
+                "`strings` (search printable ASCII strings in data sections), "
+                "`functions` (parse & cache Mach-O LC_FUNCTION_STARTS or ELF symtab STT_FUNC to find enclosing function or list functions in a VA range), and "
+                "`xrefs` (fast vectorized ARM64 data ADRP+ADD/LDR/STR + ADR and call BL/B xref scanner across 250MB+ binaries accepting hex VA(s)/symbol or one-shot string `query`)."
             ),
             "inputSchema": {
                 "type": "object",
@@ -164,12 +214,16 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
                 "required": ["path"],
                 "properties": {
                     "path": {"type": "string", "description": "Local path to ELF (.so) or Mach-O binary"},
-                    "mode": {"type": "string", "enum": ["disasm", "bytes", "symbols", "strings"], "description": "Inspection mode (default 'disasm')"},
-                    "target": {"type": ["string", "integer"], "description": "Symbol name or VA (file VA or 0x100000000+ runtime VA); required for mode='disasm' or 'bytes'"},
-                    "count": {"type": "integer", "minimum": 1, "maximum": 400, "description": "Instruction count for mode='disasm' (default 80)"},
+                    "mode": {"type": "string", "enum": ["disasm", "bytes", "symbols", "strings", "functions", "xrefs"], "description": "Inspection mode (default 'disasm')"},
+                    "target": {"type": ["string", "integer"], "description": "Symbol name, hex VA, comma-separated hex VAs (for mode='xrefs'), or 0x100000000+ runtime VA; required for mode='disasm' or 'bytes'"},
+                    "query": {"type": "string", "description": "String substring for one-shot mode='xrefs' (scans Mach-O __cstring/__const/__objc_methname/+__cfstring or ELF .rodata/.dynstr, then finds all code xrefs); also accepted as an alias for `filter` in mode='strings'/'symbols'/'functions'"},
+                    "xref_kind": {"type": "string", "enum": ["all", "data", "call"], "description": "Xref filter for mode='xrefs': 'all' (default), 'data' (ADRP+ADD/LDR/STR + ADR), or 'call' (BL/B)"},
+                    "kind": {"type": "string", "enum": ["all", "data", "call"], "description": "Alias for `xref_kind` in mode='xrefs'"},
+                    "end_va": {"type": ["string", "integer"], "description": "Optional exclusive end VA for range listing in mode='functions'"},
+                    "count": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Instruction count for mode='disasm' (default 80, max 400) or function count for mode='functions'"},
                     "size": {"type": "integer", "minimum": 1, "maximum": 4096, "description": "Byte length for mode='bytes' (default 256)"},
-                    "filter": {"type": "string", "description": "Optional case-insensitive substring filter for mode='symbols' or 'strings'"},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Max items returned for mode='symbols' or 'strings' (default 200)"},
+                    "filter": {"type": "string", "description": "Optional case-insensitive substring filter for mode='symbols', 'strings', or 'functions' (also accepted as an alias for `query` in mode='xrefs' when `target` is omitted)"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Max items returned (default: 200 for symbols/strings, 100 for functions, 80 for xrefs)"},
                 },
             },
             "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
@@ -215,6 +269,11 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
                     "run_init_arrays": {"type": "boolean", "description": "Execute ELF .init_array / Mach-O __mod_init_func / __init_offsets constructors before invoking symbol (default false)"},
                     "run_jni_onload": {"type": "boolean", "description": "Invoke exported JNI_OnLoad(JavaVM*, NULL) before calling symbol to populate RegisterNatives bindings (default false)"},
                     "symbol": {"type": ["string", "integer"], "description": "Export symbol name, RegisterNatives method name, or hex VA to invoke"},
+                    "va_space": {
+                        "type": "string",
+                        "enum": ["auto", "runtime", "file"],
+                        "description": "Address space for hex `symbol` when `imageSlide != 0`: 'auto' (default: auto-slides VAs below imageBase and emits vaSpaceWarning on file-vs-runtime overlap), 'file' (always add imageSlide), or 'runtime' (use exact runtime VA without adding slide)",
+                    },
                     "args": {
                         "type": "array",
                         "maxItems": 16,
@@ -304,6 +363,22 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
                     "system_properties": {"type": "object", "description": "Optional Android system property overrides for __system_property_get/find/read"},
                     "vfs_mounts": {"type": "object", "description": "Optional map of guest path -> host directory or static text content mounted in VirtualFS"},
                     "objc_mocks": {"type": "object", "description": "Optional map of 'Class.selector' -> constant mock value for iOS ObjcRuntime"},
+                    "live_symbols": {"type": "object", "description": "Optional map of runtime library symbol name -> runtime VA (hex or int) to auto-bind built-in libc/malloc/pthread/os_unfair_lock/CommonCrypto/ObjC HLE stubs (merges with bundle manifest.json liveSymbols)"},
+                    "restore_patches": {
+                        "type": "array",
+                        "maxItems": 64,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "va": {"type": ["string", "integer"]},
+                                "address": {"type": ["string", "integer"]},
+                                "bytes_hex": {"type": "string"},
+                                "bytesHex": {"type": "string"},
+                                "origBytesHex": {"type": "string"},
+                            },
+                        },
+                        "description": "Optional original prologue byte patches ([{va, bytes_hex}]) overlaid onto mapped and lazy-fetched pages",
+                    },
                     **emu_run_platform_properties,
                     "jni_callbacks": {"type": "object", "description": "Optional map of 'Class.method' / 'Class.field' / 'method' -> constant string/int/bytes return values for JNIEnv stub"},
                     "external_stubs": {
@@ -389,6 +464,8 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
                     "max_blocks": {"type": "integer", "minimum": 4, "maximum": 2048, "description": "Max static basic blocks for mode='deflatten' (default 512)"},
                     "max_explored_states": {"type": "integer", "minimum": 4, "maximum": 512, "description": "Max micro-emulation BFS hops for mode='deflatten' (default 128)"},
                     "out_dir": {"type": "string", "description": "Optional output directory for mode='deflatten' to emit apply_deflatten_ida.py and deflatten_report.json"},
+                    "lazy_live_fetch": {"type": "boolean", "description": "Fetch unmapped 4KB pages from connected live device on demand during mode='dispatch' (default false)"},
+                    "max_lazy_pages": {"type": "integer", "minimum": 0, "maximum": 65536, "description": "Max demand-paged 4KB pages fetched via lazy_live_fetch in mode='dispatch' (default 2048)"},
                 },
             },
             "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
@@ -782,6 +859,10 @@ def _configure_workbench_env(
         for sname, sspec in args["external_stubs"].items():
             if isinstance(sspec, dict):
                 wb.register_external_stub(str(sname), sspec)
+    if isinstance(args.get("restore_patches"), list) and args["restore_patches"]:
+        wb.register_restore_patches(args["restore_patches"])
+    if isinstance(args.get("live_symbols"), dict) and args["live_symbols"]:
+        wb.bind_live_symbols(args["live_symbols"])
     patch = args.get("patch_hex")
     if isinstance(patch, dict) and patch.get("target") is not None and patch.get("hex"):
         wb.patch_bytes(patch["target"], bytes.fromhex(str(patch["hex"])))
@@ -792,6 +873,74 @@ def _configure_workbench_env(
     if bool(args.get("run_jni_onload", False)):
         jni_onload_report = wb.run_jni_onload(jni_callbacks=args.get("jni_callbacks"))
     return extra_bins_info, init_array_report, jni_onload_report
+
+
+def _maybe_attach_android_jni_hint(
+    res: dict[str, Any],
+    *,
+    wb: Arm64EmuWorkbench,
+    args: dict[str, Any],
+    call_vals: list[int],
+    bridge: LiveBridge | None,
+) -> None:
+    """Attach an actionable hint when an Android run crashes on a live heap/MTE `JNIEnv*` in `x0`."""
+    if res.get("completed") or res.get("hint"):
+        return
+    is_android = (
+        (wb.bundle is not None and wb.bundle.platform == "android")
+        or (bridge is not None and bridge.platform == "android")
+        or (wb.img is not None and wb.img.fmt == "elf")
+    )
+    if not is_android:
+        return
+    raw_args = args.get("args") or ()
+    passed_jni_env = any(
+        isinstance(item, dict) and str(item.get("type") or "").strip().lower() == "jni_env"
+        for item in raw_args
+    )
+    if passed_jni_env:
+        return
+    stop_reason = str(res.get("stopReason") or "")
+    err_upper = str(res.get("error") or "").upper()
+    sig_val = res.get("signal")
+    has_fault_sc = any(
+        isinstance(sc, dict) and sc.get("abi") == "fault"
+        for sc in (res.get("syscalls") or ())
+    )
+    is_crash = (
+        stop_reason in {"signal_crash", "uc_error"}
+        or sig_val in {4, 11}
+        or any(tok in err_upper for tok in ("SIGILL", "SIGSEGV", "EXITCODE=132", "EXITCODE=139", "INSN_INVALID", "UNMAPPED"))
+        or has_fault_sc
+    )
+    if not is_crash:
+        return
+    entry_x0: int | None = None
+    if call_vals:
+        entry_x0 = int(call_vals[0])
+    elif getattr(wb, "_bundle_raw_regs", None) and "x0" in wb._bundle_raw_regs:
+        entry_x0 = int(wb._bundle_raw_regs["x0"])
+    elif wb._bundle_regs and "x0" in wb._bundle_regs:
+        entry_x0 = int(wb._bundle_regs["x0"])
+    if entry_x0 is None or entry_x0 == 0 or entry_x0 == wb._jni_env_ptr:
+        return
+    clean_x0 = entry_x0 & 0x0000FFFFFFFFFFFF
+    if _HEAP_BASE <= clean_x0 < _HEAP_BASE + _HEAP_SIZE:
+        return
+    looks_live_ptr = ((entry_x0 >> 56) != 0 and clean_x0 >= 0x10000) or (
+        0x10000000 <= clean_x0 < 0x0000800000000000
+    )
+    if not looks_live_ptr:
+        return
+    hint_msg = (
+        f"Android emulation crashed (SIGILL/SIGSEGV) while x0={hex(entry_x0)} looks like a live "
+        "heap/MTE pointer (likely a live libart.so JNIEnv*). Pass `args: [{\"type\": \"jni_env\"}, ...]` "
+        "to `vmp_emu_run` to route JNI calls through Unicorn's built-in JNIEnv HLE bridge instead of "
+        "executing live libart.so code."
+    )
+    res["hint"] = hint_msg
+    if isinstance(res.get("actionableError"), dict):
+        res["actionableError"]["hint"] = hint_msg
 
 
 def dispatch_vmp_tool(
@@ -823,10 +972,13 @@ def dispatch_vmp_tool(
                 args["path"],
                 mode=str(args.get("mode") or "disasm"),
                 target=args.get("target"),
-                count=int(args.get("count", 80)),
+                query=args.get("query"),
+                xref_kind=str(args.get("xref_kind") or args.get("kind") or "all"),
+                end_va=args.get("end_va"),
+                count=int(args["count"]) if args.get("count") is not None else None,
                 size=int(args.get("size", 256)),
                 filter_text=args.get("filter"),
-                limit=int(args.get("limit", 200)),
+                limit=int(args["limit"]) if args.get("limit") is not None else None,
             ),
         }
 
@@ -852,6 +1004,11 @@ def dispatch_vmp_tool(
             pointer_window_bytes=int(args.get("pointer_window_bytes", 4096)),
             extra_ranges=extras,
             meta={"source": f"{bridge.platform}-mcp-snapshot"},
+            restore_patches=args.get("restore_patches"),
+            live_symbols=args.get("live_symbols"),
+            hit_buffers=args.get("hit_buffers"),
+            stack_hex=args.get("stack_hex"),
+            stack_addr=args.get("stack_addr"),
         )
         consistency_note = (
             "Live memory segments are read at snapshot time while `regs` come from the caller's "
@@ -918,6 +1075,10 @@ def dispatch_vmp_tool(
                 for sname, sspec in args["external_stubs"].items():
                     if isinstance(sspec, dict):
                         wb.register_external_stub(str(sname), sspec)
+            if isinstance(args.get("restore_patches"), list) and args["restore_patches"]:
+                wb.register_restore_patches(args["restore_patches"])
+            if isinstance(args.get("live_symbols"), dict) and args["live_symbols"]:
+                wb.bind_live_symbols(args["live_symbols"])
             patch = args.get("patch_hex")
             if isinstance(patch, dict) and patch.get("target") is not None and patch.get("hex"):
                 wb.patch_bytes(patch["target"], bytes.fromhex(str(patch["hex"])))
@@ -926,6 +1087,7 @@ def dispatch_vmp_tool(
                 raise ValueError("vmp_emu_run requires at least one of `binary`, `bundle`, or an active `session_id`")
             wb = Arm64EmuWorkbench(
                 None if bundle else binary,
+                platform=(bridge.platform if (bridge is not None and bridge.platform != "generic") else None),
                 tracer_pid=int(args.get("tracer_pid", 0)),
                 fixed_time_sec=int(args.get("fixed_time_sec", 1798300000)),
                 page_fetcher=fetcher,
@@ -1038,6 +1200,7 @@ def dispatch_vmp_tool(
                 exp_info["harnessPy"] = str(hp)
             target_res["exportedDhBox"] = exp_info
 
+        va_space = str(args.get("va_space") or "auto")
         if want_native_l1 or want_native_l0:
             prev_rec_b = wb._record_boundaries
             prev_rep_b = wb._replay_boundaries
@@ -1062,6 +1225,7 @@ def dispatch_vmp_tool(
                         phase_bucket_insns=int(args.get("phase_bucket_insns", 1_000_000)),
                         outbufs=outbufs,
                         scan_aes_schedules=bool(args.get("scan_aes_schedules", True)),
+                        va_space=va_space,
                     )
                 else:
                     handled_nat, nat_res, fb_reason = run_native_l0_from_workbench(
@@ -1073,8 +1237,11 @@ def dispatch_vmp_tool(
                         scan_aes_schedules=bool(args.get("scan_aes_schedules", True)),
                         enable_threading=args.get("enable_threading"),
                         thread_quantum_insns=int(args.get("thread_quantum_insns", 20_000)),
+                        va_space=va_space,
                     )
                 if handled_nat and nat_res is not None:
+                    if wb._last_va_space_warning:
+                        nat_res["vaSpaceWarning"] = wb._last_va_space_warning
                     if args.get("record_boundaries"):
                         b_list = list(wb._boundary_events)
                         if wb.bundle is not None and b_list:
@@ -1104,6 +1271,7 @@ def dispatch_vmp_tool(
                             nat_res["sessionClosed"] = sm.close(session_id)
                     if include_diag or "error" in nat_res or nat_res.get("stopReason") == "signal_crash":
                         nat_res["diagnostics"] = collect_runtime_diagnostics()
+                    _maybe_attach_android_jni_hint(nat_res, wb=wb, args=args, call_vals=call_vals, bridge=bridge)
                     _maybe_export_dhbox(nat_res)
                     ok_flag = ("error" not in nat_res) and (nat_res.get("stopReason") != "signal_crash")
                     return {"ok": ok_flag, **nat_res}
@@ -1135,6 +1303,7 @@ def dispatch_vmp_tool(
             skip_insns=int(args.get("skip_insns", 0)),
             count_insns=True,
             hook_pcs=args.get("hook_pcs"),
+            va_space=va_space,
         )
         trace_rows = res.pop("traceRows", [])
         if args.get("record_boundaries") and wb.bundle is not None and res.get("boundaries"):
@@ -1206,6 +1375,7 @@ def dispatch_vmp_tool(
                 res["sessionClosed"] = sm.close(session_id)
         if include_diag or "error" in res or res.get("stopReason") == "signal_crash":
             res["diagnostics"] = collect_runtime_diagnostics()
+        _maybe_attach_android_jni_hint(res, wb=wb, args=args, call_vals=call_vals, bridge=bridge)
         _maybe_export_dhbox(res)
         return {"ok": ("error" not in res) and (res.get("stopReason") != "signal_crash"), **res}
 
@@ -1230,7 +1400,16 @@ def dispatch_vmp_tool(
         binary = args.get("binary")
         if not binary and not bundle:
             raise ValueError("vmp_emu_dispatch requires at least one of `binary` or `bundle`")
-        wb = Arm64EmuWorkbench(None if bundle else binary)
+        use_lazy_d = bool(args.get("lazy_live_fetch", False))
+        fetcher_d = bridge.read_mem if (use_lazy_d and bridge is not None) else None
+        rpc_d = bridge.rpc_call if bridge is not None else None
+        wb = Arm64EmuWorkbench(
+            None if bundle else binary,
+            platform=(bridge.platform if (bridge is not None and bridge.platform != "generic") else None),
+            page_fetcher=fetcher_d,
+            max_lazy_pages=int(args.get("max_lazy_pages", 2048)),
+            rpc_call=rpc_d,
+        )
         if bundle:
             wb.load_snapshot_bundle(bundle, binary_override=binary)
         call_vals, _ = _materialize_args(wb, args.get("args"))
@@ -1245,7 +1424,7 @@ def dispatch_vmp_tool(
             probe_range=int(args.get("probe_range", 256)),
             max_insns=int(args.get("max_insns", 20_000_000)),
         )
-        return {"ok": True, "mode": mode, **res}
+        return {"ok": "error" not in res, "mode": mode, **res}
 
     if name == "vmp_emu_diff":
         if not args.get("binary") and not args.get("bundle"):
@@ -1291,10 +1470,13 @@ def dispatch_vmp_tool(
             raise ValueError(f"vmp_analyze_trace(mode={mode!r}) requires `path`")
         max_scan = int(args.get("max_scan", 2_000_000 if mode in {"vmp", "profile", "export_tracedb"} else 16384))
         if mode == "profile":
+            prof_base = args.get("image_base")
+            if not prof_base:
+                prof_base = args.get("module_base", 0)
             out = profile_vm_architecture(
                 args["path"],
                 binary_path=args.get("binary"),
-                image_base=args.get("image_base", 0),
+                image_base=prof_base,
                 max_handlers=int(args.get("max_handlers", 64)),
                 max_rows=max_scan,
             )
@@ -1354,7 +1536,15 @@ def dispatch_vmp_tool(
             raise ValueError(f"vmp_analyze_trace(mode={mode!r}) requires `path`")
         rows = load_trace_file(args["path"], max_rows=max_scan)
         if mode == "vmp":
-            out = analyze_vmp_rows(rows, max_preview=int(args.get("max_preview", 64)))
+            vmp_base = args.get("module_base")
+            if not vmp_base:
+                vmp_base = args.get("image_base", 0)
+            out = analyze_vmp_rows(
+                rows,
+                max_preview=int(args.get("max_preview", 64)),
+                binary_path=args.get("binary"),
+                module_base=vmp_base,
+            )
         elif mode == "lift":
             out = lift_trace_slice(
                 rows,
@@ -1554,12 +1744,73 @@ def dispatch_vmp_tool(
                 max_trials=int(args.get("dfa_max_trials", 256)),
                 max_insns=probe_max_insns,
             )
+            has_sbox_tables = bool((res.get("cryptoTables") or {}).get("sboxTables"))
+            if not has_sbox_tables and "cryptoTables" not in res:
+                try:
+                    has_sbox_tables = bool(detect_modified_crypto_tables(args["binary"]).get("sboxTables"))
+                except Exception:
+                    has_sbox_tables = False
             if handled_dfa and dfa_rep is not None:
+                if not dfa_rep.get("ok"):
+                    raw_err = str(dfa_rep.get("error") or "")
+                    faults_collected = int(dfa_rep.get("faultCiphertextsCollected") or dfa_rep.get("usableFaults") or 0)
+                    if not has_sbox_tables and (
+                        faults_collected == 0
+                        or "UNMAPPED" in raw_err.upper()
+                        or "unmapped" in raw_err.lower()
+                    ):
+                        dfa_rep = {
+                            **dfa_rep,
+                            "ok": False,
+                            "reason": "no-whitebox-block-cipher-detected",
+                            "hint": (
+                                f"No AES/SM4 white-box S-box/round tables were detected and DFA did not collect usable "
+                                f"fault ciphertexts ({raw_err or 'no fault ciphertexts'}). Verify the target implements "
+                                f"a white-box {dfa_alg.upper()} block cipher and that `arg_template` matches its ABI."
+                            ),
+                        }
+                    else:
+                        dfa_rep = {
+                            **dfa_rep,
+                            "reason": dfa_rep.get("reason") or "dfa-execution-failed",
+                            "hint": dfa_rep.get("hint") or (
+                                f"White-box DFA ({dfa_alg}) failed ({raw_err or 'no key recovered'}). "
+                                "Check `arg_template`, `dfa_state_offset`, or `dfa_fault_pc`."
+                            ),
+                        }
                 res["dfa"] = dfa_rep
                 res["nativeAccelerated"] = True
                 res["nativeBackend"] = "dh-vmp-native"
             else:
-                res["dfa"] = {"ok": False, "error": dfa_err or "dh_vmp_native DFA unavailable"}
+                nat_avail = bool(get_native_status().get("available"))
+                if not nat_avail:
+                    res["dfa"] = {
+                        "ok": False,
+                        "reason": "native-backend-unavailable",
+                        "error": dfa_err or "dh_vmp_native DFA unavailable",
+                        "hint": (
+                            "Build or install `dh_vmp_native` (`cargo build --release --manifest-path native/Cargo.toml`) "
+                            "to enable parallel COW white-box DFA."
+                        ),
+                    }
+                elif not has_sbox_tables:
+                    res["dfa"] = {
+                        "ok": False,
+                        "reason": "no-whitebox-block-cipher-detected",
+                        "error": dfa_err or "DFA failed before collecting fault ciphertexts",
+                        "hint": (
+                            f"No AES/SM4 white-box S-box/round tables were detected and DFA failed "
+                            f"({dfa_err or 'unmapped/failed'}). Verify the target implements a white-box "
+                            f"{dfa_alg.upper()} cipher and check `arg_template`."
+                        ),
+                    }
+                else:
+                    res["dfa"] = {
+                        "ok": False,
+                        "reason": "dfa-execution-failed",
+                        "error": dfa_err or "dh_vmp_native DFA failed",
+                        "hint": "Check `arg_template`, `dfa_state_offset`, or `dfa_fault_pc`.",
+                    }
         return {"ok": True, **res}
 
     if name == "vmp_verify_oracle":

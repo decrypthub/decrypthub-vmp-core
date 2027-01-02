@@ -24,7 +24,7 @@
 
 ## 1. `vmp_analyze_binary`
 
-PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引缓存（Schema v3 完整保存最多 2000 条 `imports` 与 512 条 `indirectBranches`），完整支持 ELF `DT_RELA`/TLS 重定位、Mach-O `LC_DYLD_EXPORTS_TRIE` / `LC_ENCRYPTION_INFO_64`、默认精简视图 `detail=false` 截断上限（`indirectBranches` 上限 24 并返回 `indirectBranchesTotal`/`indirectBranchesTruncated`，`imports` 上限 48 并返回 `importCount`/`importsTruncated`）、`.eh_frame_hdr` 函数计数（`ehFrameHdr` / `ehFrameFunctionCount`）、`.rela.dyn` 三指针 `JNINativeMethod` 表识别（`jniNativeTableCandidates`），以及基于 `.rodata` 背景熵中位数与均匀度校准的 `whiteboxLutCandidates`（`confidence: "high" | "medium" | "low"`、`rodataBackgroundEntropy`、`uniformityScore`）。
+PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引缓存（Schema v3 完整保存最多 2000 条 `imports` 与 512 条 `indirectBranches`），完整支持 ELF `DT_RELA`/TLS 重定位、Mach-O `LC_DYLD_EXPORTS_TRIE` / `LC_ENCRYPTION_INFO_64`、按所属函数聚类的 OLLVM/CFF 寄存器索引跳表平坦化热点识别（`cffJumpTableCandidates` / `cffJumpTableTotalFunctions`）、默认精简视图 `detail=false` 截断上限（`indirectBranches` 上限 24 并返回 `indirectBranchesTotal`/`indirectBranchesTruncated`，`cffJumpTableCandidates` 上限 16，`imports` 上限 48 并返回 `importCount`/`importsTruncated`）、`.eh_frame_hdr` 函数计数（`ehFrameHdr` / `ehFrameFunctionCount`）、`.rela.dyn` 三指针 `JNINativeMethod` 表识别（`jniNativeTableCandidates`），以及基于 `.rodata` 背景熵中位数与均匀度校准的 `whiteboxLutCandidates`（`confidence: "high" | "medium" | "low"`、`rodataBackgroundEntropy`、`uniformityScore`）。
 
 - **工具注解**：`readOnlyHint: true`，`destructiveHint: false`，`openWorldHint: false`
 
@@ -39,25 +39,28 @@ PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引�
 
 ## 2. `vmp_disasm`
 
-静态 ARM64 ELF/Mach-O 检视与注释反汇编工具，自动把 Unicorn 运行期 VA（如 `0x100029464`）归一化为文件 VA。
+静态 ARM64 ELF/Mach-O 检视、函数边界索引、高速交叉引用扫描与注释反汇编工具，自动把 Unicorn 运行期 VA（如 `0x100029464`）归一化为文件 VA，并自动标注 Mach-O `__stubs`/`__auth_stubs`/`__objc_stubs` 与 ELF `.plt`/`.plt.sec` 导入调用。
 
 - **工具注解**：`readOnlyHint: true`，`destructiveHint: false`，`openWorldHint: false`
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
 | `path` | `string` | 是 | — | 本地 ELF（`.so`）或 Mach-O 文件路径。 |
-| `mode` | `"disasm" \| "bytes" \| "symbols" \| "strings"` | 否 | `"disasm"` | 检视模式。 |
-| `target` | `string \| integer` | 条件必填 | — | 符号名、文件 VA 或 `0x100000000+` 运行期 VA（`disasm` 与 `bytes` 模式必填）。 |
-| `count` | `integer`（`1..400`） | 否 | `80` | `mode="disasm"` 反汇编指令条数。 |
+| `mode` | `"disasm" \| "bytes" \| "symbols" \| "strings" \| "functions" \| "xrefs"` | 否 | `"disasm"` | 检视模式（`mode="functions"` 解析 Mach-O `LC_FUNCTION_STARTS`、ELF `.symtab`，并在剥离符号的 ELF 上自动回退至 `.eh_frame`/`.eh_frame_hdr` FDE 表并标注 `source="elf_eh_frame"`）。 |
+| `target` | `string \| integer` | 条件必填 | — | 符号名、文件 VA、逗号分隔 VA 列表（`xrefs` 模式）或 `0x100000000+` 运行期 VA（`disasm` 与 `bytes` 模式必填）。 |
+| `query` | `string` | 否 | `null` | `mode="xrefs"` 一键字符串查询子串（自动扫描 Mach-O `__cstring`/`__const`/`__objc_methname` + `__cfstring` 或 ELF `.rodata`/`.dynstr` 并定位代码交叉引用）。 |
+| `xref_kind` | `"all" \| "data" \| "call"` | 否 | `"all"` | `mode="xrefs"` 交叉引用类型过滤（`ADRP+ADD/LDR/STR` + `ADR` 或 `BL`/`B`）；同时支持别名 `kind`。 |
+| `end_va` | `string \| integer` | 否 | `null` | `mode="functions"` 范围列举的可选结束 VA（不含）。 |
+| `count` | `integer`（`1..500`） | 否 | `80`（`disasm`） | `mode="disasm"` 反汇编指令条数（上限 `400`）或 `mode="functions"` 函数条数。 |
 | `size` | `integer`（`1..4096`） | 否 | `256` | `mode="bytes"` 转储字节长度。 |
-| `filter` | `string` | 否 | `null` | `symbols` 或 `strings` 模式的不区分大小写子串过滤条件。 |
-| `limit` | `integer`（`1..500`） | 否 | `200` | `symbols` 或 `strings` 模式最大返回条目数。 |
+| `filter` | `string` | 否 | `null` | `symbols`、`strings` 或 `functions` 模式的不区分大小写子串过滤条件。 |
+| `limit` | `integer`（`1..500`） | 否 | `200` / `100` / `80` | 最大返回条目数（`symbols`/`strings` 默认 `200`，`functions` 默认 `100`，`xrefs` 默认 `80`）。 |
 
 ---
 
 ## 3. `vmp_snapshot_for_emu`
 
-从在线设备冻结目标寄存器、调用栈、寄存器指针邻域和自定义内存区间，打包为便携 `emu_bundle/`。需宿主注入在线 `LiveBridge.read_mem`（接入 `LiveBridge.read_mem_batch` 时自动批量读取）。返回值附带 `consistencyNote`，提示活体内存是在快照时刻读取而 `regs` 来自断点命中时刻。
+从在线设备冻结目标寄存器、调用栈、寄存器指针邻域和自定义内存区间，打包为便携 `emu_bundle/`。需宿主注入在线 `LiveBridge.read_mem`（接入 `LiveBridge.read_mem_batch` 时自动批量读取）。返回值附带 `consistencyNote`（提示活体内存是在快照时刻读取而 `regs` 来自断点命中时刻），自动过滤非指针值（如 8 字节可打印 ASCII 字符串或小整数）不纳入 `x0..x28` 指针抓取，对重叠的页对齐段自动去重（非命中段在重叠区间内容不一致时输出 `segmentOverlapWarnings`），并确保命中瞬间捕获的 `hit_buffers` 与 `stack_hex`/`stack_addr` 始终**最后**叠加从而覆盖陈旧活体读数，自动检测 `regs["pc"]` 处未还原的 ARM64 内联 Hook 跳板并输出 `inlineHookTrampolineWarning`，支持应用可选 `restore_patches`（记录 `restoredHooks`）并在 `manifest.json` 持久化剥离 ARM64e PAC 高 16 位的运行时 `liveSymbols`。
 
 - **工具注解**：`readOnlyHint: false`，`destructiveHint: false`，`openWorldHint: true`
 
@@ -70,6 +73,11 @@ PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引�
 | `stack_bytes` | `integer`（`4096..262144`） | 否 | `32768` | 栈快照窗口大小（字节）。 |
 | `pointer_window_bytes` | `integer`（`4096..65536`） | 否 | `4096` | 每个指针型 `x0..x28` 寄存器的抓取窗口大小。 |
 | `extra_ranges` | `array<object>`（最多 32 项） | 否 | `[]` | 额外内存区间（`{va, size: 1..1048576, label?}`），如匿名 `mmap` 字节码或白盒表。 |
+| `hit_buffers` | `array<object>`（最多 64 项） | 否 | `[]` | 可选断点命中瞬间抓取的内存缓冲列表（`[{va, hex \| bytes_hex \| base64, label?}]`），按页叠加并覆盖命中后陈旧的活体内存读数（在 `manifest.json` 中记录 `hitBuffers`）。 |
+| `stack_hex` | `string` | 否 | `null` | 可选断点命中瞬间抓取的十六进制栈字节，叠加至 `stack_addr`（默认 `regs["sp"]`）覆盖陈旧活体栈读数。 |
+| `stack_addr` | `string \| integer` | 否 | `regs["sp"]` | `stack_hex` 对应的可选起始客体 VA。 |
+| `restore_patches` | `array<object>`（最多 64 项） | 否 | `[]` | 可选原始序言字节补丁（`[{va, bytes_hex}]`），覆盖快照段中的活体内联 Hook 跳板（如 Dobby `ldr x17, #8; br x17`）并在 `manifest.json` 记录 `restoredHooks`。 |
+| `live_symbols` | `object` | 否 | `null` | 可选运行时库符号到地址映射（十六进制或整数，自动剥离 ARM64e PAC 高 16 位），以 `liveSymbols` 存入 `manifest.json`，令 `vmp_emu_run` 在 `imagePath=null` 时也能自动挂接内置 HLE 桩（`malloc`/`free`/`memcpy`/`pthread_*`/`os_unfair_lock_*`/`CCCrypt`/`objc_*`）。 |
 | `session` *(仅 Android)* | `string` | 否 | `null` | `platform="android"` 时附加（ADH 多会话选择器）。 |
 | `bundleId`、`processGeneration`、`pid` *(仅 iOS)* | `string` / `integer` | 否 | `null` | `platform="ios"` 时附加（IDH 目标选择器；`pid >= 2` 启用 Mode-0 跨进程读内存）。 |
 
@@ -77,13 +85,14 @@ PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引�
 
 ## 4. `vmp_emu_run`
 
-在 `Arm64EmuWorkbench`（或可选 Rust `dh_vmp_native` 原生加速器）中基于本地二进制、`emu_bundle/` v1 / `.dhbox` v2 快照或持久 `session_id` 仿真执行目标 ARM64 函数。加载含 `regs` 的 `bundle` 时会保留已映射的 `sp`/`x29` 与被调用者保存/SIMD 寄存器（未传 `args` 时同时保留 `x0..x7`），并在 `memoryMap.bundleSegmentsApplied` 列出每个已叠加段 `{va, size, overlaysImage}`；原生线程因致命信号退出（非 sentinel 处的 `exitCode >= 128`）会准确返回 `ok: false`、`completed: false`、`stopReason: "signal_crash"` 与 `signal`。
+在 `Arm64EmuWorkbench`（或可选 Rust `dh_vmp_native` 原生加速器）中基于本地二进制、`emu_bundle/` v1 / `.dhbox` v2 快照或持久 `session_id` 仿真执行目标 ARM64 函数。加载含 `regs` 的 `bundle` 时会保留已映射的 `sp`/`x29` 与被调用者保存/SIMD 寄存器（未传 `args` 时同时保留 `x0..x7`），Android 平台会自动剥离加载寄存器的 TBI 高字节（`0xb4...`）并在运行时对带标签数据访问做页别名映射，iOS 平台会自动在 `0xFFFFFC000` 映射只读合成 commpage（支持 `mach_continuous_time`）并提供 `libc++` HLE 桩（`_Znwm`/`_Znam`/`_ZdlPv`/`_ZdaPv`、`std::__1::__call_once` 与 Apple ARM64 SSO `std::__1::basic_string<char>`），并在 `memoryMap.bundleSegmentsApplied` 列出每个已叠加段 `{va, size, overlaysImage, overlaysGot?}`，若快照段覆盖了镜像 ELF `.got`/`.got.plt` 或 Mach-O `__la_symbol_ptr`/`__got`/`__auth_got` 导入槽会自动回填 Unicorn HLE 导入桩（`memoryMap.gotSlotsPreserved`）；自动绑定 `manifest.json` 中的 `liveSymbols` 并叠加 `restoredHooks`（覆盖后续按需懒加载页）；发生未映射/权限异常时 `crashDiagnostics` 精确输出 `faultAddr`/`faultAccess`/`faultSize`/`lazyFetchError`；Android 下若携带活体堆/MTE `x0` 发生 `SIGILL`/`SIGSEGV` 崩溃且未传 `{"type":"jni_env"}` 时自动给出 `hint`；原生线程因致命信号退出（非 sentinel 处的 `exitCode >= 128`）会准确返回 `ok: false`、`completed: false`、`stopReason: "signal_crash"` 与 `signal`。
 
 - **工具注解**：`readOnlyHint: false`，`destructiveHint: false`，`openWorldHint: false`
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
 | `symbol` | `string \| integer` | 是 | — | 待调用导出符号名、`RegisterNatives` 动态注册方法名或十六进制 VA。 |
+| `va_space` | `"auto" \| "runtime" \| "file"` | 否 | `"auto"` | 当 `imageSlide != 0` 时如何解释数值/十六进制 `symbol`：`"file"` 自动加 `imageSlide`，`"runtime"` 按原值执行，`"auto"` 对低于 `imageBase` 的地址自动加滑移，且当重叠区地址命中文件 VA 函数入口时输出 `vaSpaceWarning`。 |
 | `binary` | `string` | 条件必填 | `null` | 本地 ELF/Mach-O 路径（`binary`、`bundle` 与活跃 `session_id` 至少提供一项）。 |
 | `extra_binaries` | `array<string>`（最多 8 项） | 否 | `[]` | 可选伴生 `.so`/`.dylib` 镜像列表，挂载后自动重绑主镜像匹配的 GOT 导入与 `dlsym`。 |
 | `bundle` | `string` | 条件必填 | `null` | `emu_bundle/` v1 或 `.dhbox` v2 快照目录路径。 |
@@ -129,6 +138,8 @@ PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引�
 | `system_properties` | `object` | 否 | `null` | 可选 Android 系统属性覆写映射，供 `__system_property_get/find/read/read_callback` 返回。 |
 | `vfs_mounts` | `object` | 否 | `null` | 可选 `VirtualFS` 挂载表（客体路径 -> 宿主机目录路径或静态文本内容）。 |
 | `objc_mocks` | `object` | 否 | `null` | 可选 iOS `ObjcRuntime` 常量 Mock 表（`"Class.selector"` -> 返回值）。 |
+| `live_symbols` | `object` | 否 | `null` | 可选运行时符号到 VA 映射（与快照 `manifest.json` `liveSymbols` 合并），在 `imagePath=null` 时自动挂接内置 HLE 桩。 |
+| `restore_patches` | `array<object>`（最多 64 项） | 否 | `[]` | 可选原始序言字节补丁（`[{va, bytes_hex}]`），叠加至已映射页与后续懒加载页。 |
 | `jni_callbacks` | `object` | 否 | `null` | `"Class.method"` / `"Class.field"` / `"method"` 到常量返回值的映射表。 |
 | `external_stubs` | `object` | 否 | `null` | 外部导入符号到自定义桩配置的映射（`{return, returnCstr, returnBytesHex, outMemWrites, builtin}`；支持的 `builtin` 取值：`adler32`、`compress2`、`crc32`、`md5`、`noop`、`rand_bytes`、`sha256`、`uncompress`）。 |
 | `patch_hex` | `{target, hex}` | 否 | `null` | 执行前应用的字节补丁（自动失效 Unicorn TB 缓存）。 |
@@ -139,7 +150,7 @@ PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引�
 
 ## 5. `vmp_emu_dispatch`
 
-在 Unicorn 中执行分发器追踪与 OLLVM 控制流平坦化（CFF）反平坦化。支持两种模式：`mode="dispatch"`（追踪指定间接分发器 `dispatch_pc` 的 Handler 命中频率并主动探测 `0..probe_range-1` Opcode 映射）与 `mode="deflatten"`（基于静态骨架 + Unicorn 强制双分支微仿真自动识别 CFF 主分发器，在 `csel`/条件分支处双路分叉恢复干净 CFG、折叠不透明谓词并可选生成 IDA 脚本）。
+在 Unicorn 中执行分发器追踪与 OLLVM 控制流平坦化（CFF）反平坦化。支持两种模式：`mode="dispatch"`（追踪指定间接分发器 `dispatch_pc` 的 Handler 命中频率、支持可选 `lazy_live_fetch` 并在故障时输出结构化 `crashDiagnostics`，可主动探测 `0..probe_range-1` Opcode 映射）与 `mode="deflatten"`（基于静态骨架 + Unicorn 强制双分支微仿真自动识别经典直接回边枢纽、间接跳表 `br` 分发器及 `x30` 返回表分发器 `cffStyle: "x30_ret_table"`，在 `csel`/条件分支处双路分叉恢复干净 CFG、折叠不透明谓词并可选生成 IDA 脚本）。
 
 - **工具注解**：`readOnlyHint: true`，`destructiveHint: false`，`openWorldHint: false`
 
@@ -157,6 +168,8 @@ PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引�
 | `probe_opcodes` | `boolean` | 否 | `false` | 是否在首次命中时快照并主动遍历探测 `0..probe_range-1`。 |
 | `probe_range` | `integer`（`1..256`） | 否 | `256` | 主动探测的 Opcode 范围上限。 |
 | `max_insns` | `integer`（`1..20000000`） | 否 | `20000000` | 指令执行预算（`mode="dispatch"`）。 |
+| `lazy_live_fetch` | `boolean` | 否 | `false` | `mode="dispatch"` 下命中未映射 4 KiB 页时通过 `LiveBridge.read_mem` 按需拉取。 |
+| `max_lazy_pages` | `integer`（`0..65536`） | 否 | `2048` | `mode="dispatch"` 下 `lazy_live_fetch=true` 的最大按需拉取页数上限。 |
 | `max_func_bytes` | `integer`（`256..262144`） | 否 | `65536` | 静态切块最大扫描字节范围（`mode="deflatten"`）。 |
 | `max_blocks` | `integer`（`4..2048`） | 否 | `512` | 最大静态基本块数量上限（`mode="deflatten"`）。 |
 | `max_explored_states` | `integer`（`4..512`） | 否 | `128` | 微仿真 BFS 最大状态探索跳数（`mode="deflatten"`）。 |
@@ -166,7 +179,7 @@ PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引�
 
 ## 6. `vmp_emu_diff`
 
-对两组输入参数（`args_a` vs. `args_b`）执行差分 Unicorn 仿真，精确定位首个 PC 分叉、首个访存分叉与输出字节差异。
+对两组输入参数（`args_a` vs. `args_b`）执行差分 Unicorn 仿真，精确定位首个 PC 分叉、首个访存分叉与输出字节差异，同时返回 `traceTruncated`（指示轨迹是否触及 `maxTraceRows` 上限）及 `memDiffNote`（未开启内存记录或提前截断时的说明）。
 
 - **工具注解**：`readOnlyHint: true`，`destructiveHint: false`，`openWorldHint: false`
 
@@ -190,7 +203,7 @@ PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引�
 
 ## 7. `vmp_analyze_trace`
 
-纯 PC 侧百万级轨迹分析器，支持 8 种专用分析模式。`mode="vmp"` 与 `mode="profile"` 除识别间接跳转与 `x30`-ret 分发器外，亦支持识别商业 VMP 条件比较树分发器（`cmp`/`subs`/`tst` + `b.<cc>`/`cbz`/`cbnz`/`tbz`/`tbnz`，通过 `cmpTreeDispatchers` 以及 `likelyVmpDispatchers` / `primaryDispatcher` 中的 `kind: "cmp-tree"`、`dispatcherKind: "cmp-tree"` 和可执行 `recommendations` 输出）。
+纯 PC 侧百万级轨迹分析器，支持 8 种专用分析模式。`mode="vmp"` 与 `mode="profile"` 除识别间接跳转与 `x30`-ret 分发器外，亦支持识别商业 VMP 条件比较树分发器（`cmp`/`subs`/`tst` + `b.<cc>`/`cbz`/`cbnz`/`tbz`/`tbnz`，通过 `cmpTreeDispatchers` 以及 `likelyVmpDispatchers` / `primaryDispatcher` 中的 `kind: "cmp-tree"`、`dispatcherKind: "cmp-tree"` 和可执行 `recommendations` 输出）。在 `mode="vmp"` 与 `mode="profile"` 下，若提供 `binary` 与 `module_base`/`image_base`，紧凑/仅 PC 轨迹会自动从 `likelyVmpDispatchers` 中排除普通 ARM64 `ret` 与 PLT 桩（未传 `binary` 时输出 `compactTraceNote`），紧凑轨迹还会输出 `cryptoAnalysisSkippedReason` 而非静默归零，稀疏过滤轨迹（`only_at_pcs`）会标记 `traceFilteredSparse: true`，且 `vpcCandidates` 评分会惩罚低基数指针型寄存器以优先选出高基数单调递增 VPC。`mode="decompile_native"` 支持将 ARM64 原子获取/释放读写指令（`ldar`/`ldarh`/`ldarb`/`ldaxr`/`stlr`/`stlrh`/`stlrb`）按单线程访存语义提升，并在 `bitExactVerified` 为 `false` 时显式输出 `"degraded": true` 与 `"warning"`。
 
 - **工具注解**：`readOnlyHint: false`，`destructiveHint: false`，`openWorldHint: false`
 
@@ -224,7 +237,7 @@ PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引�
 
 ## 8. `vmp_probe_crypto`
 
-基于 Unicorn 的黑盒/白盒差分密码学探测工具，支持可选 Rust 多核并行 COW 差分阶段定位以及自动化白盒 AES-128 & SM4-128 DFA 主密钥恢复。
+基于 Unicorn 的黑盒/白盒差分密码学探测工具，支持可选 Rust 多核并行 COW 差分阶段定位以及自动化白盒 AES-128 & SM4-128 DFA 主密钥恢复。当输出在全部扰动下均未变化或全零时返回 `classification: "unknown"` 与 `warning`；在 4 字节对齐且距离标准哈希 IV +/- 16 字节内自动抑制错位 `modified-*-iv` 误报；当 `run_dfa=true` 在非白盒目标或缺少 `dh_vmp_native` 时失败，返回结构化 `"reason": "no-whitebox-block-cipher-detected"` / `"native-backend-unavailable"` 与可执行 `hint`。
 
 - **工具注解**：`readOnlyHint: true`，`destructiveHint: false`，`openWorldHint: false`
 

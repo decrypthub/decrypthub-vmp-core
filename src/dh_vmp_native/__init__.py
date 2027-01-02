@@ -1,7 +1,7 @@
 """DecryptHub Native Rust ARM64 Emulation, Observation/Diff/DFA & SSA Decompilation Engine."""
 from __future__ import annotations
 
-__version__ = "0.8.3"
+__version__ = "0.8.4"
 
 from ._ffi import (
     ARM64_REGS,

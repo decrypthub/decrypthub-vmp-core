@@ -34,10 +34,11 @@
 ### 仿真快照、`.dhbox` v2、持久会话与 Unicorn 工作台
 - `BundleSegment`、`EmuBundle` — 便携 `emu_bundle/` v1 快照数据类与管理器（`create`、`load`、`save_boundaries`、`load_boundaries`）。
 - `DhBox` — 自包含 `.dhbox` v2 离线黑盒包，继承并 100% 向后兼容 `EmuBundle` v1（`create_v2`、`from_workbench`、`load`、`apply_to_workbench`、`export_blackbox_harness(..., with_http_server=...)`）。
-- `snapshot_bundle_via_reader(output_dir, *, platform, regs, read_mem, ...)` — 通过内存读取回调抓取真机快照。
+- `snapshot_bundle_via_reader(output_dir, *, platform, regs, read_mem, restore_patches=None, live_symbols=None, ...)` — 通过内存读取回调抓取真机快照，支持应用可选 `restore_patches`（`restoredHooks`）、持久化剥离 PAC 位的 `liveSymbols` 并在 `regs["pc"]` 仍命中内联 Hook 跳板时输出 `inlineHookTrampolineWarning`。
+- `detect_arm64_inline_hook_trampoline(code: bytes, pc: int) -> dict | None` — 检测目标 PC 处的 ARM64 内联 Hook 跳板（`ldr x16/x17, #8; br x16/x17`、`adrp+add+br`、`adrp+ldr+br`）。
 - `SessionManager`、`DEFAULT_SESSION_MANAGER` — LRU 跨调用持久工作台会话管理器，支持 `get()`、`put()`、`save_checkpoint()`、`restore_checkpoint()` 与 `close()`。
 - `Arm64EmuWorkbench` — 组合 `JniEnvMixin` + `PosixStubsMixin` + 模块化 `os/` 层 + `PatchOverlayManager` 的 ARM64 Unicorn 仿真工作台：
-  - 生命周期：`load_extra_image()`、`run_init_arrays()`、`run_jni_onload()`、`load_snapshot_bundle()`、`capture_clean_state()`、`restore_clean_state()`、`patch_bytes()`
+  - 生命周期：`load_extra_image()`、`run_init_arrays()`、`run_jni_onload()`、`load_snapshot_bundle()`、`bind_live_symbols()`、`register_restore_patches()`、`capture_clean_state()`、`restore_clean_state()`、`patch_bytes()`
   - 内存与 JNI：`malloc()`、`free()`、`alloc_bytes()`、`alloc_cstr()`、`read_cstr()`、`setup_jni_env()`、`setup_java_vm()`、`jni_register_object()`、`jni_get_object()`、`register_external_stub()`，以及 `UC_HOOK_MEM_FETCH_UNMAPPED` 懒加载代码页
   - 执行与探测：`run_call()`、`locate_io_window()`、`capture_checkpoint()`、`restore_checkpoint()`、`resume_from_checkpoint()`、`trace_dispatch()`、`diff_calls()`、`probe_crypto_oracle()`
 - `probe_pipeline_stages(workbench_or_binary, target, make_base_call, perturbations, ...)` — 零指令反汇编开销的差分 `UC_HOOK_MEM_WRITE` 数据流阶段定界器。

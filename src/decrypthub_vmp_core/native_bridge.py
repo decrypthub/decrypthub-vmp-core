@@ -558,6 +558,12 @@ def build_native_session_from_image(
         struct.pack_into("<Q", tls_buf, _PAGE + 0x28, 0x5A5A_CAFE_BABE_1337)
         sess.map_segment(_TLS_BASE - _PAGE, _PAGE * 8, rw, bytes(tls_buf))
 
+        # Apple ARM64 synthetic Commpage at 0xFFFFFC000 for Mach-O images (mach_continuous_time)
+        if img.fmt == "macho":
+            from .emu_workbench import _IOS_COMMPAGE_BASE, _IOS_COMMPAGE_SIZE, _build_ios_commpage_bytes
+
+            sess.map_segment(_IOS_COMMPAGE_BASE, _IOS_COMMPAGE_SIZE, int(mod.UC_PROT_READ), _build_ios_commpage_bytes())
+
         # Generous stack window in Layer 0 so multi-core workers never fault on deep VMP frames
         sp = _STACK_BASE + _STACK_SIZE - 0x4000
         st_lo = max(_STACK_BASE, _align_down(sp - max(0x10000, int(stack_window_bytes))))
@@ -894,6 +900,7 @@ def _build_wb_observability_fields(
     wb: Arm64EmuWorkbench,
     *,
     stub_start_idx: int,
+    stub_counts_start: Counter[str] | None = None,
     sc_start_idx: int,
     jni_start_idx: int = 0,
     objc_start_idx: int = 0,
@@ -902,9 +909,7 @@ def _build_wb_observability_fields(
     """Assemble workbench stub/syscall/JNI/ObjC/lazy/patch/actionableError fields matching pure-Python runs."""
     from .self_heal import build_actionable_error
 
-    run_stubs = wb.stub_calls[stub_start_idx:]
-    unhandled_stubs = sorted({str(c["name"]) for c in run_stubs if c.get("unhandled") and c.get("name")})
-    stub_summary = dict(Counter(str(c.get("name") or "?") for c in run_stubs).most_common(128))
+    unhandled_stubs, stub_summary = wb._summarize_stub_calls(stub_start_idx, stub_counts_start)
     run_syscalls = wb.syscalls[sc_start_idx:]
     unhandled_sc = next((s for s in run_syscalls if s.get("unhandled")), None)
     pdir_opt = wb.patch_overlay.patch_dir if wb.patch_overlay else None
@@ -954,6 +959,7 @@ def build_native_session_from_workbench(
     stack_window_bytes: int = 0x100000,
     enable_hybrid_callbacks: bool = False,
     preserve_bundle_regs: bool | None = None,
+    va_space: str = "auto",
 ) -> tuple[Any, int, int, int]:
     """Mirror an initialized `Arm64EmuWorkbench` into a Rust `NativeEmuSession`.
 
@@ -979,7 +985,7 @@ def build_native_session_from_workbench(
     if enable_hybrid_callbacks:
         wb._sync_patch_overlay()
 
-    entry_va = wb.resolve_symbol(target)
+    entry_va = wb.resolve_symbol(target, va_space=va_space)
     sp, x29, x0_x7, spill_args = wb._resolve_call_frame(
         call_args, preserve_bundle_regs=preserve_bundle_regs
     )
@@ -1114,6 +1120,8 @@ def build_native_session_from_workbench(
                     _record_mapped(lo, hi, rwx)
 
         # 5. Any remaining custom-mapped code/data regions on wb.uc (excluding stack/heap/tls/stubs)
+        from .emu_workbench import _IOS_COMMPAGE_BASE, _IOS_COMMPAGE_SIZE
+
         custom_regions: list[tuple[int, int]] = []
         for r_lo, r_hi, _r_perm in wb.uc.mem_regions():
             lo = _align_down(int(r_lo))
@@ -1129,9 +1137,11 @@ def build_native_session_from_workbench(
             if hi - lo > 64 * 1024 * 1024:
                 continue
             if not _ranges_overlap(lo, hi, mapped_ranges):
-                sess.map_segment(lo, hi - lo, rwx, bytes(wb.uc.mem_read(lo, hi - lo)))
-                _record_mapped(lo, hi, rwx)
-                custom_regions.append((lo, hi - lo))
+                seg_perm = int(mod.UC_PROT_READ) if (lo == _IOS_COMMPAGE_BASE and hi == _IOS_COMMPAGE_BASE + _IOS_COMMPAGE_SIZE) else rwx
+                sess.map_segment(lo, hi - lo, seg_perm, bytes(wb.uc.mem_read(lo, hi - lo)))
+                _record_mapped(lo, hi, seg_perm)
+                if seg_perm != int(mod.UC_PROT_READ):
+                    custom_regions.append((lo, hi - lo))
         sess._dh_custom_regions = custom_regions
 
         # 6. TLS region (8 pages: [_TLS_BASE - _PAGE, _TLS_BASE + 7*_PAGE), Bionic slot -1 + canary + PT_TLS)
@@ -1258,7 +1268,54 @@ def build_native_session_from_workbench(
         }
 
         if wb._page_fetcher is not None:
-            sess.set_page_fetcher(wb._page_fetcher, budget=wb._max_lazy_pages)
+            def _native_page_fetcher(page_va: int, length: int) -> bytes | None:
+                page = _align_down(int(page_va))
+                req_len = max(_PAGE, int(length))
+                blob: bytes | None = None
+                source = "bundle-cache"
+                if page in wb._lazy_page_cache:
+                    blob = wb._lazy_page_cache[page]
+                    source = "mem-cache"
+                if blob is None and wb.bundle is not None:
+                    blob = wb.bundle.get_lazy_page(page)
+                    if blob is not None:
+                        source = "bundle-cache"
+                if blob is None:
+                    source = "live-device"
+                    try:
+                        blob = wb._page_fetcher(page, req_len)
+                        if not blob:
+                            wb._last_mem_fault = {
+                                "faultAddr": hex(page_va),
+                                "faultPage": hex(page),
+                                "faultAccess": "lazy",
+                                "faultSize": int(length),
+                                "lazyFetchError": f"live read_mem({hex(page)}, {req_len}) returned None/empty",
+                            }
+                            return None
+                    except Exception as exc:  # noqa: BLE001
+                        wb._last_mem_fault = {
+                            "faultAddr": hex(page_va),
+                            "faultPage": hex(page),
+                            "faultAccess": "lazy",
+                            "faultSize": int(length),
+                            "lazyFetchError": f"live page_fetcher raised {type(exc).__name__}: {exc}",
+                        }
+                        return None
+                clean_page = wb._apply_restored_hooks_to_page(page, blob[:_PAGE].ljust(_PAGE, b"\x00"))
+                wb._lazy_page_cache[page] = clean_page
+                if source == "live-device" and wb.bundle is not None:
+                    wb.bundle.cache_lazy_page(page, clean_page)
+                wb.lazy_pages_fetched.append({
+                    "page": hex(page),
+                    "accessAddr": hex(page_va),
+                    "size": int(length),
+                    "op": "lazy",
+                    "source": source,
+                })
+                return clean_page
+
+            sess.set_page_fetcher(_native_page_fetcher, budget=wb._max_lazy_pages)
     except Exception:
         sess.close()
         raise
@@ -1344,6 +1401,7 @@ def run_native_threaded_from_workbench(
     scan_aes_schedules: bool = True,
     enable_hybrid_callbacks: bool = True,
     preserve_bundle_regs: bool | None = None,
+    va_space: str = "auto",
 ) -> tuple[bool, dict[str, Any] | None, str | None]:
     """Run multi-threaded ARM64 code inside Rust `CooperativeScheduler` with full hybrid
     `BoundaryManager` callbacks (`pthread_create`/`pthread_join`/`pthread_mutex_*`/`pthread_cond_*`,
@@ -1352,9 +1410,12 @@ def run_native_threaded_from_workbench(
     mod = load_native_module()
     if mod is None:
         return False, None, "dh_vmp_native unavailable"
+    if getattr(wb, "_live_symbol_stubs", None):
+        return False, None, "live_symbols HLE hooks require Python Unicorn workbench"
 
     sess = None
     stub_start_idx = len(wb.stub_calls)
+    stub_counts_start = Counter(wb._stub_call_counts)
     sc_start_idx = len(wb.syscalls)
     jni_start_idx = len(wb._jni_calls)
     objc_start_idx = len(wb.objc.objc_calls)
@@ -1372,6 +1433,7 @@ def run_native_threaded_from_workbench(
             call_args,
             enable_hybrid_callbacks=enable_hybrid_callbacks,
             preserve_bundle_regs=preserve_bundle_regs,
+            va_space=va_space,
         )
         frame = getattr(sess, "_dh_call_frame", None)
         if isinstance(frame, dict):
@@ -1462,6 +1524,7 @@ def run_native_threaded_from_workbench(
         obs_fields = _build_wb_observability_fields(
             wb,
             stub_start_idx=stub_start_idx,
+            stub_counts_start=stub_counts_start,
             sc_start_idx=sc_start_idx,
             jni_start_idx=jni_start_idx,
             objc_start_idx=objc_start_idx,
@@ -1540,6 +1603,7 @@ def run_native_l0_from_workbench(
     enable_threading: bool | None = None,
     thread_quantum_insns: int = 20_000,
     preserve_bundle_regs: bool | None = None,
+    va_space: str = "auto",
 ) -> tuple[bool, dict[str, Any] | None, str | None]:
     """Run L0 bare-metal ARM64 execution in Rust `NativeEmuSession` with optional zero-fallback
     hybrid syscall + stub callbacks. Automatically upgrades to Rust `CooperativeScheduler` when
@@ -1548,6 +1612,8 @@ def run_native_l0_from_workbench(
     Returns `(handled, result_dict, fallback_reason)`. Falls back cleanly ONLY if `dh_vmp_native`
     is unavailable or an unrecoverable native runtime error occurs.
     """
+    if getattr(wb, "_live_symbol_stubs", None):
+        return False, None, "live_symbols HLE hooks require Python Unicorn workbench"
     use_threaded = (
         bool(enable_threading)
         if enable_threading is not None
@@ -1564,6 +1630,7 @@ def run_native_l0_from_workbench(
             scan_aes_schedules=scan_aes_schedules,
             enable_hybrid_callbacks=enable_hybrid_callbacks,
             preserve_bundle_regs=preserve_bundle_regs,
+            va_space=va_space,
         )
 
     mod = load_native_module()
@@ -1572,6 +1639,7 @@ def run_native_l0_from_workbench(
 
     sess = None
     stub_start_idx = len(wb.stub_calls)
+    stub_counts_start = Counter(wb._stub_call_counts)
     sc_start_idx = len(wb.syscalls)
     jni_start_idx = len(wb._jni_calls)
     objc_start_idx = len(wb.objc.objc_calls)
@@ -1583,6 +1651,7 @@ def run_native_l0_from_workbench(
             call_args,
             enable_hybrid_callbacks=enable_hybrid_callbacks,
             preserve_bundle_regs=preserve_bundle_regs,
+            va_space=va_space,
         )
         r0 = sess.run_l0(entry_va, sentinel, max_insns=int(max_insns), timeout_us=int(timeout_us))
         if not r0.get("ok") or r0.get("error"):
@@ -1599,6 +1668,7 @@ def run_native_l0_from_workbench(
         obs_fields = _build_wb_observability_fields(
             wb,
             stub_start_idx=stub_start_idx,
+            stub_counts_start=stub_counts_start,
             sc_start_idx=sc_start_idx,
             jni_start_idx=jni_start_idx,
             objc_start_idx=objc_start_idx,
@@ -1654,6 +1724,7 @@ def run_native_heatmap_from_workbench(
     watch_ranges: list[dict[str, Any]] | None = None,
     enable_hybrid_callbacks: bool = True,
     preserve_bundle_regs: bool | None = None,
+    va_space: str = "auto",
 ) -> tuple[bool, dict[str, Any] | None, str | None]:
     """Run L1 Rust native heatmap + Jaccard phase segmentation in `NativeEmuSession` with
     zero-fallback hybrid syscall + stub callbacks.
@@ -1664,9 +1735,12 @@ def run_native_heatmap_from_workbench(
     mod = load_native_module()
     if mod is None:
         return False, None, "dh_vmp_native unavailable"
+    if getattr(wb, "_live_symbol_stubs", None):
+        return False, None, "live_symbols HLE hooks require Python Unicorn workbench"
 
     sess = None
     stub_start_idx = len(wb.stub_calls)
+    stub_counts_start = Counter(wb._stub_call_counts)
     sc_start_idx = len(wb.syscalls)
     jni_start_idx = len(wb._jni_calls)
     objc_start_idx = len(wb.objc.objc_calls)
@@ -1678,6 +1752,7 @@ def run_native_heatmap_from_workbench(
             call_args,
             enable_hybrid_callbacks=enable_hybrid_callbacks,
             preserve_bundle_regs=preserve_bundle_regs,
+            va_space=va_space,
         )
         bucket_blocks = max(64, int(phase_bucket_insns) // 8)
         r1 = mod.run_heatmap(
@@ -1778,6 +1853,7 @@ def run_native_heatmap_from_workbench(
         obs_fields = _build_wb_observability_fields(
             wb,
             stub_start_idx=stub_start_idx,
+            stub_counts_start=stub_counts_start,
             sc_start_idx=sc_start_idx,
             jni_start_idx=jni_start_idx,
             objc_start_idx=objc_start_idx,
@@ -2095,6 +2171,9 @@ def _format_decompile_response(
 ) -> dict[str, Any]:
     pass_stats = rep.get("passStats") or {}
     verify_obj = rep.get("verify") or {}
+    bit_exact = bool(verify_obj.get("bitExact", False))
+    passed = int(verify_obj.get("vectorsPassed", 0))
+    tested = int(verify_obj.get("vectorsTested", 0))
     out: dict[str, Any] = {
         "ok": bool(rep.get("ok")),
         "mode": "decompile_native",
@@ -2105,11 +2184,30 @@ def _format_decompile_response(
         "traceEdgesCount": int(trace_edges_count),
         "simbaLinearRewrites": int(pass_stats.get("simbaLinearRewrites", 0)),
         "simbaAffinePolyRewrites": int(pass_stats.get("simbaAffinePolyRewrites", 0)),
-        "bitExactVerified": bool(verify_obj.get("bitExact", False)),
-        "vectorsPassed": int(verify_obj.get("vectorsPassed", 0)),
-        "vectorsTotal": int(verify_obj.get("vectorsTested", 0)),
+        "bitExactVerified": bit_exact,
+        "degraded": not bit_exact,
+        "vectorsPassed": passed,
+        "vectorsTotal": tested,
         **rep,
     }
+    if not bit_exact:
+        reason = verify_obj.get("reason") or rep.get("error") or ("0 vectors tested" if tested == 0 else "output mismatch")
+        if tested > 0 and passed == 0:
+            out["warning"] = (
+                f"DEGRADED DECOMPILATION: bit-exact verification failed (0/{tested} vectors passed; "
+                f"reason={reason}). Emitted C/Python is incomplete or approximate and must NOT be "
+                "treated as verified parity."
+            )
+        elif tested > 0:
+            out["warning"] = (
+                f"DEGRADED DECOMPILATION: partial verification ({passed}/{tested} vectors passed, "
+                f"bitExactVerified=False; reason={reason}). Inspect unmodeled instructions or side effects."
+            )
+        else:
+            out["warning"] = (
+                f"DEGRADED DECOMPILATION: bit-exact verification did not verify any vectors "
+                f"(vectorsTested=0; reason={reason})."
+            )
     if base_va is not None:
         out["baseVa"] = hex(base_va)
     return out

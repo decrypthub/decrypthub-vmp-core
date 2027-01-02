@@ -6,6 +6,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.8.4] — 2027-01-02
+
+### Added
+- **Sub-second vectorized ARM64 `vmp_disasm(mode="xrefs"|"functions")` & stripped ELF `.eh_frame` FDE fallback (`binary_vmp.py`, `binary_loader.py`)**:
+  - Scans 64M+ instructions (258 MB Mach-O `__text`) in ~0.13s–0.36s, annotates `__stubs`/`__auth_stubs`/`__objc_stubs`/`.plt` imports and unambiguous `cstr="..."` vs `bytes(16)=...` targets, continues past inline `.word`/`udf` traps, and falls back to DWARF `.eh_frame`/`.eh_frame_hdr` FDE function tables (`source="elf_eh_frame"`) for stripped ELFs in both `vmp_disasm(mode="functions")` and `vmp_analyze_binary` `cffJumpTableCandidates`.
+- **Commercial OLLVM / CFF `deflatten` upgrades (`cff_deflatten.py`, `binary_vmp.py`)**:
+  - Added vectorized register-indexed jump-table CFF detector (`cffJumpTableCandidates` mapped to FDE function starts), indirect jump-table / MBA / `csel` dispatcher resolution, Meituan-style `x30`-return-table (`x30_ret_table`) CFF detection, and false-positive guards preventing small `bl`/`memcpy` loops from being misclassified as CFF switch hubs.
+- **iOS ARM64 LiveBridge completeness (`emu_workbench.py`, `emu_stubs.py`, `native_bridge.py`, `os/ios/{frameworks,syscalls}.py`)**:
+  - Mapped synthetic read-only iOS commpage at `0xFFFFFC000` (`[0x90]=0, [0x91]=1, [0xA8..0xB0]=0`) in both Python Unicorn and Rust `dh_vmp_native`.
+  - Added iOS `libc++` HLE stubs (`std::__1::__call_once`, Apple ARM64 ABI v1 SSO `std::__1::basic_string<char>`, `_Znwm`/`_Znam`/`_ZdlPv`/`_ZdaPv`), Darwin XNU Mach VM traps (`-10/-12/-14/-15/-16/-18/-19/-24/-25`), and `liveSymbols` HLE stub binding even when `imagePath=null`.
+- **Hit-time snapshot precision, GOT/PLT preservation & Android TBI (`emu_bundle.py`, `dhbox.py`, `emu_workbench.py`, `mcp_tools.py`)**:
+  - Added `hit_buffers` (`[{va, hex|bytes_hex|base64, label?}]`), `stack_hex`/`stack_addr`, `restore_patches` (with ARM64 inline-hook trampoline detection), and `va_space` (`"auto"|"runtime"|"file"`).
+  - Deduplicates overlapping snapshot pages so hit-time `stack_hex`/`hit_buffers` ALWAYS apply last, filters printable ASCII / non-pointer registers out of automatic pointer-window reads, preserves ELF `.got`/`.got.plt` and Mach-O `__la_symbol_ptr`/`__got`/`__auth_got` HLE import stubs against snapshot overlay clobbering (`overlaysGot`, `gotSlotsPreserved`), and strips Android ARM64 TBI (`0xb4...`) tags transparently.
+- **Rust `dh-vmp-native` ARM64 acquire/release decoding (`native/src/decompiler/arm64_decode.rs`)**:
+  - Added `ldar`/`ldarh`/`ldarb`/`ldaxr`/`ldxr`/`stlr`/`stlrh`/`stlrb` decoding for `decompile_native` and honest `degraded: true` + warning whenever `bitExactVerified` is `false`.
+
+### Fixed
+- **Live-pulled ARM64e PAC ASLR slide inference (`binary_loader.py`)**: Fixed `_infer_live_dump_slide` for live-dumped Mach-O images so `__cfstring`, `__objc_selrefs`, and `__objc_stubs` xrefs resolve accurately.
+- **LiveBridge telemetry, lazy fetch inside stubs & `vmp_emu_dispatch` (`emu_workbench.py`, `emu_stubs.py`, `native_bridge.py`, `mcp_tools.py`)**: Fixed empty `lazyPagesFetched`/`stubCallsSummary`/`jniCalls` across Python & Rust backends, enabled transparent lazy-page fetching inside HLE stubs via `_SwitchableUc`, wired `lazy_live_fetch`/`max_lazy_pages`/`crashDiagnostics` into `vmp_emu_dispatch(mode="dispatch")`, and surfaced `faultAddr`/`lazyFetchError`/Android `JNIEnv*` hints in `crashDiagnostics`.
+- **Trace & crypto probe precision (`trace_analysis.py`, `stage_profiler.py`, `emu_workbench.py`)**: Excluded ARM64 `ret`/PLT callsites from compact-trace VMP dispatchers; rebalanced `vpcCandidates` to penalize low-cardinality `.data` pointers; added `cryptoAnalysisSkippedReason` and sparse `only_at_pcs` guards; added `vmp_probe_crypto` all-zero/unchanged ABI warning, structured `no-whitebox-block-cipher-detected` DFA skip, 4-byte aligned standard MD5/SHA1 IV precedence, and `vmp_emu_diff` `traceTruncated`/`memDiffNote`.
+- **Hermetic test isolation (`tests/conftest.py`)**: Isolated `DECRYPTHUB_VMP_PATCH_DIR` in pytest so user global patches never pollute test runs.
+
+---
+
 ## [0.8.3] — 2027-01-02
 
 ### Fixed

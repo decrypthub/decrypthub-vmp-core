@@ -34,10 +34,11 @@ The top-level package `decrypthub_vmp_core` re-exports all stable public symbols
 ### Emulation Snapshots, `.dhbox` v2, Persistent Sessions & Unicorn Workbench
 - `BundleSegment`, `EmuBundle` — Portable `emu_bundle/` v1 snapshot dataclass and manager (`create`, `load`, `save_boundaries`, `load_boundaries`).
 - `DhBox` — Self-contained `.dhbox` v2 offline blackbox bundle extending `EmuBundle` (`create_v2`, `from_workbench`, `load`, `apply_to_workbench`, `export_blackbox_harness(..., with_http_server=...)`). 100% backward compatible with `EmuBundle` v1.
-- `snapshot_bundle_via_reader(output_dir, *, platform, regs, read_mem, ...)` — Capture a live device snapshot via a memory-reader callback.
+- `snapshot_bundle_via_reader(output_dir, *, platform, regs, read_mem, restore_patches=None, live_symbols=None, ...)` — Capture a live device snapshot via a memory-reader callback, applying optional `restore_patches` (`restoredHooks`), persisting PAC-stripped `liveSymbols`, and emitting `inlineHookTrampolineWarning` if `regs["pc"]` still contains an inline-hook trampoline.
+- `detect_arm64_inline_hook_trampoline(code: bytes, pc: int) -> dict | None` — Detect ARM64 inline-hook trampolines (`ldr x16/x17, #8; br x16/x17`, `adrp+add+br`, `adrp+ldr+br`) at a target PC.
 - `SessionManager`, `DEFAULT_SESSION_MANAGER` — LRU persistent workbench session registry supporting cross-call `get()`, `put()`, `save_checkpoint()`, `restore_checkpoint()`, and `close()`.
 - `Arm64EmuWorkbench` — Composed ARM64 Unicorn emulator (`JniEnvMixin` + `PosixStubsMixin` + modular `os/` layer + `PatchOverlayManager`):
-  - Lifecycle: `load_extra_image()`, `run_init_arrays()`, `run_jni_onload()`, `load_snapshot_bundle()`, `capture_clean_state()`, `restore_clean_state()`, `patch_bytes()`
+  - Lifecycle: `load_extra_image()`, `run_init_arrays()`, `run_jni_onload()`, `load_snapshot_bundle()`, `bind_live_symbols()`, `register_restore_patches()`, `capture_clean_state()`, `restore_clean_state()`, `patch_bytes()`
   - Memory & JNI: `malloc()`, `free()`, `alloc_bytes()`, `alloc_cstr()`, `read_cstr()`, `setup_jni_env()`, `setup_java_vm()`, `jni_register_object()`, `jni_get_object()`, `register_external_stub()`, plus `UC_HOOK_MEM_FETCH_UNMAPPED` lazy code paging
   - Execution & probing: `run_call()`, `locate_io_window()`, `capture_checkpoint()`, `restore_checkpoint()`, `resume_from_checkpoint()`, `trace_dispatch()`, `diff_calls()`, `probe_crypto_oracle()`
 - `probe_pipeline_stages(workbench_or_binary, target, make_base_call, perturbations, ...)` — Zero-disasm differential `UC_HOOK_MEM_WRITE` dataflow stage locator.

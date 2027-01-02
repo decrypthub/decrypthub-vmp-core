@@ -344,7 +344,14 @@ class PosixStubsMixin:
             try:
                 chunk = bytes(self.uc.mem_read(cur, chunk_len))
             except UcError:
-                break
+                lazy_fn = getattr(self, "_lazy_fetch_page_for_stub", None)
+                if callable(lazy_fn) and lazy_fn(cur):
+                    try:
+                        chunk = bytes(self.uc.mem_read(cur, chunk_len))
+                    except UcError:
+                        break
+                else:
+                    break
             nul = chunk.find(b"\x00")
             if nul >= 0:
                 out.extend(chunk[:nul])
@@ -392,15 +399,62 @@ class PosixStubsMixin:
         uc.reg_write(A.UC_ARM64_REG_LR, self._trampoline_ret_addr)
         uc.reg_write(A.UC_ARM64_REG_X16, int(target_fn) & 0xFFFFFFFFFFFFFFFF)
 
-    def _get_or_create_stub(self, name: str) -> int:
+    _DARWIN_PLATFORM_STUB_ALIASES: dict[str, str] = {
+        "_platform_memmove": "memmove",
+        "_platform_memcpy": "memcpy",
+        "_platform_memset": "memset",
+        "_platform_bzero": "bzero",
+        "_platform_memcmp": "memcmp",
+        "_platform_memchr": "memchr",
+        "_platform_strlen": "strlen",
+        "_platform_strnlen": "strnlen",
+        "_platform_strcmp": "strcmp",
+        "_platform_strncmp": "strncmp",
+        "_platform_strchr": "strchr",
+        "_platform_strcpy": "strcpy",
+        "_platform_strncpy": "strncpy",
+        "_platform_strlcpy": "strlcpy",
+        "__bzero": "bzero",
+        "___bzero": "bzero",
+        "___memcpy_chk": "__memcpy_chk",
+        "___memmove_chk": "__memmove_chk",
+        "___memset_chk": "__memset_chk",
+        "___snprintf_chk": "__snprintf_chk",
+        "___sprintf_chk": "__sprintf_chk",
+        "___vsnprintf_chk": "__vsnprintf_chk",
+        "___strcpy_chk": "__strcpy_chk",
+        "___strncpy_chk": "__strncpy_chk",
+        "___strlen_chk": "__strlen_chk",
+    }
+
+    def _resolve_registered_stub_addr(self, name: str) -> int | None:
+        """Resolve an existing built-in/OS HLE stub address by symbol name (handles ELF `@VER`,
+        Mach-O leading `_`, C++ `_Z...`, and Darwin `_platform_*` aliases) without creating a noop."""
+        if not name:
+            return None
         if name in self._stub_by_name:
             return self._stub_by_name[name]
-        # Strip ELF version suffix (`memcpy@LIBC`) and Mach-O leading underscore (`_memcpy`)
         base = name.split("@", 1)[0]
         if base in self._stub_by_name:
             return self._stub_by_name[base]
-        if base.startswith("_") and base[1:] in self._stub_by_name:
-            return self._stub_by_name[base[1:]]
+        alias = self._DARWIN_PLATFORM_STUB_ALIASES.get(base)
+        if alias and alias in self._stub_by_name:
+            return self._stub_by_name[alias]
+        if base.startswith("_"):
+            stripped = base[1:]
+            if stripped in self._stub_by_name:
+                return self._stub_by_name[stripped]
+            alias2 = self._DARWIN_PLATFORM_STUB_ALIASES.get(stripped)
+            if alias2 and alias2 in self._stub_by_name:
+                return self._stub_by_name[alias2]
+        elif ("_" + base) in self._stub_by_name:
+            return self._stub_by_name["_" + base]
+        return None
+
+    def _get_or_create_stub(self, name: str) -> int:
+        found = self._resolve_registered_stub_addr(name)
+        if found is not None:
+            return found
 
         def _default_noop() -> None:
             self.stub_calls.append({"name": name, "unhandled": True})
@@ -681,6 +735,10 @@ class PosixStubsMixin:
         entry = self._stubs.get(addr)
         if entry is not None:
             name, fn = entry
+            if name not in {"__vmp_trampoline_return", "__dl_iterate_phdr_step"}:
+                counts = getattr(self, "_stub_call_counts", None)
+                if counts is not None:
+                    counts[name] += 1
             kind = (
                 "jni"
                 if name.startswith("JNIEnv::")
@@ -695,6 +753,12 @@ class PosixStubsMixin:
                 )
             )
             if should_replay and self._try_replay_boundary(kind, name):
+                if kind == "jni" and len(self._jni_calls) < 8192:
+                    self._jni_calls.append({
+                        "op": name.split("::", 1)[1],
+                        "replayed": True,
+                        "ret": hex(int(uc.reg_read(A.UC_ARM64_REG_X0))),
+                    })
                 return
             rec = self._record_boundaries and len(self._boundary_events) < self._max_boundaries
             raw_in_args: list[int] = []
@@ -760,8 +824,15 @@ class PosixStubsMixin:
                             uc.reg_write(A.UC_ARM64_REG_X16, int(uc.reg_read(A.UC_ARM64_REG_LR)))
                     except Exception:
                         pass
+            jni_calls_before = len(self._jni_calls) if kind == "jni" else 0
             if not overlay_handled:
                 fn()
+            if kind == "jni" and len(self._jni_calls) == jni_calls_before and len(self._jni_calls) < 8192:
+                self._jni_calls.append({
+                    "op": name.split("::", 1)[1],
+                    "arg1": hex(pre_src),
+                    "ret": hex(int(uc.reg_read(A.UC_ARM64_REG_X0))),
+                })
             watch_cb = getattr(self, "_watch_hook_cb", None)
             if watch_cb is not None:
                 w_lr = int(uc.reg_read(A.UC_ARM64_REG_LR))
@@ -1741,6 +1812,194 @@ class PosixStubsMixin:
             self.stub_calls.append({"name": "dlsym", "symbol": sname, "resolved": hex(addr)})
             uc.reg_write(A.UC_ARM64_REG_X0, addr)
 
+        def s_libcxx_call_once() -> None:
+            va_bits = 40 if (self.img is not None and self.img.fmt == "macho") else 48
+            flag_p = strip_arm64_pac(int(uc.reg_read(A.UC_ARM64_REG_X0)), va_bits=va_bits)
+            arg_val = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            fn_va = strip_arm64_pac(int(uc.reg_read(A.UC_ARM64_REG_X2)), va_bits=va_bits)
+            caller_lr = strip_arm64_pac(int(uc.reg_read(A.UC_ARM64_REG_LR)), va_bits=va_bits)
+            done_marker = 0xFFFFFFFFFFFFFFFF
+            already_done = flag_p in self._pthread_once_done
+            if not already_done and flag_p >= 0x10000:
+                try:
+                    cur_flag = struct.unpack("<Q", bytes(uc.mem_read(flag_p, 8)))[0]
+                    if cur_flag == done_marker:
+                        already_done = True
+                except Exception:
+                    pass
+            if not already_done and flag_p >= 0x10000 and fn_va >= 0x10000:
+                self._pthread_once_done.add(flag_p)
+                try:
+                    uc.mem_write(flag_p, struct.pack("<Q", done_marker))
+                except Exception:
+                    pass
+                self._redirect_via_trampoline(
+                    target_fn=fn_va,
+                    caller_lr=caller_lr,
+                    arg_regs={0: arg_val},
+                    return_x0=0,
+                )
+                return
+            uc.reg_write(A.UC_ARM64_REG_X0, 0)
+            uc.reg_write(A.UC_ARM64_REG_X16, caller_lr)
+
+        def _read_libcxx_string(this_ptr: int) -> bytes:
+            va_bits = 40 if (self.img is not None and self.img.fmt == "macho") else 48
+            ptr = strip_arm64_pac(this_ptr, va_bits=va_bits)
+            if ptr < 0x10000:
+                return b""
+            try:
+                raw24 = bytes(uc.mem_read(ptr, 24))
+            except Exception:
+                return b""
+            b0 = raw24[0]
+            if (b0 & 1) == 0:
+                # Apple ARM64 libc++ ABI v1 SSO short mode: byte0 = len << 1, data at +1..+22
+                slen = min(b0 >> 1, 22)
+                return raw24[1 : 1 + slen]
+            # Long mode: {cap|1, size, data_ptr}
+            _cap_raw, slen, raw_dp = struct.unpack("<QQQ", raw24)
+            data_p = strip_arm64_pac(raw_dp, va_bits=va_bits)
+            if data_p < 0x10000 or slen == 0:
+                return b""
+            try:
+                return bytes(uc.mem_read(data_p, min(slen, 4 * 1024 * 1024)))
+            except Exception:
+                return b""
+
+        def _free_libcxx_string_if_long(this_ptr: int) -> None:
+            va_bits = 40 if (self.img is not None and self.img.fmt == "macho") else 48
+            ptr = strip_arm64_pac(this_ptr, va_bits=va_bits)
+            if ptr < 0x10000:
+                return
+            try:
+                raw24 = bytes(uc.mem_read(ptr, 24))
+            except Exception:
+                return
+            if raw24[0] & 1:
+                _cap_raw, _slen, raw_dp = struct.unpack("<QQQ", raw24)
+                data_p = strip_arm64_pac(raw_dp, va_bits=va_bits)
+                if data_p in self._allocs:
+                    self.free(data_p)
+
+        def _write_libcxx_string(this_ptr: int, data: bytes, *, free_old: bool = False) -> None:
+            va_bits = 40 if (self.img is not None and self.img.fmt == "macho") else 48
+            ptr = strip_arm64_pac(this_ptr, va_bits=va_bits)
+            if ptr < 0x10000:
+                return
+            if free_old:
+                _free_libcxx_string_if_long(ptr)
+            slen = len(data)
+            if slen <= 22:
+                buf = bytearray(24)
+                buf[0] = (slen << 1) & 0xFE
+                buf[1 : 1 + slen] = data
+                buf[1 + slen] = 0
+                uc.mem_write(ptr, bytes(buf))
+                return
+            cap = _align_up(slen + 1, 16)
+            data_p = self.malloc(cap)
+            uc.mem_write(data_p, data + b"\x00")
+            uc.mem_write(ptr, struct.pack("<QQQ", cap | 1, slen, data_p))
+
+        def s_libcxx_str_init_ptr_len() -> None:
+            this_p = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            src_p = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            n = int(uc.reg_read(A.UC_ARM64_REG_X2))
+            data = bytes(uc.mem_read(src_p, min(n, 4 * 1024 * 1024))) if (src_p >= 0x10000 and n > 0) else b""
+            _write_libcxx_string(this_p, data, free_old=False)
+            uc.reg_write(A.UC_ARM64_REG_X0, this_p)
+
+        def s_libcxx_str_init_fill() -> None:
+            this_p = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            n = min(max(0, int(uc.reg_read(A.UC_ARM64_REG_X1))), 4 * 1024 * 1024)
+            ch = int(uc.reg_read(A.UC_ARM64_REG_X2)) & 0xFF
+            _write_libcxx_string(this_p, bytes([ch]) * n, free_old=False)
+            uc.reg_write(A.UC_ARM64_REG_X0, this_p)
+
+        def s_libcxx_str_assign_cstr() -> None:
+            this_p = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            src_p = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            data = self.read_cstr(src_p) if src_p >= 0x10000 else b""
+            _write_libcxx_string(this_p, data, free_old=True)
+            uc.reg_write(A.UC_ARM64_REG_X0, this_p)
+
+        def s_libcxx_str_assign_ptr_len() -> None:
+            this_p = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            src_p = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            n = int(uc.reg_read(A.UC_ARM64_REG_X2))
+            data = bytes(uc.mem_read(src_p, min(n, 4 * 1024 * 1024))) if (src_p >= 0x10000 and n > 0) else b""
+            _write_libcxx_string(this_p, data, free_old=True)
+            uc.reg_write(A.UC_ARM64_REG_X0, this_p)
+
+        def s_libcxx_str_copy_ctor() -> None:
+            this_p = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            other_p = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            data = _read_libcxx_string(other_p)
+            _write_libcxx_string(this_p, data, free_old=False)
+            uc.reg_write(A.UC_ARM64_REG_X0, this_p)
+
+        def s_libcxx_str_copy_assign() -> None:
+            this_p = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            other_p = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            if this_p != other_p:
+                data = _read_libcxx_string(other_p)
+                _write_libcxx_string(this_p, data, free_old=True)
+            uc.reg_write(A.UC_ARM64_REG_X0, this_p)
+
+        def s_libcxx_str_dtor() -> None:
+            this_p = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            _free_libcxx_string_if_long(this_p)
+            uc.reg_write(A.UC_ARM64_REG_X0, this_p)
+
+        def s_libcxx_str_append_cstr() -> None:
+            this_p = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            src_p = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            cur = _read_libcxx_string(this_p)
+            add_b = self.read_cstr(src_p) if src_p >= 0x10000 else b""
+            _write_libcxx_string(this_p, cur + add_b, free_old=True)
+            uc.reg_write(A.UC_ARM64_REG_X0, this_p)
+
+        def s_libcxx_str_append_ptr_len() -> None:
+            this_p = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            src_p = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            n = int(uc.reg_read(A.UC_ARM64_REG_X2))
+            cur = _read_libcxx_string(this_p)
+            add_b = bytes(uc.mem_read(src_p, min(n, 4 * 1024 * 1024))) if (src_p >= 0x10000 and n > 0) else b""
+            _write_libcxx_string(this_p, cur + add_b, free_old=True)
+            uc.reg_write(A.UC_ARM64_REG_X0, this_p)
+
+        def s_libcxx_str_push_back() -> None:
+            this_p = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            ch = int(uc.reg_read(A.UC_ARM64_REG_X1)) & 0xFF
+            cur = _read_libcxx_string(this_p)
+            _write_libcxx_string(this_p, cur + bytes([ch]), free_old=True)
+            uc.reg_write(A.UC_ARM64_REG_X0, this_p)
+
+        def s_libcxx_str_reserve() -> None:
+            this_p = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            req = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            if req > 22:
+                cur = _read_libcxx_string(this_p)
+                cap = _align_up(max(req, len(cur)) + 1, 16)
+                _free_libcxx_string_if_long(this_p)
+                data_p = self.malloc(cap)
+                uc.mem_write(data_p, cur + b"\x00")
+                uc.mem_write(this_p, struct.pack("<QQQ", cap | 1, len(cur), data_p))
+            uc.reg_write(A.UC_ARM64_REG_X0, 0)
+
+        def s_libcxx_str_resize() -> None:
+            this_p = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            new_n = min(max(0, int(uc.reg_read(A.UC_ARM64_REG_X1))), 4 * 1024 * 1024)
+            ch = int(uc.reg_read(A.UC_ARM64_REG_X2)) & 0xFF
+            cur = _read_libcxx_string(this_p)
+            if new_n <= len(cur):
+                nxt = cur[:new_n]
+            else:
+                nxt = cur + bytes([ch]) * (new_n - len(cur))
+            _write_libcxx_string(this_p, nxt, free_old=True)
+            uc.reg_write(A.UC_ARM64_REG_X0, 0)
+
         for name, fn in [
             ("malloc", s_malloc),
             ("calloc", s_calloc),
@@ -1825,9 +2084,28 @@ class PosixStubsMixin:
             ("__cxa_guard_abort", lambda: uc.reg_write(A.UC_ARM64_REG_X0, 0)),
             ("_Znwm", s_malloc),
             ("_Znam", s_malloc),
+            ("_ZnwmRKSt9nothrow_t", s_malloc),
+            ("_ZnamRKSt9nothrow_t", s_malloc),
             ("_ZdlPv", s_free),
             ("_ZdaPv", s_free),
             ("_ZdlPvm", s_free),
+            ("_ZdaPvm", s_free),
+            ("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6__initEPKcm", s_libcxx_str_init_ptr_len),
+            ("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6__initEmc", s_libcxx_str_init_fill),
+            ("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE25__init_copy_ctor_externalEPKcm", s_libcxx_str_init_ptr_len),
+            ("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKc", s_libcxx_str_assign_cstr),
+            ("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKcm", s_libcxx_str_assign_ptr_len),
+            ("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1ERKS5_", s_libcxx_str_copy_ctor),
+            ("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2ERKS5_", s_libcxx_str_copy_ctor),
+            ("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEaSERKS5_", s_libcxx_str_copy_assign),
+            ("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEaSEPKc", s_libcxx_str_assign_cstr),
+            ("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev", s_libcxx_str_dtor),
+            ("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED2Ev", s_libcxx_str_dtor),
+            ("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEPKc", s_libcxx_str_append_cstr),
+            ("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEPKcm", s_libcxx_str_append_ptr_len),
+            ("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE9push_backEc", s_libcxx_str_push_back),
+            ("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7reserveEm", s_libcxx_str_reserve),
+            ("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6resizeEmc", s_libcxx_str_resize),
             ("pthread_mutex_init", lambda: uc.reg_write(A.UC_ARM64_REG_X0, 0)),
             ("pthread_mutex_lock", lambda: uc.reg_write(A.UC_ARM64_REG_X0, 0)),
             ("pthread_mutex_unlock", lambda: uc.reg_write(A.UC_ARM64_REG_X0, 0)),
@@ -1845,6 +2123,7 @@ class PosixStubsMixin:
         self._register_trampoline_stub("pthread_once", s_pthread_once)
         self._register_trampoline_stub("dispatch_once", s_dispatch_once)
         self._register_trampoline_stub("dispatch_once_f", s_dispatch_once_f)
+        self._register_trampoline_stub("_ZNSt3__111__call_onceERVmPvPFvS2_E", s_libcxx_call_once)
 
     def _classify_addr_region(self, addr: int) -> str:
         if _HEAP_BASE <= addr < _HEAP_BASE + _HEAP_SIZE:
@@ -1877,6 +2156,12 @@ class PosixStubsMixin:
         }
         if getattr(self, "_bundle_loaded", False):
             out["bundleSegmentsApplied"] = list(getattr(self, "_bundle_segments_applied", ()))
+            if getattr(self, "_bundle_got_slots_preserved", 0) > 0:
+                out["gotSlotsPreserved"] = int(self._bundle_got_slots_preserved)
+            if getattr(self, "_bundle_overlap_warnings", None):
+                out["bundleOverlapWarnings"] = list(self._bundle_overlap_warnings)
+        if getattr(self, "_live_symbols_bound", None):
+            out["liveSymbolsBound"] = list(self._live_symbols_bound)
         return out
 
     # ------------------------------------------------------------------

@@ -7,6 +7,7 @@ Composes:
 """
 from __future__ import annotations
 
+import bisect
 import hashlib
 import json
 import re
@@ -24,13 +25,20 @@ try:
         UC_HOOK_BLOCK,
         UC_HOOK_CODE,
         UC_HOOK_INTR,
+        UC_HOOK_MEM_FETCH_PROT,
         UC_HOOK_MEM_FETCH_UNMAPPED,
         UC_HOOK_MEM_READ,
+        UC_HOOK_MEM_READ_PROT,
         UC_HOOK_MEM_READ_UNMAPPED,
         UC_HOOK_MEM_WRITE,
+        UC_HOOK_MEM_WRITE_PROT,
         UC_HOOK_MEM_WRITE_UNMAPPED,
+        UC_MEM_FETCH_PROT,
         UC_MEM_FETCH_UNMAPPED,
+        UC_MEM_READ_PROT,
+        UC_MEM_READ_UNMAPPED,
         UC_MEM_WRITE,
+        UC_MEM_WRITE_PROT,
         UC_MEM_WRITE_UNMAPPED,
         UC_MODE_ARM,
         UC_PROT_ALL,
@@ -46,11 +54,15 @@ try:
 except ImportError:  # pragma: no cover
     CS_ARCH_ARM64 = CS_MODE_ARM = Cs = None  # type: ignore[assignment]
     UC_ARCH_ARM64 = UC_HOOK_BLOCK = UC_HOOK_CODE = UC_HOOK_INTR = 0
-    UC_HOOK_MEM_FETCH_UNMAPPED = UC_HOOK_MEM_READ = UC_HOOK_MEM_READ_UNMAPPED = 0
-    UC_HOOK_MEM_WRITE = UC_HOOK_MEM_WRITE_UNMAPPED = 0
-    UC_MEM_FETCH_UNMAPPED = 21
-    UC_MEM_WRITE = 17
+    UC_HOOK_MEM_FETCH_PROT = UC_HOOK_MEM_FETCH_UNMAPPED = UC_HOOK_MEM_READ = UC_HOOK_MEM_READ_PROT = UC_HOOK_MEM_READ_UNMAPPED = 0
+    UC_HOOK_MEM_WRITE = UC_HOOK_MEM_WRITE_PROT = UC_HOOK_MEM_WRITE_UNMAPPED = 0
+    UC_MEM_READ_UNMAPPED = 19
     UC_MEM_WRITE_UNMAPPED = 20
+    UC_MEM_FETCH_UNMAPPED = 21
+    UC_MEM_READ_PROT = 22
+    UC_MEM_WRITE_PROT = 23
+    UC_MEM_FETCH_PROT = 24
+    UC_MEM_WRITE = 17
     UC_MODE_ARM = UC_PROT_ALL = UC_PROT_EXEC = UC_PROT_READ = UC_PROT_WRITE = 0
     Uc = A = None  # type: ignore[assignment]
     UcError = Exception  # type: ignore[assignment,misc]
@@ -68,13 +80,14 @@ from .aes_scanner import (
 )
 from .binary_vmp import (
     LoadedImage,
+    _get_function_table,
     detect_x30_dispatchers,
     load_binary,
     lookup_arm64_syscall_name,
     scan_indirect_and_syscalls,
     strip_arm64_pac,
 )
-from .emu_bundle import EmuBundle
+from .emu_bundle import EmuBundle, _normalize_live_symbols, _normalize_restore_patches
 from .emu_jni import JniEnvMixin, _s32, _u32
 from .emu_stubs import (
     PosixStubsMixin,
@@ -108,6 +121,42 @@ from .patch_overlay import PatchOverlayManager, get_default_overlay
 from .self_heal import build_actionable_error
 
 
+_IOS_COMMPAGE_BASE = 0x0000_000F_FFFF_C000
+_IOS_COMMPAGE_SIZE = 0x4000
+
+
+def _build_ios_commpage_bytes() -> bytes:
+    """Build a synthetic 16 KiB Apple ARM64 Commpage at `0xFFFFFC000`.
+
+    Initializes `[0x90]=0`, `[0x91]=1`, `[0xA8..0xB0]=0` so `mach_continuous_time+0x18`
+    cleanly takes the `isb; mrs x9, cntvct_el0` user-timebase fast path without faulting.
+    """
+    buf = bytearray(_IOS_COMMPAGE_SIZE)
+    buf[0x00:0x10] = b"commpage 64-bit\x00"
+    struct.pack_into("<H", buf, 0x1E, 13)  # _COMM_PAGE_VERSION
+    buf[0x22] = 6  # _COMM_PAGE_NCPUS
+    buf[0x25] = 6  # _COMM_PAGE_ACTIVE_CPUS
+    buf[0x26] = 6  # _COMM_PAGE_PHYSICAL_CPUS
+    buf[0x27] = 6  # _COMM_PAGE_LOGICAL_CPUS
+    buf[0x34] = 14  # page shift (16 KiB)
+    struct.pack_into("<Q", buf, 0x38, 6 * 1024 * 1024 * 1024)  # memory size
+    buf[0x90] = 0  # _COMM_PAGE_CONT_HWCLOCK / timebase flag
+    buf[0x91] = 1  # _COMM_PAGE_USER_TIMEBASE = 1 (use cntvct_el0 directly)
+    struct.pack_into("<Q", buf, 0xA8, 0)  # _COMM_PAGE_CONT_TIMEBASE offset = 0
+    return bytes(buf)
+
+
+def _strip_android_tbi(val: int) -> int:
+    """Strip Android ARM64 Top-Byte Ignore (TBI / Scudo / MTE) tag byte `[63:56]`."""
+    v = int(val) & 0xFFFFFFFFFFFFFFFF
+    top = (v >> 56) & 0xFF
+    byte6 = (v >> 48) & 0xFF
+    low48 = v & 0x0000FFFFFFFFFFFF
+    if top not in (0x00, 0xFF) and byte6 == 0x00 and low48 >= 0x10000:
+        return low48
+    return v
+
+
 class _SwitchableUc:
     """Transparent delegating proxy over a Unicorn `Uc` instance.
 
@@ -115,13 +164,18 @@ class _SwitchableUc:
     including closures captured at workbench init time in `emu_stubs.py`, `emu_jni.py`,
     and `os/{android,ios}/*` — to `_NativeUcAdapter` during Rust `dh_vmp_native`
     low-frequency boundary callbacks, and restore the raw Unicorn engine in `finally`.
+
+    Also transparently demand-fetches missing live 4 KiB pages on host-side stub
+    `mem_read` / `mem_write` calls (`memcpy`, `memset`, `memcmp`, `read_cstr`, `CCCrypt`,
+    etc.) when `lazy_live_fetch` / `bundle` is active, with zero overhead on mapped pages.
     """
 
-    __slots__ = ("_raw_uc", "_active")
+    __slots__ = ("_raw_uc", "_active", "_wb")
 
-    def __init__(self, raw_uc: Any) -> None:
+    def __init__(self, raw_uc: Any, wb: Any = None) -> None:
         object.__setattr__(self, "_raw_uc", raw_uc)
         object.__setattr__(self, "_active", raw_uc)
+        object.__setattr__(self, "_wb", wb)
 
     def _set_active(self, target: Any) -> Any:
         prev = object.__getattribute__(self, "_active")
@@ -130,6 +184,29 @@ class _SwitchableUc:
 
     def _get_raw(self) -> Any:
         return object.__getattribute__(self, "_raw_uc")
+
+    def mem_read(self, addr: int, size: int) -> bytearray:
+        active = object.__getattribute__(self, "_active")
+        try:
+            return active.mem_read(addr, size)
+        except UcError:
+            wb = object.__getattribute__(self, "_wb")
+            if wb is not None and (wb._page_fetcher is not None or wb.bundle is not None):
+                if wb._lazy_fetch_range_for_stub(addr, size, active=active):
+                    return active.mem_read(addr, size)
+            raise
+
+    def mem_write(self, addr: int, data: bytes | bytearray) -> None:
+        active = object.__getattribute__(self, "_active")
+        try:
+            active.mem_write(addr, data)
+        except UcError:
+            wb = object.__getattribute__(self, "_wb")
+            if wb is not None and (wb._page_fetcher is not None or wb.bundle is not None):
+                if wb._lazy_fetch_range_for_stub(addr, len(data), active=active):
+                    active.mem_write(addr, data)
+                    return
+            raise
 
     def __getattr__(self, name: str) -> Any:
         return getattr(object.__getattribute__(self, "_active"), name)
@@ -143,6 +220,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         binary_path: str | Path | None = None,
         *,
         image_base: int = _IMG_BASE,
+        platform: str | None = None,
         tracer_pid: int = 0,
         fixed_time_sec: int = 1798300000,
         page_fetcher: Callable[[int, int], bytes | None] | None = None,
@@ -158,7 +236,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                 "ARM64 VMP emulation requires 'unicorn' and 'capstone' "
                 "(install with: pip install capstone unicorn pyelftools)"
             )
-        self.uc: Any = _SwitchableUc(Uc(UC_ARCH_ARM64, UC_MODE_ARM))
+        self.uc: Any = _SwitchableUc(Uc(UC_ARCH_ARM64, UC_MODE_ARM), self)
         # Enable ARMv8.1+ LSE atomics (ldaddal/casal) & ARMv8.3+ PAC emitted by Xcode for iOS/macOS arm64/arm64e
         if hasattr(A, "UC_CPU_ARM64_MAX") and hasattr(self.uc, "ctl_set_cpu_model"):
             try:
@@ -167,6 +245,8 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                 pass
         self.md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
         self.image_base = image_base
+        self.platform: str | None = str(platform).strip().lower() if platform else None
+        self._ios_commpage_mapped: bool = False
         self.tracer_pid = tracer_pid
         self.fixed_time_sec = fixed_time_sec
         self.img: LoadedImage | None = None
@@ -177,12 +257,20 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         self.bundle: EmuBundle | None = None
         self._bundle_loaded: bool = False
         self._bundle_regs: dict[str, int] | None = None
+        self._bundle_raw_regs: dict[str, int] | None = None
+        self._last_va_space_warning: str | None = None
         self._bundle_mapped_ranges: list[tuple[int, int]] = []
         self._bundle_segments_applied: list[dict[str, Any]] = []
         self._page_fetcher = page_fetcher
         self._max_lazy_pages = max(0, int(max_lazy_pages))
         self.lazy_pages_fetched: list[dict[str, Any]] = []
-        self._lazy_failed_pages: set[int] = set()
+        self._lazy_failed_pages: dict[int, str] = {}
+        self._lazy_page_cache: dict[int, bytes] = {}
+        self._last_mem_fault: dict[str, Any] | None = None
+        self._live_symbol_stubs: dict[int, tuple[str, bytes]] = {}
+        self._live_symbol_hooks: dict[int, int] = {}
+        self._live_symbols_bound: list[dict[str, Any]] = []
+        self._restored_hooks: list[tuple[int, bytes]] = []
         self._pac_fetch_resume_pc: int | None = None
         self._live_rpc_call = rpc_call
 
@@ -222,6 +310,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         # Observable event logs
         self.syscalls: list[dict[str, Any]] = []
         self.stub_calls: list[dict[str, Any]] = []
+        self._stub_call_counts: Counter[str] = Counter()
         self.aes_schedules_captured: list[dict[str, Any]] = []
         self._seen_keys: set[str] = set()
         self._record_boundaries: bool = False
@@ -280,9 +369,28 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED | UC_HOOK_MEM_FETCH_UNMAPPED,
             self._on_mem_unmapped,
         )
+        self.uc.hook_add(
+            UC_HOOK_MEM_READ_PROT | UC_HOOK_MEM_WRITE_PROT | UC_HOOK_MEM_FETCH_PROT,
+            self._on_mem_prot,
+        )
+
+        if self.platform == "ios":
+            self._ensure_ios_commpage()
 
         if binary_path is not None:
             self.load_image(binary_path)
+
+    def _ensure_ios_commpage(self) -> None:
+        """Map the read-only 16 KiB Apple ARM64 synthetic Commpage at `0xFFFFFC000` (idempotent)."""
+        if self._ios_commpage_mapped:
+            return
+        try:
+            self._map_missing_range(_IOS_COMMPAGE_BASE, _IOS_COMMPAGE_BASE + _IOS_COMMPAGE_SIZE, UC_PROT_READ)
+            raw_uc = object.__getattribute__(self.uc, "_raw_uc")
+            raw_uc.mem_write(_IOS_COMMPAGE_BASE, _build_ios_commpage_bytes())
+            self._ios_commpage_mapped = True
+        except Exception:
+            pass
 
     def _sync_patch_overlay(self) -> None:
         """Hot-reload any modified user patches and apply VFS overlays before execution."""
@@ -292,48 +400,311 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         self.patch_overlay.apply_vfs_overlays(self.vfs)
         self.patch_errors = list(self.patch_overlay.get_errors())
 
+    def _mem_access_name(self, access: int) -> str:
+        return {
+            UC_MEM_READ_UNMAPPED: "read",
+            UC_MEM_WRITE_UNMAPPED: "write",
+            UC_MEM_FETCH_UNMAPPED: "fetch",
+            UC_MEM_READ_PROT: "read_prot",
+            UC_MEM_WRITE_PROT: "write_prot",
+            UC_MEM_FETCH_PROT: "fetch_prot",
+        }.get(int(access), f"access_{int(access)}")
+
+    def _on_mem_prot(self, _uc: Uc, access: int, address: int, size: int, _value: int, _u: Any) -> bool:
+        va_bits = 40 if (self.img is not None and self.img.fmt == "macho") else 48
+        clean_addr = strip_arm64_pac(address, va_bits=va_bits)
+        self._last_mem_fault = {
+            "faultAddr": hex(address),
+            **({"faultAddrClean": hex(clean_addr)} if clean_addr != address else {}),
+            "faultPage": hex(_align_down(clean_addr)),
+            "faultAccess": self._mem_access_name(access),
+            "faultSize": int(size),
+            "lazyFetchError": f"memory protection fault ({self._mem_access_name(access)}) at {hex(address)}",
+        }
+        return False
+
+    def _apply_restored_hooks_to_page(self, page: int, blob: bytes) -> bytes:
+        if not self._restored_hooks:
+            return blob
+        page_end = page + len(blob)
+        patched: bytearray | None = None
+        for pva, pbytes in self._restored_hooks:
+            pend = pva + len(pbytes)
+            ov_lo = max(page, pva)
+            ov_hi = min(page_end, pend)
+            if ov_lo < ov_hi:
+                if patched is None:
+                    patched = bytearray(blob)
+                patched[ov_lo - page : ov_hi - page] = pbytes[ov_lo - pva : ov_hi - pva]
+        return bytes(patched) if patched is not None else blob
+
+    def _apply_live_symbol_trampolines_to_page(self, page: int, blob: bytes) -> bytes:
+        if not self._live_symbol_stubs:
+            return blob
+        page_end = page + len(blob)
+        patched: bytearray | None = None
+        for sva, (_cname, insn_b) in self._live_symbol_stubs.items():
+            if page <= sva and sva + len(insn_b) <= page_end:
+                if patched is None:
+                    patched = bytearray(blob)
+                patched[sva - page : sva - page + len(insn_b)] = insn_b
+        return bytes(patched) if patched is not None else blob
+
+    def register_restore_patches(self, restore_patches: list[dict[str, Any]] | None) -> int:
+        """Register original prologue byte patches to overlay onto mapped and lazy-fetched pages."""
+        norm = _normalize_restore_patches(restore_patches)
+        if not norm:
+            return 0
+        count = 0
+        for item in norm:
+            pva: int = item["va"]
+            pbytes: bytes = item["bytes"]
+            self._restored_hooks.append((pva, pbytes))
+            count += 1
+            if self._find_mapped_region(pva) is not None:
+                try:
+                    self.uc.mem_write(pva, pbytes)
+                    self.uc.ctl_remove_cache(pva, pva + len(pbytes))
+                except Exception:
+                    pass
+        return count
+
+    def bind_live_symbols(self, live_symbols: dict[str, int | str] | None) -> list[dict[str, Any]]:
+        """Bind runtime dyld/libc/ObjC/CommonCrypto symbol VAs to built-in HLE stubs even when `imagePath=null`."""
+        norm = _normalize_live_symbols(live_symbols)
+        if not norm:
+            return []
+        bound: list[dict[str, Any]] = []
+        for sym_name, clean_va in norm.items():
+            stub_addr = self._resolve_registered_stub_addr(sym_name)
+            if stub_addr is None or stub_addr not in self._stubs:
+                continue
+            canon_name, fn = self._stubs[stub_addr]
+            try:
+                insn_bytes = bytes(self.uc.mem_read(stub_addr, 4))
+            except Exception:
+                insn_bytes = struct.pack("<I", 0xD65F03C0)
+            if len(insn_bytes) != 4:
+                insn_bytes = struct.pack("<I", 0xD65F03C0)
+            self._stubs[clean_va] = (canon_name, fn)
+            self._live_symbol_stubs[clean_va] = (canon_name, insn_bytes)
+            if clean_va not in self._live_symbol_hooks:
+                h = self.uc.hook_add(UC_HOOK_CODE, self._on_stub_code, begin=clean_va, end=clean_va)
+                self._live_symbol_hooks[clean_va] = h
+            if self._find_mapped_region(clean_va) is not None:
+                try:
+                    self.uc.mem_write(clean_va, insn_bytes)
+                    self.uc.ctl_remove_cache(clean_va, clean_va + len(insn_bytes))
+                except Exception:
+                    pass
+            rec = {"name": sym_name, "stub": canon_name, "va": hex(clean_va)}
+            bound.append(rec)
+            self._live_symbols_bound.append(rec)
+        if bound:
+            self._flush_tb_cache()
+        return bound
+
+    def _lazy_fetch_page_for_stub(self, addr: int, *, active: Any = None) -> bool:
+        """Demand-fetch a single 4 KiB page during a Python HLE stub `mem_read` / `mem_write`."""
+        va_bits = 40 if (self.img is not None and self.img.fmt == "macho") else 48
+        clean_addr = strip_arm64_pac(int(addr), va_bits=va_bits)
+        if clean_addr < 0x10000:
+            return False
+        page = _align_down(clean_addr)
+        if page in self._lazy_failed_pages:
+            return False
+        blob: bytes | None = None
+        source = "bundle-cache"
+        if page in self._lazy_page_cache:
+            blob = self._lazy_page_cache[page]
+            source = "mem-cache"
+        if blob is None and self.bundle is not None:
+            blob = self.bundle.get_lazy_page(page)
+            if blob is not None:
+                source = "bundle-cache"
+        if blob is None and self._page_fetcher is not None:
+            live_fetched = sum(1 for e in self.lazy_pages_fetched if e.get("source") == "live-device")
+            if live_fetched >= self._max_lazy_pages:
+                return False
+            source = "live-device"
+            try:
+                blob = self._page_fetcher(page, _PAGE)
+                if not blob:
+                    self._lazy_failed_pages[page] = f"live read_mem({hex(page)}, {_PAGE}) returned None/empty"
+                    return False
+            except Exception as exc:  # noqa: BLE001
+                self._lazy_failed_pages[page] = f"live page_fetcher raised {type(exc).__name__}: {exc}"
+                return False
+        if blob is None:
+            return False
+        clean_page = self._apply_restored_hooks_to_page(page, blob[:_PAGE].ljust(_PAGE, b"\x00"))
+        self._lazy_page_cache[page] = clean_page
+        if source == "live-device" and self.bundle is not None:
+            self.bundle.cache_lazy_page(page, clean_page)
+        write_blob = self._apply_live_symbol_trampolines_to_page(page, clean_page)
+        target_uc = active if active is not None else object.__getattribute__(self.uc, "_active")
+        try:
+            target_uc.mem_map(page, _PAGE, UC_PROT_ALL)
+        except Exception:
+            pass
+        try:
+            target_uc.mem_write(page, write_blob)
+        except Exception:
+            return False
+        self.lazy_pages_fetched.append({
+            "page": hex(page),
+            "accessAddr": hex(addr),
+            "size": _PAGE,
+            "op": "stub-read",
+            "source": source,
+        })
+        return True
+
+    def _lazy_fetch_range_for_stub(self, addr: int, size: int, *, active: Any = None) -> bool:
+        """Ensure every unmapped 4 KiB page in `[addr, addr + size)` is demand-fetched for a host stub."""
+        if size <= 0 or size > 0x4000000:
+            return False
+        va_bits = 40 if (self.img is not None and self.img.fmt == "macho") else 48
+        clean_addr = strip_arm64_pac(int(addr), va_bits=va_bits)
+        if clean_addr < 0x10000:
+            return False
+        target_uc = active if active is not None else object.__getattribute__(self.uc, "_active")
+        lo = _align_down(clean_addr)
+        hi = _align_up(clean_addr + int(size))
+        fetched_any = False
+        for pg in range(lo, hi, _PAGE):
+            try:
+                target_uc.mem_read(pg, 1)
+                continue
+            except UcError:
+                pass
+            if not self._lazy_fetch_page_for_stub(pg, active=target_uc):
+                return False
+            fetched_any = True
+        return fetched_any
+
     def _on_mem_unmapped(self, uc: Uc, access: int, address: int, size: int, value: int, _u: Any) -> bool:
-        """Lazy Live-Fetch & ARM64e PAC-fetch recovery hook."""
+        """Lazy Live-Fetch, live-symbol HLE stub paging, & ARM64e PAC-fetch recovery hook."""
         va_bits = 40 if (self.img is not None and self.img.fmt == "macho") else 48
         clean_addr = strip_arm64_pac(address, va_bits=va_bits)
         if va_bits != 40 and (address >> 40) != 0 and self._find_mapped_region(clean_addr) is None:
             cand40 = strip_arm64_pac(address, va_bits=40)
             if cand40 >= 0x10000 and self._find_mapped_region(cand40) is not None:
                 clean_addr = cand40
-        if clean_addr < 0x10000:
+        access_name = self._mem_access_name(access)
+
+        def _record_fault(reason: str) -> bool:
+            self._last_mem_fault = {
+                "faultAddr": hex(address),
+                **({"faultAddrClean": hex(clean_addr)} if clean_addr != address else {}),
+                "faultPage": hex(_align_down(clean_addr)),
+                "faultAccess": access_name,
+                "faultSize": int(size),
+                "lazyFetchError": reason,
+            }
             return False
+
+        if clean_addr < 0x10000:
+            return _record_fault(f"unmapped null/low-page {access_name} (< 0x10000) at {hex(address)}")
         if clean_addr != address and access == UC_MEM_FETCH_UNMAPPED and self._find_mapped_region(clean_addr) is not None:
             uc.reg_write(A.UC_ARM64_REG_PC, clean_addr)
             self._pac_fetch_resume_pc = clean_addr
+            self._last_mem_fault = None
             return True
+        # Handle Android ARM64 TBI-tagged data reads/writes (e.g. 0xb4000075dab613e0):
+        # map a tagged-page alias backed by the canonical untagged page so Scudo/MTE pointers work cleanly.
+        top_byte = (address >> 56) & 0xFF
+        byte6 = (address >> 48) & 0xFF
+        tbi_clean = address & 0x0000FFFFFFFFFFFF
+        is_tbi_data = (
+            access in (UC_MEM_READ_UNMAPPED, UC_MEM_WRITE_UNMAPPED)
+            and top_byte not in (0x00, 0xFF)
+            and byte6 == 0x00
+            and tbi_clean >= 0x10000
+        )
+        if is_tbi_data:
+            clean_addr = tbi_clean
         page = _align_down(clean_addr)
-        if page in self._lazy_failed_pages:
-            return False
-        if len(self.lazy_pages_fetched) >= self._max_lazy_pages:
-            return False
+        tagged_page = _align_down(address) if is_tbi_data else page
+        if is_tbi_data and tagged_page != page and self._find_mapped_region(page) is not None:
+            try:
+                existing_blob = bytes(uc.mem_read(page, _PAGE))
+                uc.mem_map(tagged_page, _PAGE, UC_PROT_ALL)
+                uc.mem_write(tagged_page, existing_blob)
+                self._last_mem_fault = None
+                self.lazy_pages_fetched.append({
+                    "page": hex(tagged_page),
+                    "aliasOf": hex(page),
+                    "accessAddr": hex(address),
+                    "size": int(size),
+                    "op": "tbi-alias",
+                    "source": "tbi-alias",
+                    "pc": hex(uc.reg_read(A.UC_ARM64_REG_PC)),
+                })
+                return True
+            except Exception:
+                pass
+        has_live_sym_on_page = any(page <= sva < page + _PAGE for sva in self._live_symbol_stubs)
+        if page in self._lazy_failed_pages and not has_live_sym_on_page:
+            return _record_fault(self._lazy_failed_pages[page])
+
         blob: bytes | None = None
         source = "bundle-cache"
-        if self.bundle is not None:
+        lazy_err: str | None = None
+        if page in self._lazy_page_cache:
+            blob = self._lazy_page_cache[page]
+            source = "mem-cache"
+        if blob is None and self.bundle is not None:
             blob = self.bundle.get_lazy_page(page)
+            if blob is not None:
+                source = "bundle-cache"
         if blob is None and self._page_fetcher is not None:
-            source = "live-device"
-            try:
-                blob = self._page_fetcher(page, _PAGE)
-            except Exception:
-                blob = None
-            if blob is not None and self.bundle is not None:
-                padded = blob[:_PAGE].ljust(_PAGE, b"\x00")
-                self.bundle.cache_lazy_page(page, padded)
-                blob = padded
-        if blob is None:
-            self._lazy_failed_pages.add(page)
-            return False
-        padded = blob[:_PAGE].ljust(_PAGE, b"\x00")
+            live_fetched = sum(1 for e in self.lazy_pages_fetched if e.get("source") == "live-device")
+            if live_fetched >= self._max_lazy_pages and not has_live_sym_on_page:
+                return _record_fault(f"max_lazy_pages budget exhausted ({self._max_lazy_pages})")
+            if live_fetched < self._max_lazy_pages:
+                source = "live-device"
+                try:
+                    blob = self._page_fetcher(page, _PAGE)
+                    if blob is None or len(blob) == 0:
+                        blob = None
+                        lazy_err = f"live read_mem({hex(page)}, {_PAGE}) returned None/empty (page unmapped or unreadable on device)"
+                except Exception as exc:  # noqa: BLE001
+                    blob = None
+                    lazy_err = f"live page_fetcher raised {type(exc).__name__}: {exc}"
+            else:
+                lazy_err = f"max_lazy_pages budget exhausted ({self._max_lazy_pages})"
+        elif blob is None:
+            lazy_err = "lazy_live_fetch disabled (no live page_fetcher attached)"
+
+        if blob is not None:
+            clean_page = self._apply_restored_hooks_to_page(page, blob[:_PAGE].ljust(_PAGE, b"\x00"))
+            self._lazy_page_cache[page] = clean_page
+            if source == "live-device" and self.bundle is not None:
+                self.bundle.cache_lazy_page(page, clean_page)
+            write_blob = self._apply_live_symbol_trampolines_to_page(page, clean_page)
+        elif has_live_sym_on_page:
+            source = "live-symbol-stub"
+            write_blob = self._apply_live_symbol_trampolines_to_page(page, b"\x00" * _PAGE)
+        else:
+            err_msg = lazy_err or f"failed to fetch page {hex(page)}"
+            self._lazy_failed_pages[page] = err_msg
+            return _record_fault(err_msg)
+
         try:
             uc.mem_map(page, _PAGE, UC_PROT_ALL)
         except Exception:
             pass
-        uc.mem_write(page, padded)
+        uc.mem_write(page, write_blob)
+        if is_tbi_data and tagged_page != page:
+            try:
+                uc.mem_map(tagged_page, _PAGE, UC_PROT_ALL)
+            except Exception:
+                pass
+            try:
+                uc.mem_write(tagged_page, write_blob)
+            except Exception:
+                pass
         if access == UC_MEM_FETCH_UNMAPPED:
             if clean_addr != address:
                 uc.reg_write(A.UC_ARM64_REG_PC, clean_addr)
@@ -347,6 +718,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             op_name = "write"
         else:
             op_name = "read"
+        self._last_mem_fault = None
         self.lazy_pages_fetched.append({
             "page": hex(page),
             "accessAddr": hex(address),
@@ -373,17 +745,49 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                     continue
                 raise
 
-    def _apply_file_va_slide(self, va: int) -> int:
+    def _apply_file_va_slide(self, va: int, *, va_space: str = "auto") -> int:
+        space = str(va_space or "auto").strip().lower()
+        if space not in {"auto", "runtime", "file"}:
+            raise ValueError(f"va_space must be 'auto', 'runtime', or 'file' (got {va_space!r})")
+        self._last_va_space_warning = None
         if self.img is not None and self.image_slide:
-            min_va = min(
-                (seg.vaddr for seg in self.img.segments if seg.memsz > 0 and seg.name != "__PAGEZERO"),
-                default=0,
-            )
+            loadable = [seg for seg in self.img.segments if seg.memsz > 0 and seg.name != "__PAGEZERO"]
+            min_va = min((seg.vaddr for seg in loadable), default=0)
             min_guest_va = min_va + self.image_slide
-            if 0 <= va < min_guest_va:
-                for seg in self.img.segments:
-                    if seg.memsz > 0 and seg.name != "__PAGEZERO" and seg.vaddr <= va < seg.vaddr + seg.memsz:
-                        return va + self.image_slide
+            in_file_seg = any(seg.vaddr <= va < seg.vaddr + seg.memsz for seg in loadable)
+            if space == "runtime":
+                return va
+            if space == "file":
+                return (va + self.image_slide) if in_file_seg else va
+            if 0 <= va < min_guest_va and in_file_seg:
+                return va + self.image_slide
+            if va >= min_guest_va and in_file_seg:
+                bundle_pc = self._bundle_regs.get("pc") if self._bundle_regs else None
+                if bundle_pc != va:
+                    try:
+                        ft = _get_function_table(self.img)
+                        ft_starts = ft.starts
+                        sym_vas = set(self.img.symbols.values())
+                        def _is_known_func(fva: int) -> bool:
+                            if fva in sym_vas:
+                                return True
+                            if ft_starts:
+                                idx = bisect.bisect_left(ft_starts, fva)
+                                if idx < len(ft_starts) and ft_starts[idx] == fva:
+                                    return True
+                            return False
+                        as_runtime_fva = va - self.image_slide
+                        if _is_known_func(va) and not _is_known_func(as_runtime_fva):
+                            self._last_va_space_warning = (
+                                f"Ambiguous VA {hex(va)} with imageSlide={hex(self.image_slide)}: "
+                                f"{hex(va)} matches a known file-VA function start (slid runtime VA would be "
+                                f"{hex(va + self.image_slide)}), while interpreting {hex(va)} as a runtime VA "
+                                f"lands at file VA {hex(as_runtime_fva)} (not a function start). "
+                                f"Pass va_space='file' to execute runtime VA {hex(va + self.image_slide)} "
+                                "or va_space='runtime' to silence this warning."
+                            )
+                    except Exception:
+                        pass
         return va
 
     def _resolve_ifunc(self, resolver_guest_va: int) -> int:
@@ -435,11 +839,12 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             return self._resolve_ifunc(guest_va)
         return guest_va
 
-    def resolve_symbol(self, name_or_addr: str | int) -> int:
+    def resolve_symbol(self, name_or_addr: str | int, *, va_space: str = "auto") -> int:
+        self._last_va_space_warning = None
         if isinstance(name_or_addr, int):
-            return self._apply_file_va_slide(name_or_addr)
+            return self._apply_file_va_slide(name_or_addr, va_space=va_space)
         if name_or_addr.startswith(("0x", "0X")):
-            return self._apply_file_va_slide(int(name_or_addr, 16))
+            return self._apply_file_va_slide(int(name_or_addr, 16), va_space=va_space)
         if self.img is not None:
             hit = self._resolve_sym_in_image(self.img, self.image_slide, name_or_addr)
             if hit is not None:
@@ -635,6 +1040,9 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             self._apply_elf_relocations(Path(path))
             setup_bionic_tls(self, self.img)
         elif self.img.fmt == "macho":
+            if self.platform is None:
+                self.platform = "ios"
+            self._ensure_ios_commpage()
             self._apply_macho_relocations()
 
     def _apply_macho_relocations(self) -> None:
@@ -697,7 +1105,14 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             resolved_fn = self._resolve_ifunc(resolver_va + self.image_slide)
             self.uc.mem_write(slot_va + self.image_slide, struct.pack("<Q", resolved_fn & 0xFFFFFFFFFFFFFFFF))
 
-    def load_snapshot_bundle(self, bundle_dir: str | Path, *, binary_override: str | Path | None = None) -> dict[str, Any]:
+    def load_snapshot_bundle(
+        self,
+        bundle_dir: str | Path,
+        *,
+        binary_override: str | Path | None = None,
+        live_symbols: dict[str, int | str] | None = None,
+        restore_patches: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         """Load a standardized `emu_bundle/` captured from a live device (including cached lazy pages)."""
         root = Path(bundle_dir).expanduser().resolve()
         manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
@@ -717,6 +1132,95 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                         ranges.append((iseg.vaddr + ex_slide, iseg.vaddr + iseg.memsz + ex_slide))
             return ranges
 
+        _GOT_SEC_NAMES = {".got", ".got.plt", "__la_symbol_ptr", "__nl_symbol_ptr", "__got", "__auth_got"}
+
+        def _collect_got_ranges() -> list[tuple[int, int]]:
+            ranges: list[tuple[int, int]] = []
+            imgs_with_slides: list[tuple[LoadedImage, int]] = []
+            if self.img is not None:
+                imgs_with_slides.append((self.img, self.image_slide))
+            imgs_with_slides.extend(self.extra_images)
+            for im, sl in imgs_with_slides:
+                for sec in im.sections:
+                    if sec.size > 0 and sec.name in _GOT_SEC_NAMES:
+                        ranges.append((sec.vaddr + sl, sec.vaddr + sec.size + sl))
+                for slot_va in im.imports:
+                    s_g = slot_va + sl
+                    ranges.append((s_g, s_g + 8))
+                for slot_va in im.irelatives:
+                    s_g = slot_va + sl
+                    ranges.append((s_g, s_g + 8))
+            return ranges
+
+        def _reapply_import_got_stubs(seg_spans: list[tuple[int, int]]) -> int:
+            if not seg_spans:
+                return 0
+            imgs_with_slides: list[tuple[LoadedImage, int]] = []
+            if self.img is not None:
+                imgs_with_slides.append((self.img, self.image_slide))
+            imgs_with_slides.extend(self.extra_images)
+            restored = 0
+            for im, sl in imgs_with_slides:
+                for slot_va, sym_name in im.imports.items():
+                    g_va = slot_va + sl
+                    if not any(s_lo <= g_va and g_va + 8 <= s_hi for s_lo, s_hi in seg_spans):
+                        continue
+                    addend = im.import_addends.get(slot_va, 0)
+                    if sym_name in ("__stack_chk_guard", "___stack_chk_guard"):
+                        target = _TLS_BASE + 0x28 + addend
+                    else:
+                        resolved_t: int | None = None
+                        if sym_name in im.symbols:
+                            st = self._resolve_sym_in_image(im, sl, sym_name)
+                            resolved_t = (st if st is not None else (im.symbols[sym_name] + sl)) + addend
+                        if resolved_t is None:
+                            for ex_im, ex_sl in self.extra_images:
+                                if ex_im is im:
+                                    continue
+                                st_ex = self._resolve_sym_in_image(ex_im, ex_sl, sym_name)
+                                if st_ex is not None:
+                                    resolved_t = st_ex + addend
+                                    break
+                        target = resolved_t if resolved_t is not None else (self._get_or_create_stub(sym_name) + addend)
+                    self.uc.mem_write(g_va, struct.pack("<Q", target & 0xFFFFFFFFFFFFFFFF))
+                    restored += 1
+                for slot_va, resolver_va in im.irelatives.items():
+                    g_va = slot_va + sl
+                    if not any(s_lo <= g_va and g_va + 8 <= s_hi for s_lo, s_hi in seg_spans):
+                        continue
+                    resolved_fn = self._resolve_ifunc(resolver_va + sl)
+                    self.uc.mem_write(g_va, struct.pack("<Q", resolved_fn & 0xFFFFFFFFFFFFFFFF))
+                    restored += 1
+            return restored
+
+        written_seg_blobs: list[tuple[int, int, str, bytes]] = []
+        runtime_overlap_warnings: list[str] = []
+        overlaid_seg_spans: list[tuple[int, int]] = []
+
+        def _record_and_write_seg(va: int, seg_bytes: bytes, seg_sz: int, label: str, img_ranges: list[tuple[int, int]], got_ranges: list[tuple[int, int]]) -> None:
+            for prev_lo, prev_hi, prev_lbl, prev_blob in written_seg_blobs:
+                ov_lo = max(va, prev_lo)
+                ov_hi = min(va + len(seg_bytes), prev_hi)
+                if ov_lo < ov_hi:
+                    if seg_bytes[ov_lo - va : ov_hi - va] != prev_blob[ov_lo - prev_lo : ov_hi - prev_lo]:
+                        runtime_overlap_warnings.append(
+                            f"Bundle segments '{prev_lbl}' and '{label or hex(va)}' overlap with differing bytes on {hex(ov_lo)}..{hex(ov_hi)}."
+                        )
+            self._map_missing_range(va, va + max(seg_sz, 1), UC_PROT_ALL)
+            self.uc.mem_write(va, seg_bytes)
+            written_seg_blobs.append((va, va + len(seg_bytes), label or hex(va), seg_bytes))
+            overlaid_seg_spans.append((va, va + max(seg_sz, len(seg_bytes))))
+            overlays = any(va < i_hi and (va + seg_sz) > i_lo for i_lo, i_hi in img_ranges)
+            overlays_got = any(va < g_hi and (va + seg_sz) > g_lo for g_lo, g_hi in got_ranges)
+            entry_seg: dict[str, Any] = {
+                "va": hex(va),
+                "size": int(seg_sz),
+                "overlaysImage": bool(overlays),
+            }
+            if overlays_got:
+                entry_seg["overlaysGot"] = True
+            applied_segments.append(entry_seg)
+
         if manifest.get("schemaVersion"):
             bundle = EmuBundle.load(root)
             self.bundle = bundle
@@ -725,23 +1229,20 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                 self.image_base = bundle.image_base
                 self.load_image(img_src)
             img_ranges = _collect_image_ranges()
+            got_ranges = _collect_got_ranges()
+            if bundle.segment_overlap_warnings:
+                runtime_overlap_warnings.extend(bundle.segment_overlap_warnings)
             for seg in bundle.segments:
                 seg_bytes = bundle.read_segment_bytes(seg)
                 seg_sz = max(int(seg.size), len(seg_bytes))
                 lo = _align_down(seg.va)
                 hi = _align_up(seg.va + max(seg_sz, 1))
-                self._map_missing_range(seg.va, seg.va + max(seg_sz, 1), UC_PROT_ALL)
-                self.uc.mem_write(seg.va, seg_bytes)
-                overlays = any(seg.va < i_hi and (seg.va + seg_sz) > i_lo for i_lo, i_hi in img_ranges)
-                applied_segments.append({
-                    "va": hex(seg.va),
-                    "size": int(seg_sz),
-                    "overlaysImage": bool(overlays),
-                })
+                _record_and_write_seg(seg.va, seg_bytes, seg_sz, seg.label, img_ranges, got_ranges)
                 mapped_ranges.append((lo, hi))
             for page_va, blob in bundle.list_lazy_pages():
                 self._map_missing_range(page_va, page_va + _PAGE, UC_PROT_ALL)
                 self.uc.mem_write(page_va, blob[:_PAGE].ljust(_PAGE, b"\x00"))
+                overlaid_seg_spans.append((page_va, page_va + _PAGE))
                 p_lo = _align_down(page_va)
                 mapped_ranges.append((p_lo, p_lo + _PAGE))
             regs = bundle.regs
@@ -752,6 +1253,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                     self.image_base = int(ib, 0) if isinstance(ib, str) else int(ib)
                 self.load_image(binary_override)
             img_ranges = _collect_image_ranges()
+            got_ranges = _collect_got_ranges()
             for seg in manifest.get("segments", []):
                 va_raw = seg.get("va") if "va" in seg else seg["base"]
                 va = int(va_raw, 0) if isinstance(va_raw, str) else int(va_raw)
@@ -760,22 +1262,41 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                     raise ValueError(f"emu_bundle segment escapes bundle root: {seg['file']}")
                 seg_bytes = seg_path.read_bytes()
                 size = max(int(seg["size"]), len(seg_bytes), 1)
-                self._map_missing_range(va, va + size, UC_PROT_ALL)
-                self.uc.mem_write(va, seg_bytes)
-                overlays = any(va < i_hi and (va + size) > i_lo for i_lo, i_hi in img_ranges)
-                applied_segments.append({
-                    "va": hex(va),
-                    "size": int(size),
-                    "overlaysImage": bool(overlays),
-                })
+                _record_and_write_seg(va, seg_bytes, size, str(seg.get("label") or ""), img_ranges, got_ranges)
                 mapped_ranges.append((_align_down(va), _align_up(va + size)))
             regs_raw = json.loads((root / "regs.json").read_text(encoding="utf-8")) if (root / "regs.json").is_file() else {}
             regs = {str(k).lower(): (int(v, 0) if isinstance(v, str) else int(v)) for k, v in regs_raw.items()}
+
+        # Preserve Unicorn HLE import stubs if any snapshot overlay segment covered image `.got` / `__la_symbol_ptr`!
+        got_slots_preserved = _reapply_import_got_stubs(overlaid_seg_spans)
+        self._bundle_got_slots_preserved = got_slots_preserved
+        self._bundle_overlap_warnings = list(dict.fromkeys(runtime_overlap_warnings))
+        if got_slots_preserved > 0:
+            self._flush_tb_cache()
 
         if "fp" in regs and "x29" not in regs:
             regs["x29"] = regs["fp"]
         if "lr" in regs and "x30" not in regs:
             regs["x30"] = regs["lr"]
+
+        bundle_platform = str(manifest.get("platform") or self.platform or "").strip().lower()
+        if bundle_platform:
+            self.platform = bundle_platform
+        if bundle_platform == "ios":
+            self._ensure_ios_commpage()
+
+        self._bundle_raw_regs = dict(regs) if regs else None
+        if bundle_platform == "android" and regs:
+            for i in range(31):
+                k = f"x{i}"
+                if k in regs:
+                    regs[k] = _strip_android_tbi(regs[k])
+            if "sp" in regs:
+                regs["sp"] = _strip_android_tbi(regs["sp"])
+            if "fp" in regs:
+                regs["fp"] = _strip_android_tbi(regs["fp"])
+            if "lr" in regs:
+                regs["lr"] = _strip_android_tbi(regs["lr"])
 
         for i in range(31):
             k = f"x{i}"
@@ -800,6 +1321,21 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         self._bundle_regs = dict(regs) if regs else None
         self._bundle_mapped_ranges = mapped_ranges
         self._bundle_segments_applied = applied_segments
+
+        manifest_restored = manifest.get("restoredHooks")
+        if isinstance(manifest_restored, list) and manifest_restored:
+            self.register_restore_patches(manifest_restored)
+        if restore_patches:
+            self.register_restore_patches(restore_patches)
+
+        merged_live_syms: dict[str, int | str] = {}
+        manifest_live_syms = manifest.get("liveSymbols")
+        if isinstance(manifest_live_syms, dict):
+            merged_live_syms.update(manifest_live_syms)
+        if isinstance(live_symbols, dict):
+            merged_live_syms.update(live_symbols)
+        if merged_live_syms:
+            self.bind_live_symbols(merged_live_syms)
         return manifest
 
     def _decode_branch_target_reg(self, va: int) -> int | None:
@@ -1033,8 +1569,9 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         args: list[int] | tuple[int, ...] | None = (),
         *,
         preserve_bundle_regs: bool | None = None,
+        va_space: str = "auto",
     ) -> int:
-        addr = self.resolve_symbol(target)
+        addr = self.resolve_symbol(target, va_space=va_space)
         sp, x29, x0_x7, spill_args = self._resolve_call_frame(
             args, preserve_bundle_regs=preserve_bundle_regs
         )
@@ -1547,6 +2084,11 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
     ) -> dict[str, Any]:
         """Restore a sparse checkpoint and resume execution with full tracing/analysis hooks."""
         self.restore_checkpoint(ckpt)
+        stub_start_idx = len(self.stub_calls)
+        stub_counts_start = Counter(self._stub_call_counts)
+        sc_start_idx = len(self.syscalls)
+        jni_start_idx = len(self._jni_calls)
+        objc_start_idx = len(self.objc.objc_calls)
         lazy_start_idx = len(self.lazy_pages_fetched)
         res = self._execute_with_hooks(
             start_pc=int(ckpt["pc"]),
@@ -1571,6 +2113,11 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             skip_insns=skip_insns,
             count_insns=count_insns,
             hook_pcs=hook_pcs,
+            stub_start_idx=stub_start_idx,
+            stub_counts_start=stub_counts_start,
+            sc_start_idx=sc_start_idx,
+            jni_start_idx=jni_start_idx,
+            objc_start_idx=objc_start_idx,
             lazy_start_idx=lazy_start_idx,
         )
         res["resumedFromCheckpointSeq"] = int(ckpt.get("seq", 0))
@@ -1610,13 +2157,16 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         enable_threading: bool | None = None,
         thread_quantum_insns: int = 20_000,
         preserve_bundle_regs: bool | None = None,
+        va_space: str = "auto",
     ) -> dict[str, Any]:
         self._sync_patch_overlay()
         stub_start_idx = len(self.stub_calls)
+        stub_counts_start = Counter(self._stub_call_counts)
         sc_start_idx = len(self.syscalls)
         jni_start_idx = len(self._jni_calls)
         objc_start_idx = len(self.objc.objc_calls)
         lazy_start_idx = len(self.lazy_pages_fetched)
+        self._last_mem_fault = None
         native_fallback_reason: str | None = None
         if (
             use_native
@@ -1653,6 +2203,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                             phase_bucket_insns=phase_bucket_insns,
                             scan_aes_schedules=scan_aes_schedules,
                             preserve_bundle_regs=preserve_bundle_regs,
+                            va_space=va_space,
                         )
                     else:
                         from .native_bridge import run_native_l0_from_workbench
@@ -1666,12 +2217,15 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                             enable_threading=enable_threading,
                             thread_quantum_insns=thread_quantum_insns,
                             preserve_bundle_regs=preserve_bundle_regs,
+                            va_space=va_space,
                         )
                     if handled_nat and nat_res is not None:
                         if record_boundaries:
                             nat_res["boundaries"] = list(self._boundary_events)
                         if self._replay_boundaries is not None:
                             nat_res["boundaryReplay"] = dict(self._replay_stats)
+                        if self._last_va_space_warning:
+                            nat_res["vaSpaceWarning"] = self._last_va_space_warning
                         return nat_res
                     native_fallback_reason = fb_reason
                 finally:
@@ -1679,7 +2233,8 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                     self._replay_boundaries = prev_rep_b
                     self._replay_cursor = prev_rep_c
                     self._replay_stats = prev_rep_s
-        addr = self._setup_call_frame(target, args, preserve_bundle_regs=preserve_bundle_regs)
+        addr = self._setup_call_frame(target, args, preserve_bundle_regs=preserve_bundle_regs, va_space=va_space)
+        va_space_warn = self._last_va_space_warning
         ff_seq = max(0, int(checkpoint_seq))
         start_pc = addr
         if ff_seq > 0:
@@ -1688,9 +2243,15 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             except UcError as exc:
                 end_pc = int(self.uc.reg_read(A.UC_ARM64_REG_PC))
                 err_s = f"checkpoint fast-forward failed: {exc}"
-                run_stubs = self.stub_calls[stub_start_idx:]
-                unhandled_stubs = sorted({str(c["name"]) for c in run_stubs if c.get("unhandled") and c.get("name")})
-                stub_summary = dict(Counter(str(c.get("name") or "?") for c in run_stubs).most_common(128))
+                unhandled_stubs, stub_summary = self._summarize_stub_calls(stub_start_idx, stub_counts_start)
+                crash_diag_ff: dict[str, Any] = {
+                    "error": err_s,
+                    "crashPc": hex(end_pc),
+                    "lr": hex(int(self.uc.reg_read(A.UC_ARM64_REG_LR))),
+                    "sp": hex(int(self.uc.reg_read(A.UC_ARM64_REG_SP))),
+                }
+                if self._last_mem_fault is not None:
+                    crash_diag_ff.update(self._last_mem_fault)
                 return {
                     "target": hex(addr),
                     "returnX0": int(self.uc.reg_read(A.UC_ARM64_REG_X0)),
@@ -1698,10 +2259,12 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                     "endPc": hex(end_pc),
                     "stopReason": "uc_error",
                     "error": err_s,
+                    "crashDiagnostics": crash_diag_ff,
                     "actionableError": build_actionable_error(
                         "unmapped_memory" if "UNMAPPED" in err_s.upper() else "emulation_error",
                         err_s,
                         patch_dir=self.patch_overlay.patch_dir if self.patch_overlay else None,
+                        extra=crash_diag_ff,
                     ),
                     "checkpointSeq": ff_seq,
                     "traceMode": "none",
@@ -1722,9 +2285,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             start_pc = int(self.uc.reg_read(A.UC_ARM64_REG_PC))
             if start_pc == _SENTINEL:
                 live_scheds = self.scan_live_aes_schedules() if scan_aes_schedules else list(self.aes_schedules_captured)
-                run_stubs = self.stub_calls[stub_start_idx:]
-                unhandled_stubs = sorted({str(c["name"]) for c in run_stubs if c.get("unhandled") and c.get("name")})
-                stub_summary = dict(Counter(str(c.get("name") or "?") for c in run_stubs).most_common(128))
+                unhandled_stubs, stub_summary = self._summarize_stub_calls(stub_start_idx, stub_counts_start)
                 return {
                     "target": hex(addr),
                     "returnX0": int(self.uc.reg_read(A.UC_ARM64_REG_X0)),
@@ -1772,6 +2333,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             count_insns=count_insns,
             hook_pcs=hook_pcs,
             stub_start_idx=stub_start_idx,
+            stub_counts_start=stub_counts_start,
             sc_start_idx=sc_start_idx,
             jni_start_idx=jni_start_idx,
             objc_start_idx=objc_start_idx,
@@ -1780,6 +2342,8 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         )
         if ff_seq > 0:
             res["checkpointSeq"] = ff_seq
+        if va_space_warn:
+            res["vaSpaceWarning"] = va_space_warn
         if native_fallback_reason is not None:
             res["nativeAccelerated"] = False
             res["nativeFallback"] = True
@@ -1803,6 +2367,25 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                 key: sliced[:cap],
             }
         return {key: sliced}
+
+    def _summarize_stub_calls(
+        self,
+        stub_start_idx: int,
+        stub_counts_start: Counter[str] | None = None,
+    ) -> tuple[list[str], dict[str, int]]:
+        run_stubs = self.stub_calls[stub_start_idx:]
+        unhandled_stubs = sorted({str(c["name"]) for c in run_stubs if c.get("unhandled") and c.get("name")})
+        merged: Counter[str] = Counter()
+        if stub_counts_start is not None:
+            for nm, total_c in self._stub_call_counts.items():
+                delta = int(total_c) - int(stub_counts_start.get(nm, 0))
+                if delta > 0:
+                    merged[nm] = delta
+        detail_counts = Counter(str(c.get("name") or "?") for c in run_stubs)
+        for nm, dc in detail_counts.items():
+            if dc > merged.get(nm, 0):
+                merged[nm] = dc
+        return unhandled_stubs, dict(merged.most_common(128))
 
     def _run_obs_lists(
         self,
@@ -1845,6 +2428,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         count_insns: bool = False,
         hook_pcs: list[dict[str, Any]] | None = None,
         stub_start_idx: int = 0,
+        stub_counts_start: Counter[str] | None = None,
         sc_start_idx: int = 0,
         jni_start_idx: int = 0,
         objc_start_idx: int = 0,
@@ -2319,6 +2903,9 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         emu_err_msg: str | None = None
         crash_diag: dict[str, Any] | None = None
         py_threading_report: dict[str, Any] | None = None
+        self._last_mem_fault = None
+        if stub_counts_start is None:
+            stub_counts_start = Counter(self._stub_call_counts)
         self.pthreads.reset_run_state()
         if hooks:
             self._flush_tb_cache()
@@ -2347,6 +2934,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                 "crashInsn": crash_insn,
                 "lr": hex(int(self.uc.reg_read(A.UC_ARM64_REG_LR))),
                 "sp": hex(int(self.uc.reg_read(A.UC_ARM64_REG_SP))),
+                **(dict(self._last_mem_fault) if self._last_mem_fault is not None else {}),
                 "regs": {f"x{ri}": hex(int(self.uc.reg_read(_XREGS[ri]))) for ri in range(16)},
                 "lastTraceTail": [
                     {k: v for k, v in r.items() if k in {"seq", "addr", "text", "from", "to", "stub"}}
@@ -2381,9 +2969,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         )
         live_scheds = self.scan_live_aes_schedules() if scan_aes_schedules else list(self.aes_schedules_captured)
 
-        run_stubs = self.stub_calls[stub_start_idx:]
-        unhandled_stubs = sorted({str(c["name"]) for c in run_stubs if c.get("unhandled") and c.get("name")})
-        stub_summary = dict(Counter(str(c.get("name") or "?") for c in run_stubs).most_common(128))
+        unhandled_stubs, stub_summary = self._summarize_stub_calls(stub_start_idx, stub_counts_start)
         run_syscalls = self.syscalls[sc_start_idx:]
         unhandled_sc = next((s for s in run_syscalls if s.get("unhandled")), None)
         pdir_opt = self.patch_overlay.patch_dir if self.patch_overlay else None
@@ -2766,13 +3352,40 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         if inject_va != branch_va:
             active_hooks.append(self.uc.hook_add(UC_HOOK_CODE, _on_inject, begin=inject_va, end=inject_va))
         active_hooks.append(self.uc.hook_add(UC_HOOK_CODE, _on_branch, begin=branch_va, end=branch_va))
+        self._last_mem_fault = None
+        lazy_start_idx = len(self.lazy_pages_fetched)
+        emu_err_msg: str | None = None
+        crash_diag: dict[str, Any] | None = None
         try:
-            self.uc.emu_start(entry_addr, _SENTINEL, count=max_insns)
+            self._emu_start_pac_safe(entry_addr, _SENTINEL, count=max_insns)
+        except UcError as exc:
+            emu_err_msg = str(exc)
+            crash_pc = int(self.uc.reg_read(A.UC_ARM64_REG_PC))
+            crash_fva = crash_pc - self.image_slide if (self.image_slide and crash_pc >= self.image_slide) else crash_pc
+            crash_insn = ""
+            try:
+                raw_c = bytes(self.uc.mem_read(crash_pc, 4))
+                dis_c = list(self.md.disasm(raw_c, crash_pc))
+                crash_insn = f"{dis_c[0].mnemonic} {dis_c[0].op_str}".strip() if dis_c else raw_c.hex()
+            except Exception:
+                crash_insn = "<unreadable>"
+            crash_diag = {
+                "error": emu_err_msg,
+                "crashPc": hex(crash_pc),
+                "crashFileVa": hex(crash_fva),
+                "crashInsn": crash_insn,
+                "lr": hex(int(self.uc.reg_read(A.UC_ARM64_REG_LR))),
+                "sp": hex(int(self.uc.reg_read(A.UC_ARM64_REG_SP))),
+                **(dict(self._last_mem_fault) if self._last_mem_fault is not None else {}),
+                "regs": {f"x{ri}": hex(int(self.uc.reg_read(_XREGS[ri]))) for ri in range(16)},
+            }
         finally:
             for h in active_hooks:
                 self.uc.hook_del(h)
 
+        end_pc = int(self.uc.reg_read(A.UC_ARM64_REG_PC))
         ret_x0 = int(self.uc.reg_read(A.UC_ARM64_REG_X0))
+        completed = (emu_err_msg is None) and (end_pc == _SENTINEL)
         probed_map: dict[str, str] = {}
         if probe_opcodes and snapshot_ctx and op_rc is not None:
             saved_ctx = snapshot_ctx[0]
@@ -2828,10 +3441,14 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             except Exception:
                 pass
 
-        return {
+        out_td: dict[str, Any] = {
             "target": hex(entry_addr),
             "dispatchPc": hex(disp_va),
             "imageSlide": hex(self.image_slide),
+            "completed": completed,
+            "endPc": hex(end_pc),
+            "stopReason": "uc_error" if emu_err_msg else ("returned" if completed else "max_insns_reached"),
+            **({"error": emu_err_msg, "crashDiagnostics": crash_diag} if emu_err_msg else {}),
             "returnX0": ret_x0,
             "totalDispatchHits": len(events),
             "uniqueHandlers": len(handler_counts),
@@ -2840,8 +3457,10 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             "probedOpcodeMap": probed_map,
             "handlerDisasm": handler_disasm,
             "sampleEvents": events[:64],
+            **self._format_capped_obs(self.lazy_pages_fetched, lazy_start_idx, "lazyPagesFetched"),
             "aesSchedules": self.scan_live_aes_schedules(),
         }
+        return out_td
 
     @classmethod
     def diff_calls(
@@ -2853,18 +3472,33 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         *,
         max_insns: int = 2_000_000,
         max_trace_rows: int = 32768,
+        record_mem: bool = True,
         image_base: int = _IMG_BASE,
         wb_factory: Callable[[], "Arm64EmuWorkbench"] | None = None,
     ) -> dict[str, Any]:
         """Run two isolated emulations on different inputs and locate the exact first PC & memory divergence."""
         wb_a = wb_factory() if wb_factory is not None else cls(binary_path, image_base=image_base)
         args_a, read_a = setup_a(wb_a)
-        res_a = wb_a.run_call(target, args_a, max_insns=max_insns, record_trace=True, record_mem=True, max_trace_rows=max_trace_rows)
+        res_a = wb_a.run_call(
+            target,
+            args_a,
+            max_insns=max_insns,
+            record_trace=True,
+            record_mem=record_mem,
+            max_trace_rows=max_trace_rows,
+        )
         out_a = read_a(wb_a)
 
         wb_b = wb_factory() if wb_factory is not None else cls(binary_path, image_base=image_base)
         args_b, read_b = setup_b(wb_b)
-        res_b = wb_b.run_call(target, args_b, max_insns=max_insns, record_trace=True, record_mem=True, max_trace_rows=max_trace_rows)
+        res_b = wb_b.run_call(
+            target,
+            args_b,
+            max_insns=max_insns,
+            record_trace=True,
+            record_mem=record_mem,
+            max_trace_rows=max_trace_rows,
+        )
         out_b = read_b(wb_b)
 
         rows_a, rows_b = res_a["traceRows"], res_b["traceRows"]
@@ -2874,16 +3508,31 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             ra, rb = rows_a[i], rows_b[i]
             if first_pc_div is None and ra["addr"] != rb["addr"]:
                 first_pc_div = {"seq": i, "pcA": ra["addr"], "textA": ra["text"], "pcB": rb["addr"], "textB": rb["text"]}
-            if first_mem_div is None:
+            if record_mem and first_mem_div is None:
                 ma = ra.get("mem") or []
                 mb = rb.get("mem") or []
                 if ma != mb:
                     first_mem_div = {"seq": i, "pc": ra["addr"], "text": ra["text"], "memA": ma, "memB": mb}
-            if first_pc_div and first_mem_div:
+            if first_pc_div and (first_mem_div or not record_mem):
                 break
 
         diff_bytes = [i for i in range(min(len(out_a), len(out_b))) if out_a[i] != out_b[i]]
-        return {
+        trace_truncated = (len(rows_a) >= max_trace_rows) or (len(rows_b) >= max_trace_rows)
+        mem_diff_note: str | None = None
+        if not record_mem:
+            mem_diff_note = "memory access recording was disabled (record_mem=False); firstMemDivergence not collected"
+        elif first_mem_div is None:
+            has_mem_a = any(bool(r.get("mem")) for r in rows_a)
+            has_mem_b = any(bool(r.get("mem")) for r in rows_b)
+            if trace_truncated and diff_bytes:
+                mem_diff_note = (
+                    f"trace hit max_trace_rows={max_trace_rows} cap before memory/output divergence occurred; "
+                    "increase max_trace_rows or skip prologue"
+                )
+            elif not (has_mem_a or has_mem_b):
+                mem_diff_note = "no memory accesses were recorded in the captured trace window"
+
+        out_diff: dict[str, Any] = {
             "target": res_a["target"],
             "returnA": res_a["returnX0"],
             "returnB": res_b["returnX0"],
@@ -2893,9 +3542,14 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             "outputDiffIndices": diff_bytes[:64],
             "traceLenA": len(rows_a),
             "traceLenB": len(rows_b),
+            "maxTraceRows": int(max_trace_rows),
+            "traceTruncated": trace_truncated,
             "firstPcDivergence": first_pc_div,
             "firstMemDivergence": first_mem_div,
         }
+        if mem_diff_note is not None:
+            out_diff["memDiffNote"] = mem_diff_note
+        return out_diff
 
     def capture_clean_state(self) -> dict[str, Any]:
         """Snapshot writable image segments + initialized heap & mmap state (zero silent size caps)
@@ -3020,14 +3674,24 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             })
 
         avg_spread = total_changed_ratio / probe_n if probe_n else 0.0
-        if avg_spread >= 0.85:
+        all_zero_out = (len(base_out) == 0) or all(b == 0 for b in base_out)
+        unchanged_out = (avg_spread == 0.0) and all(bi["changedOutBytes"] == 0 for bi in byte_influence)
+        probe_warning: str | None = None
+        if unchanged_out:
+            classification = "unknown"
+            probe_warning = (
+                "output buffer unchanged/all-zero; check arg_template and calling convention ABI"
+                if all_zero_out
+                else "output buffer unchanged across all payload perturbations; check arg_template and calling convention ABI"
+            )
+        elif avg_spread >= 0.85:
             classification = "full-avalanche-hash-or-wide-cipher"
         elif avg_spread >= 0.35:
             classification = "block-cipher-or-partial-mix"
         else:
             classification = "stream-cipher-or-byte-local-transform"
 
-        return {
+        out_probe: dict[str, Any] = {
             "target": res0["target"],
             "baseOutputHex": base_out.hex(),
             "outputLen": len(base_out),
@@ -3038,6 +3702,9 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             "aesSchedules": base_aes,
             "syscalls": base_syscalls,
         }
+        if probe_warning is not None:
+            out_probe["warning"] = probe_warning
+        return out_probe
 
     def patch_bytes(self, target: str | int, data: bytes) -> bytes:
         addr = self.resolve_symbol(target)

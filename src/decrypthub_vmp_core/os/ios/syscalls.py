@@ -77,6 +77,63 @@ class DarwinSyscallDispatcher:
         reg = self.register
 
         # --- Mach Traps (negative x16) ---
+        @reg(-10)  # _kernelrpc_mach_vm_allocate_trap(task, addr_ptr, size, flags)
+        @reg(-15)  # _kernelrpc_mach_vm_map_trap(task, addr_ptr, size, mask, flags, cur_prot)
+        @reg(-36)  # legacy mach_vm_allocate_trap alias
+        def mach_vm_alloc(wb: "Arm64EmuWorkbench", a: list[int], d: dict[str, Any], _ow: list[dict[str, Any]]) -> tuple[int, bool]:
+            d["name"] = "mach_vm_allocate_trap"
+            addr_p, sz = a[1], max(4096, int(a[2]))
+            ptr = wb.mmap_alloc(sz, prot=7)
+            if addr_p >= 0x10000:
+                wb.uc.mem_write(addr_p, struct.pack("<Q", ptr))
+            return 0, False
+
+        @reg(-12)  # _kernelrpc_mach_vm_deallocate_trap(task, addr, size)
+        @reg(-38)  # legacy mach_vm_deallocate_trap alias
+        def mach_vm_dealloc(wb: "Arm64EmuWorkbench", a: list[int], d: dict[str, Any], _ow: list[dict[str, Any]]) -> tuple[int, bool]:
+            d["name"] = "mach_vm_deallocate_trap"
+            wb.mmap_free(a[1], int(a[2]), reason="mach_vm_deallocate")
+            return 0, False
+
+        @reg(-14)  # _kernelrpc_mach_vm_protect_trap(task, addr, size, set_max, new_prot)
+        def mach_vm_protect(wb: "Arm64EmuWorkbench", a: list[int], d: dict[str, Any], _ow: list[dict[str, Any]]) -> tuple[int, bool]:
+            d["name"] = "mach_vm_protect_trap"
+            addr, sz, prot = a[1], int(a[2]), int(a[4])
+            if addr >= 0x10000 and sz > 0:
+                lo = addr & ~0xFFF
+                hi = (addr + sz + 0xFFF) & ~0xFFF
+                try:
+                    wb.uc.mem_protect(lo, hi - lo, UC_PROT_ALL if (prot & 4) else (prot & 7 or UC_PROT_ALL))
+                    if prot & 4:
+                        wb.uc.ctl_remove_cache(lo, hi)
+                except Exception:
+                    pass
+            return 0, False
+
+        @reg(-16)  # _kernelrpc_mach_port_allocate_trap(task, right, name_out_ptr)
+        def mach_port_alloc(wb: "Arm64EmuWorkbench", a: list[int], d: dict[str, Any], _ow: list[dict[str, Any]]) -> tuple[int, bool]:
+            d["name"] = "mach_port_allocate_trap"
+            if a[2] >= 0x10000:
+                wb.uc.mem_write(a[2], struct.pack("<I", 0x2001))
+            elif a[1] >= 0x10000:
+                wb.uc.mem_write(a[1], struct.pack("<I", 0x2001))
+            return 0, False
+
+        @reg(-18)  # _kernelrpc_mach_port_deallocate_trap
+        @reg(-19)  # _kernelrpc_mach_port_mod_refs_trap
+        @reg(-25)  # _kernelrpc_mach_port_destruct_trap
+        def mach_port_noop(_wb: "Arm64EmuWorkbench", _a: list[int], d: dict[str, Any], _ow: list[dict[str, Any]]) -> tuple[int, bool]:
+            d["name"] = "mach_port_trap"
+            return 0, False
+
+        @reg(-24)  # _kernelrpc_mach_port_construct_trap(task, options_ptr, context, name_out_ptr)
+        def mach_port_construct(wb: "Arm64EmuWorkbench", a: list[int], d: dict[str, Any], _ow: list[dict[str, Any]]) -> tuple[int, bool]:
+            d["name"] = "mach_port_construct_trap"
+            out_p = a[3] if a[3] >= 0x10000 else a[2]
+            if out_p >= 0x10000:
+                wb.uc.mem_write(out_p, struct.pack("<I", 0x2002))
+            return 0, False
+
         @reg(-26)  # mach_reply_port
         def mach_reply_port(_wb: "Arm64EmuWorkbench", _a: list[int], d: dict[str, Any], _ow: list[dict[str, Any]]) -> tuple[int, bool]:
             d["name"] = "mach_reply_port"
@@ -100,21 +157,6 @@ class DarwinSyscallDispatcher:
         @reg(-31)  # mach_msg_trap
         def mach_msg_trap(_wb: "Arm64EmuWorkbench", _a: list[int], d: dict[str, Any], _ow: list[dict[str, Any]]) -> tuple[int, bool]:
             d["name"] = "mach_msg_trap"
-            return 0, False
-
-        @reg(-36)  # _kernelrpc_mach_vm_allocate_trap(task, addr_ptr, size, flags)
-        def mach_vm_alloc(wb: "Arm64EmuWorkbench", a: list[int], d: dict[str, Any], _ow: list[dict[str, Any]]) -> tuple[int, bool]:
-            d["name"] = "mach_vm_allocate_trap"
-            addr_p, sz = a[1], max(4096, int(a[2]))
-            ptr = wb.mmap_alloc(sz, prot=7)
-            if addr_p >= 0x10000:
-                wb.uc.mem_write(addr_p, struct.pack("<Q", ptr))
-            return 0, False
-
-        @reg(-38)  # _kernelrpc_mach_vm_deallocate_trap(task, addr, size)
-        def mach_vm_dealloc(wb: "Arm64EmuWorkbench", a: list[int], d: dict[str, Any], _ow: list[dict[str, Any]]) -> tuple[int, bool]:
-            d["name"] = "mach_vm_deallocate_trap"
-            wb.mmap_free(a[1], int(a[2]), reason="mach_vm_deallocate")
             return 0, False
 
         @reg(-89)  # mach_timebase_info_trap(info_ptr)
