@@ -27,7 +27,12 @@ except ImportError:  # pragma: no cover
     A = None  # type: ignore[assignment]
     _XREGS = []
 
+from ...binary_loader import strip_arm64_pac
 from ...emu_jni import _s32
+
+
+def _strip_ios_ptr(ptr: int) -> int:
+    return strip_arm64_pac(ptr, va_bits=40)
 
 if TYPE_CHECKING:
     from ...emu_workbench import Arm64EmuWorkbench
@@ -99,6 +104,7 @@ class ObjcRuntime:
         return ptr
 
     def selector_name(self, sel_ptr: int) -> str:
+        sel_ptr = _strip_ios_ptr(sel_ptr)
         if sel_ptr in self._sel_by_ptr:
             return self._sel_by_ptr[sel_ptr]
         if sel_ptr >= 0x10000:
@@ -131,12 +137,14 @@ class ObjcRuntime:
         return self.new_object("NSMutableDictionary" if mutable else "NSDictionary", dict(mapping))
 
     def get_object(self, ptr: int) -> ObjcObject | None:
+        ptr = _strip_ios_ptr(ptr)
         if ptr in self._objects:
             return self._objects[ptr]
         # Auto-recognize static Mach-O CFConstantString structs in memory: [isa, flags, data_ptr, length]
         if ptr >= 0x10000:
             try:
-                _isa, flags, data_ptr, length = struct.unpack("<QQQQ", bytes(self.wb.uc.mem_read(ptr, 32)))
+                _isa, flags, raw_data_ptr, length = struct.unpack("<QQQQ", bytes(self.wb.uc.mem_read(ptr, 32)))
+                data_ptr = _strip_ios_ptr(raw_data_ptr)
                 if 0 <= length <= 4096 and data_ptr >= 0x10000 and (flags & 0xFF0) in (0x7C0, 0x7D0):
                     is_u16 = bool(flags & 0x10)
                     raw = bytes(self.wb.uc.mem_read(data_ptr, length * (2 if is_u16 else 1)))
@@ -149,7 +157,7 @@ class ObjcRuntime:
         return None
 
     def unwrap_python(self, ptr: int) -> Any:
-        obj = self.get_object(ptr)
+        obj = self.get_object(_strip_ios_ptr(ptr))
         if obj is None:
             return None
         return obj.value
@@ -181,6 +189,7 @@ class ObjcRuntime:
     # Message Dispatch Core
     # ------------------------------------------------------------------
     def _dispatch_msg(self, recv_ptr: int, sel_name: str, args: list[int]) -> int:
+        recv_ptr = _strip_ios_ptr(recv_ptr)
         if recv_ptr == 0:
             return 0  # Objective-C nil-messaging safely returns 0
 
@@ -538,76 +547,78 @@ class ObjcRuntime:
         uc = wb.uc
 
         def s_objc_get_class() -> None:
-            nm = wb.read_cstr(int(uc.reg_read(A.UC_ARM64_REG_X0)), 256).decode("utf-8", "replace")
+            nm_p = _strip_ios_ptr(int(uc.reg_read(A.UC_ARM64_REG_X0)))
+            nm = wb.read_cstr(nm_p, 256).decode("utf-8", "replace") if nm_p >= 0x10000 else ""
             uc.reg_write(A.UC_ARM64_REG_X0, self.get_class(nm) if nm else 0)
 
         def s_object_get_class() -> None:
-            obj = self.get_object(int(uc.reg_read(A.UC_ARM64_REG_X0)))
+            obj = self.get_object(_strip_ios_ptr(int(uc.reg_read(A.UC_ARM64_REG_X0))))
             uc.reg_write(A.UC_ARM64_REG_X0, self.get_class(obj.cls_name) if obj is not None else 0)
 
         def s_class_get_name() -> None:
-            obj = self.get_object(int(uc.reg_read(A.UC_ARM64_REG_X0)))
+            obj = self.get_object(_strip_ios_ptr(int(uc.reg_read(A.UC_ARM64_REG_X0))))
             uc.reg_write(A.UC_ARM64_REG_X0, wb.alloc_cstr(obj.cls_name) if obj is not None else wb.alloc_cstr("nil"))
 
         def s_sel_register_name() -> None:
-            nm = wb.read_cstr(int(uc.reg_read(A.UC_ARM64_REG_X0)), 256).decode("utf-8", "replace")
+            nm_p = _strip_ios_ptr(int(uc.reg_read(A.UC_ARM64_REG_X0)))
+            nm = wb.read_cstr(nm_p, 256).decode("utf-8", "replace") if nm_p >= 0x10000 else ""
             uc.reg_write(A.UC_ARM64_REG_X0, self.register_selector(nm) if nm else 0)
 
         def s_sel_get_name() -> None:
-            sel_p = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            sel_p = _strip_ios_ptr(int(uc.reg_read(A.UC_ARM64_REG_X0)))
             nm = self.selector_name(sel_p)
             uc.reg_write(A.UC_ARM64_REG_X0, self.register_selector(nm) if nm else 0)
 
         def s_objc_msg_send() -> None:
-            recv = int(uc.reg_read(A.UC_ARM64_REG_X0))
-            sel_p = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            recv = _strip_ios_ptr(int(uc.reg_read(A.UC_ARM64_REG_X0)))
+            sel_p = _strip_ios_ptr(int(uc.reg_read(A.UC_ARM64_REG_X1)))
             sel_nm = self.selector_name(sel_p)
             args = [int(uc.reg_read(_XREGS[i])) for i in range(2, 8)]
             rv = self._dispatch_msg(recv, sel_nm, args)
             uc.reg_write(A.UC_ARM64_REG_X0, rv & 0xFFFFFFFFFFFFFFFF)
 
         def s_objc_msg_send_super2() -> None:
-            sup_p = int(uc.reg_read(A.UC_ARM64_REG_X0))
-            sel_p = int(uc.reg_read(A.UC_ARM64_REG_X1))
-            recv = struct.unpack("<Q", bytes(uc.mem_read(sup_p, 8)))[0] if sup_p >= 0x10000 else 0
+            sup_p = _strip_ios_ptr(int(uc.reg_read(A.UC_ARM64_REG_X0)))
+            sel_p = _strip_ios_ptr(int(uc.reg_read(A.UC_ARM64_REG_X1)))
+            recv = _strip_ios_ptr(struct.unpack("<Q", bytes(uc.mem_read(sup_p, 8)))[0]) if sup_p >= 0x10000 else 0
             sel_nm = self.selector_name(sel_p)
             args = [int(uc.reg_read(_XREGS[i])) for i in range(2, 8)]
             rv = self._dispatch_msg(recv, sel_nm, args)
             uc.reg_write(A.UC_ARM64_REG_X0, rv & 0xFFFFFFFFFFFFFFFF)
 
         def s_objc_alloc() -> None:
-            cls_p = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            cls_p = _strip_ios_ptr(int(uc.reg_read(A.UC_ARM64_REG_X0)))
             obj = self.get_object(cls_p)
             cname = obj.cls_name if obj is not None else "NSObject"
             uc.reg_write(A.UC_ARM64_REG_X0, self._dispatch_msg(cls_p if cls_p else self.get_class(cname), "alloc", []))
 
         def s_objc_alloc_init() -> None:
             s_objc_alloc()
-            inst = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            inst = _strip_ios_ptr(int(uc.reg_read(A.UC_ARM64_REG_X0)))
             uc.reg_write(A.UC_ARM64_REG_X0, self._dispatch_msg(inst, "init", []))
 
         def s_objc_retain() -> None:
-            p = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            p = _strip_ios_ptr(int(uc.reg_read(A.UC_ARM64_REG_X0)))
             obj = self.get_object(p)
             if obj is not None:
                 obj.refcount += 1
             uc.reg_write(A.UC_ARM64_REG_X0, p)
 
         def s_objc_release() -> None:
-            p = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            p = _strip_ios_ptr(int(uc.reg_read(A.UC_ARM64_REG_X0)))
             obj = self.get_object(p)
             if obj is not None and obj.refcount > 0:
                 obj.refcount -= 1
             uc.reg_write(A.UC_ARM64_REG_X0, 0)
 
         def s_objc_autorelease() -> None:
-            p = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            p = _strip_ios_ptr(int(uc.reg_read(A.UC_ARM64_REG_X0)))
             if self._pool_stack and p:
                 self._pool_stack[-1].append(p)
             uc.reg_write(A.UC_ARM64_REG_X0, p)
 
         def s_objc_store_strong() -> None:
-            loc_p = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            loc_p = _strip_ios_ptr(int(uc.reg_read(A.UC_ARM64_REG_X0)))
             val_p = int(uc.reg_read(A.UC_ARM64_REG_X1))
             if loc_p >= 0x10000:
                 uc.mem_write(loc_p, struct.pack("<Q", val_p & 0xFFFFFFFFFFFFFFFF))

@@ -371,10 +371,10 @@ def vmp_tool_definitions(*, platform: str | None = None) -> list[dict[str, Any]]
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["binary", "symbol"],
+                "required": ["symbol"],
                 "properties": {
                     "mode": {"type": "string", "enum": ["dispatch", "deflatten"], "description": "Analysis mode: 'dispatch' (default) or 'deflatten' (OLLVM CFF micro-emulation CFG recovery)"},
-                    "binary": {"type": "string"},
+                    "binary": {"type": "string", "description": "Local ELF/Mach-O path (required for mode='deflatten'; optional for mode='dispatch' when bundle provides imagePath)"},
                     "bundle": {"type": "string"},
                     "symbol": {"type": ["string", "integer"]},
                     "dispatch_pc": {"type": ["string", "integer"], "description": "Dispatcher VA (file VA or runtime VA; required for mode='dispatch', optional override for mode='deflatten')"},
@@ -901,12 +901,26 @@ def dispatch_vmp_tool(
                 wb.fixed_time_sec = int(args["fixed_time_sec"])
             if isinstance(args.get("system_properties"), dict):
                 wb.android_properties.update(args["system_properties"])
+            if isinstance(args.get("vfs_mounts"), dict):
+                for gpath, val in args["vfs_mounts"].items():
+                    if isinstance(val, str) and Path(val).expanduser().is_dir():
+                        wb.vfs.mount_dir(str(gpath), val)
+                    else:
+                        wb.vfs.mount_file(str(gpath), str(val))
+            if isinstance(args.get("objc_mocks"), dict):
+                for k, v in args["objc_mocks"].items():
+                    cls_n, _, sel_n = str(k).partition(".")
+                    if sel_n:
+                        wb.objc.mock_selector(cls_n, sel_n, v)
             if args.get("jni_callbacks"):
                 wb.setup_jni_env(args["jni_callbacks"])
             if isinstance(args.get("external_stubs"), dict):
                 for sname, sspec in args["external_stubs"].items():
                     if isinstance(sspec, dict):
                         wb.register_external_stub(str(sname), sspec)
+            patch = args.get("patch_hex")
+            if isinstance(patch, dict) and patch.get("target") is not None and patch.get("hex"):
+                wb.patch_bytes(patch["target"], bytes.fromhex(str(patch["hex"])))
         else:
             if not binary and not bundle:
                 raise ValueError("vmp_emu_run requires at least one of `binary`, `bundle`, or an active `session_id`")
@@ -1198,6 +1212,8 @@ def dispatch_vmp_tool(
     if name == "vmp_emu_dispatch":
         mode = str(args.get("mode") or "dispatch")
         if mode == "deflatten":
+            if not args.get("binary"):
+                raise ValueError("vmp_emu_dispatch(mode='deflatten') requires `binary`")
             rep = deflatten_cff_function(
                 args["binary"],
                 args["symbol"],
@@ -1211,9 +1227,12 @@ def dispatch_vmp_tool(
         if args.get("dispatch_pc") is None:
             raise ValueError("vmp_emu_dispatch(mode='dispatch') requires `dispatch_pc`")
         bundle = args.get("bundle")
-        wb = Arm64EmuWorkbench(None if bundle else args["binary"])
+        binary = args.get("binary")
+        if not binary and not bundle:
+            raise ValueError("vmp_emu_dispatch requires at least one of `binary` or `bundle`")
+        wb = Arm64EmuWorkbench(None if bundle else binary)
         if bundle:
-            wb.load_snapshot_bundle(bundle, binary_override=args.get("binary"))
+            wb.load_snapshot_bundle(bundle, binary_override=binary)
         call_vals, _ = _materialize_args(wb, args.get("args"))
         res = wb.trace_dispatch(
             args["symbol"],
@@ -1268,6 +1287,8 @@ def dispatch_vmp_tool(
 
     if name == "vmp_analyze_trace":
         mode = str(args.get("mode") or "vmp")
+        if mode != "decompile_native" and not args.get("path"):
+            raise ValueError(f"vmp_analyze_trace(mode={mode!r}) requires `path`")
         max_scan = int(args.get("max_scan", 2_000_000 if mode in {"vmp", "profile", "export_tracedb"} else 16384))
         if mode == "profile":
             out = profile_vm_architecture(

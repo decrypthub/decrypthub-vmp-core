@@ -473,7 +473,11 @@ def build_native_session_from_image(
         raise ValueError(f"Binary image contains no loadable segments: {img.path}")
 
     min_va = min(seg.vaddr for seg in loadable)
-    image_slide = image_base if min_va < 0x10000000 else 0
+    image_slide = (
+        image_base
+        if min_va < 0x10000000
+        else (image_base - min_va if image_base > min_va else 0)
+    )
 
     raw_intervals = [
         (_align_down(seg.vaddr + image_slide), _align_up(seg.vaddr + seg.memsz + image_slide), _segment_perms(seg, mod))
@@ -523,11 +527,12 @@ def build_native_session_from_image(
             _write_img_bytes(slot_va + image_slide, struct.pack("<Q", resolved))
 
     # Resolve target entry VA
+    min_guest_va = min_va + image_slide
     if isinstance(target, int):
-        entry_va = target + image_slide if (target < _IMG_BASE and image_slide) else target
+        entry_va = target + image_slide if (image_slide and 0 <= target < min_guest_va) else target
     elif str(target).startswith(("0x", "0X")):
         raw_va = int(str(target), 16)
-        entry_va = raw_va + image_slide if (raw_va < _IMG_BASE and image_slide) else raw_va
+        entry_va = raw_va + image_slide if (image_slide and 0 <= raw_va < min_guest_va) else raw_va
     elif target in img.symbols:
         entry_va = img.symbols[target] + image_slide
     elif ("_" + str(target)) in img.symbols:
@@ -546,11 +551,12 @@ def build_native_session_from_image(
         heap_sz = _align_up(max(int(heap_bytes), 0x10000))
         sess.map_segment(_HEAP_BASE, heap_sz, rw, b"\x00" * heap_sz)
 
-        # TLS with Bionic self-pointer at +0x0 and stack canary at +0x28
-        tls_buf = bytearray(_PAGE * 4)
-        struct.pack_into("<Q", tls_buf, 0x00, _TLS_BASE)
-        struct.pack_into("<Q", tls_buf, 0x28, 0x5A5A_CAFE_BABE_1337)
-        sess.map_segment(_TLS_BASE, _PAGE * 4, rw, bytes(tls_buf))
+        # TLS (8 pages: 1 page below _TLS_BASE for Bionic slot -1 + 7 pages at/above _TLS_BASE)
+        tls_buf = bytearray(_PAGE * 8)
+        struct.pack_into("<Q", tls_buf, _PAGE - 0x08, _TLS_BASE + 0x2000)
+        struct.pack_into("<Q", tls_buf, _PAGE + 0x00, _TLS_BASE)
+        struct.pack_into("<Q", tls_buf, _PAGE + 0x28, 0x5A5A_CAFE_BABE_1337)
+        sess.map_segment(_TLS_BASE - _PAGE, _PAGE * 8, rw, bytes(tls_buf))
 
         # Generous stack window in Layer 0 so multi-core workers never fault on deep VMP frames
         sp = _STACK_BASE + _STACK_SIZE - 0x4000
@@ -852,6 +858,18 @@ def _sync_native_session_back_to_workbench(
         except Exception:
             pass
 
+    # 3c. TLS region (8 pages: [_TLS_BASE - _PAGE, _TLS_BASE + 7*_PAGE)) & dynamically allocated stubs
+    try:
+        wb.uc.mem_write(_TLS_BASE - _PAGE, sess.mem_read(_TLS_BASE - _PAGE, _PAGE * 8))
+    except Exception:
+        pass
+    stub_used = max(0, min(int(wb._stub_cursor) - _STUB_BASE, _NATIVE_LIBC_BASE - _STUB_BASE))
+    if stub_used > 0:
+        try:
+            wb.uc.mem_write(_STUB_BASE, sess.mem_read(_STUB_BASE, stub_used))
+        except Exception:
+            pass
+
     # 4. Explicit output buffers (even if located on stack or custom ranges)
     out_records: list[dict[str, Any]] = []
     for idx, ptr, sz in outbufs:
@@ -877,8 +895,11 @@ def _build_wb_observability_fields(
     *,
     stub_start_idx: int,
     sc_start_idx: int,
+    jni_start_idx: int = 0,
+    objc_start_idx: int = 0,
+    lazy_start_idx: int = 0,
 ) -> dict[str, Any]:
-    """Assemble workbench stub/syscall/JNI/patch/actionableError fields matching pure-Python runs."""
+    """Assemble workbench stub/syscall/JNI/ObjC/lazy/patch/actionableError fields matching pure-Python runs."""
     from .self_heal import build_actionable_error
 
     run_stubs = wb.stub_calls[stub_start_idx:]
@@ -907,11 +928,14 @@ def _build_wb_observability_fields(
         )
 
     fields: dict[str, Any] = {
-        "syscalls": list(wb.syscalls),
-        "jniCalls": list(wb._jni_calls),
+        **wb._run_obs_lists(
+            sc_start_idx=sc_start_idx,
+            jni_start_idx=jni_start_idx,
+            objc_start_idx=objc_start_idx,
+            lazy_start_idx=lazy_start_idx,
+        ),
         "unhandledStubs": unhandled_stubs,
         "stubCallsSummary": stub_summary,
-        "lazyPagesFetched": list(wb.lazy_pages_fetched),
     }
     if actionable_err is not None:
         fields["actionableError"] = actionable_err
@@ -1100,7 +1124,7 @@ def build_native_session_from_workbench(
                 continue
             if _HEAP_BASE <= lo < _HEAP_BASE + 0x1000_0000:
                 continue
-            if _TLS_BASE <= lo < _TLS_BASE + _PAGE * 4:
+            if _TLS_BASE - _PAGE <= lo < _TLS_BASE + _PAGE * 7:
                 continue
             if hi - lo > 64 * 1024 * 1024:
                 continue
@@ -1110,10 +1134,12 @@ def build_native_session_from_workbench(
                 custom_regions.append((lo, hi - lo))
         sess._dh_custom_regions = custom_regions
 
-        # 6. TLS region (4 pages, includes Bionic self-pointer + stack canary at +0x28)
-        tls_blob = bytes(wb.uc.mem_read(_TLS_BASE, _PAGE * 4))
-        sess.map_segment(_TLS_BASE, _PAGE * 4, rw, tls_blob)
-        _record_mapped(_TLS_BASE, _TLS_BASE + _PAGE * 4, rw)
+        # 6. TLS region (8 pages: [_TLS_BASE - _PAGE, _TLS_BASE + 7*_PAGE), Bionic slot -1 + canary + PT_TLS)
+        tls_lo = _TLS_BASE - _PAGE
+        tls_sz = _PAGE * 8
+        tls_blob = bytes(wb.uc.mem_read(tls_lo, tls_sz))
+        sess.map_segment(tls_lo, tls_sz, rw, tls_blob)
+        _record_mapped(tls_lo, tls_lo + tls_sz, rw)
 
         # 7. Generous synthetic stack window in Layer 0 (safely handles non-default bundle SPs too!)
         synth_sp = _STACK_BASE + _STACK_SIZE - 0x4000
@@ -1181,7 +1207,7 @@ def build_native_session_from_workbench(
                     _restore_wb_uc(wb, used_proxy, prev_uc)
 
             sess.set_syscall_handler(_on_native_syscall)
-            stub_hook_hi = max(_STUB_BASE, min(_NATIVE_LIBC_BASE - 4, int(wb._stub_cursor) - 4))
+            stub_hook_hi = _NATIVE_LIBC_BASE - 4
             sess.set_stub_handler(_STUB_BASE, stub_hook_hi, _on_native_stub)
 
         # 10. Registers & AAPCS64 call frame (copy ALL restored x0..x30, sp, x29, nzcv, tpidr, q0..q31)
@@ -1330,6 +1356,9 @@ def run_native_threaded_from_workbench(
     sess = None
     stub_start_idx = len(wb.stub_calls)
     sc_start_idx = len(wb.syscalls)
+    jni_start_idx = len(wb._jni_calls)
+    objc_start_idx = len(wb.objc.objc_calls)
+    lazy_start_idx = len(wb.lazy_pages_fetched)
     pm = getattr(wb, "pthreads", None)
     if pm is not None:
         pm.reset_run_state()
@@ -1431,7 +1460,12 @@ def run_native_threaded_from_workbench(
 
         aes_scheds = _scan_native_session_crypto_schedules(sess, wb, sp) if scan_aes_schedules else list(wb.aes_schedules_captured)
         obs_fields = _build_wb_observability_fields(
-            wb, stub_start_idx=stub_start_idx, sc_start_idx=sc_start_idx
+            wb,
+            stub_start_idx=stub_start_idx,
+            sc_start_idx=sc_start_idx,
+            jni_start_idx=jni_start_idx,
+            objc_start_idx=objc_start_idx,
+            lazy_start_idx=lazy_start_idx,
         )
         res: dict[str, Any] = {
             "target": hex(entry_va),
@@ -1539,6 +1573,9 @@ def run_native_l0_from_workbench(
     sess = None
     stub_start_idx = len(wb.stub_calls)
     sc_start_idx = len(wb.syscalls)
+    jni_start_idx = len(wb._jni_calls)
+    objc_start_idx = len(wb.objc.objc_calls)
+    lazy_start_idx = len(wb.lazy_pages_fetched)
     try:
         sess, entry_va, sentinel, sp = build_native_session_from_workbench(
             wb,
@@ -1560,7 +1597,12 @@ def run_native_l0_from_workbench(
 
         aes_scheds = _scan_native_session_crypto_schedules(sess, wb, sp) if scan_aes_schedules else list(wb.aes_schedules_captured)
         obs_fields = _build_wb_observability_fields(
-            wb, stub_start_idx=stub_start_idx, sc_start_idx=sc_start_idx
+            wb,
+            stub_start_idx=stub_start_idx,
+            sc_start_idx=sc_start_idx,
+            jni_start_idx=jni_start_idx,
+            objc_start_idx=objc_start_idx,
+            lazy_start_idx=lazy_start_idx,
         )
         res: dict[str, Any] = {
             "target": hex(entry_va),
@@ -1626,6 +1668,9 @@ def run_native_heatmap_from_workbench(
     sess = None
     stub_start_idx = len(wb.stub_calls)
     sc_start_idx = len(wb.syscalls)
+    jni_start_idx = len(wb._jni_calls)
+    objc_start_idx = len(wb.objc.objc_calls)
+    lazy_start_idx = len(wb.lazy_pages_fetched)
     try:
         sess, entry_va, sentinel, sp = build_native_session_from_workbench(
             wb,
@@ -1731,7 +1776,12 @@ def run_native_heatmap_from_workbench(
 
         aes_scheds = _scan_native_session_crypto_schedules(sess, wb, sp) if scan_aes_schedules else list(wb.aes_schedules_captured)
         obs_fields = _build_wb_observability_fields(
-            wb, stub_start_idx=stub_start_idx, sc_start_idx=sc_start_idx
+            wb,
+            stub_start_idx=stub_start_idx,
+            sc_start_idx=sc_start_idx,
+            jni_start_idx=jni_start_idx,
+            objc_start_idx=objc_start_idx,
+            lazy_start_idx=lazy_start_idx,
         )
         total_insns = int(r1.get("totalInsnsEst", 0))
         elapsed_ms = float(r1.get("elapsedMs", 0.0))

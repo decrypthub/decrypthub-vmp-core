@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.8.2] — 2027-01-02
+
+### Fixed
+- **Live-memory iOS 15/16+ Mach-O import & `__cfstring` recovery (`binary_loader.py`, `binary_vmp.py`)**:
+  - Detected `dyld`-overwritten `LC_DYLD_CHAINED_FIXUPS` pointer chains before committing `img.relatives`, avoiding corruption and falling back to `LC_DYSYMTAB` + `section_64.reserved1/2` + `__stubs`/`__auth_stubs` decoding (`LDR x16, [x16, #off]` and arm64e `ADRP x17; ADD x17; LDR x16, [x17]; BRAA x16, x17`).
+  - Stripped 40-bit ARM64e PAC and inferred uniform page-aligned runtime ASLR slides for `__cfstring` entries across both raw pointer slots (iOS 16+) and `LC_DYLD_INFO_ONLY`-populated `img.relatives` entries (iOS 15).
+- **iOS `MH_EXECUTE` live snapshot ASLR slide (`emu_workbench.py`, `native_bridge.py`)**: Computed `image_slide = image_base - min_va` when `min_va >= 0x10000000` (e.g. `0x100000000`), fixing `UC_ERR_FETCH_UNMAPPED` / `UC_ERR_READ_UNMAPPED` on live-snapshotted iOS main executables.
+- **Rust `dh-vmp-native` 8-page `_TLS_BASE` overlap, checkpoint truncation & dynamic `dlsym` stubs (`native_bridge.py`, `emu_workbench.py`, `stage_profiler.py`)**: Fixed custom-region skip bounds to `[_TLS_BASE - _PAGE, _TLS_BASE + 7*_PAGE)` (eliminating `UC_ERR_MAP` double-mapping / silent fallback to Python Unicorn), snapshotted/restored all 8 TLS pages in checkpoints, and expanded `stub_hook_hi` to `_NATIVE_LIBC_BASE - 4` so dynamically allocated `dlsym` stubs stay hooked.
+- **Darwin `svc #0x80` 32-bit negative Mach traps (`emu_stubs.py`, `binary_loader.py`)**: Sign-extended 32-bit `w16` trap numbers (e.g. `0x00000000FFFFFFE4` → `-28` `task_self_trap`) and added a dedicated Mach trap name table instead of passing `abs(nr)` into the BSD syscall table.
+- **ARM64e 40-bit PAC stripping & fault recovery (`binary_loader.py`, `emu_workbench.py`, `emu_stubs.py`, `os/ios/objc.py`)**: Stripped 40-bit PAC in `s_dispatch_once`, `ObjcRuntime`, and `UC_MEM_FETCH_UNMAPPED` recovery.
+- **Android LiveBridge JNI RPC return/arg coercion (`os/android/jni_ext.py`)**: Handled `"false"` → `0`, `"true"` → `1`, `"null"` → `0` (`NULL` jobject), `byte[]` hex envelopes, and JNI descriptor-typed primitive arguments.
+- **Mach-O `S_ZEROFILL`, truncated ELF/Mach-O guards, `BinaryIndexCache` invalidation & `trace_io` / `mcp_tools` hygiene (`binary_loader.py`, `binary_vmp.py`, `trace_io.py`, `mcp_tools.py`)**: Skipped `__bss`/`__common` zerofill sections at `fileoff=0`; guarded truncated ELF/Mach-O tables cleanly; keyed `BinaryIndexCache` on `_coreVersion` and skipped caching `partialImage=True`; concatenated split `x0_x15`+`x16_x30` rows and preserved `q0_q31`/`nzcv`/`flags` in `normalize_trace_row`; validated missing `path` before `profile`/`export_tracedb`/`merge_tracedb`, applied `objc_mocks`/`vfs_mounts`/`patch_hex` on session reuse, sliced/capped per-run call lists, made `binary` optional on `vmp_emu_dispatch`, and aligned `vmp_disasm(mode="strings")` limit to `500`.
+
+---
+
 ## [0.8.1] — 2027-01-02
 
 ### Added

@@ -26,7 +26,7 @@ from .aes_scanner import (
     scan_buffer_aes256_schedules,
     scan_buffer_crypto_schedules,
 )
-from .binary_loader import lookup_arm64_syscall_name
+from .binary_loader import lookup_arm64_syscall_name, strip_arm64_pac
 from .emu_jni import _s32, _u32
 
 if TYPE_CHECKING:
@@ -1522,13 +1522,15 @@ class PosixStubsMixin:
             uc.reg_write(A.UC_ARM64_REG_X0, 0)
 
         def s_dispatch_once() -> None:
-            pred = int(uc.reg_read(A.UC_ARM64_REG_X0))
-            blk = int(uc.reg_read(A.UC_ARM64_REG_X1))
-            caller_lr = int(uc.reg_read(A.UC_ARM64_REG_LR))
+            va_bits = 40 if (self.img is not None and self.img.fmt == "macho") else 48
+            pred = strip_arm64_pac(int(uc.reg_read(A.UC_ARM64_REG_X0)), va_bits=va_bits)
+            blk = strip_arm64_pac(int(uc.reg_read(A.UC_ARM64_REG_X1)), va_bits=va_bits)
+            caller_lr = strip_arm64_pac(int(uc.reg_read(A.UC_ARM64_REG_LR)), va_bits=va_bits)
             if pred >= 0x10000 and pred not in self._pthread_once_done and blk >= 0x10000:
                 self._pthread_once_done.add(pred)
                 try:
-                    invoke_fn = struct.unpack("<Q", bytes(uc.mem_read(blk + 16, 8)))[0]
+                    raw_invoke = struct.unpack("<Q", bytes(uc.mem_read(blk + 16, 8)))[0]
+                    invoke_fn = strip_arm64_pac(raw_invoke, va_bits=40)
                     uc.mem_write(pred, struct.pack("<q", -1))
                     if invoke_fn >= 0x10000:
                         self._redirect_via_trampoline(
@@ -1544,10 +1546,11 @@ class PosixStubsMixin:
             uc.reg_write(A.UC_ARM64_REG_X16, caller_lr)
 
         def s_dispatch_once_f() -> None:
-            pred = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            va_bits = 40 if (self.img is not None and self.img.fmt == "macho") else 48
+            pred = strip_arm64_pac(int(uc.reg_read(A.UC_ARM64_REG_X0)), va_bits=va_bits)
             ctx = int(uc.reg_read(A.UC_ARM64_REG_X1))
-            fn_va = int(uc.reg_read(A.UC_ARM64_REG_X2))
-            caller_lr = int(uc.reg_read(A.UC_ARM64_REG_LR))
+            fn_va = strip_arm64_pac(int(uc.reg_read(A.UC_ARM64_REG_X2)), va_bits=40)
+            caller_lr = strip_arm64_pac(int(uc.reg_read(A.UC_ARM64_REG_LR)), va_bits=va_bits)
             if pred >= 0x10000 and pred not in self._pthread_once_done and fn_va >= 0x10000:
                 self._pthread_once_done.add(pred)
                 try:
@@ -1850,7 +1853,7 @@ class PosixStubsMixin:
             return "mmap"
         if _STACK_BASE <= addr < _STACK_BASE + _STACK_SIZE:
             return "stack"
-        if _TLS_BASE <= addr < _TLS_BASE + _PAGE * 4:
+        if _TLS_BASE - _PAGE <= addr < _TLS_BASE + _PAGE * 7:
             return "tls"
         if _STUB_BASE <= addr < _STUB_BASE + _STUB_SIZE:
             return "stub"
@@ -1910,11 +1913,16 @@ class PosixStubsMixin:
             return
         is_darwin = self._is_darwin_svc(uc)
         nr = int(uc.reg_read(A.UC_ARM64_REG_X16 if is_darwin else A.UC_ARM64_REG_X8))
-        if is_darwin and nr >= (1 << 63):
-            nr -= (1 << 64)
+        if is_darwin:
+            if (nr >> 32) == 0:
+                lo32 = nr & 0xFFFFFFFF
+                if lo32 & 0x80000000:
+                    nr = lo32 - (1 << 32)
+            elif nr >= (1 << 63):
+                nr -= (1 << 64)
         sc_args = [int(uc.reg_read(_XREGS[i])) for i in range(6)]
         x0, x1, x2 = sc_args[0], sc_args[1], sc_args[2]
-        sc_name = lookup_arm64_syscall_name(abs(nr), darwin=is_darwin) or f"svc_{nr}"
+        sc_name = lookup_arm64_syscall_name(nr, darwin=is_darwin) or f"svc_{nr}"
         detail: dict[str, Any] = {
             "nr": nr,
             "name": sc_name,

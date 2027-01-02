@@ -146,7 +146,7 @@ Dispatcher analysis and OLLVM Control-Flow Flattening (CFF) deflattening inside 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `mode` | `"dispatch" \| "deflatten"` | No | `"dispatch"` | Analysis mode: VMP dispatcher probing (`"dispatch"`) or OLLVM CFF deflattening (`"deflatten"`). |
-| `binary` | `string` | Yes | — | Local ELF/Mach-O binary path. |
+| `binary` | `string` | Conditional | `null` | Local ELF/Mach-O binary path (required for `mode="deflatten"`; optional for `mode="dispatch"` when `bundle` provides `imagePath`). |
 | `symbol` | `string \| integer` | Yes | — | Entry symbol name or hex VA. |
 | `dispatch_pc` | `string \| integer` | Conditional | Auto | Dispatcher VA (required for `mode="dispatch"`; optional override for `mode="deflatten"`). |
 | `bundle` | `string` | No | `null` | Optional `emu_bundle/` or `.dhbox` directory (`mode="dispatch"`). |

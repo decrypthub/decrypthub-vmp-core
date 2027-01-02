@@ -358,7 +358,7 @@ def probe_pipeline_stages(
         write_ord = [0]
 
         def _on_w(uc: Any, _access: int, maddr: int, msize: int, value: int, _u: Any) -> None:
-            if _STUB_BASE <= maddr < _STUB_BASE + _STUB_SIZE or _TLS_BASE <= maddr < _TLS_BASE + _PAGE * 4:
+            if _STUB_BASE <= maddr < _STUB_BASE + _STUB_SIZE or _TLS_BASE - _PAGE <= maddr < _TLS_BASE + _PAGE * 7:
                 return
             if len(byte_vals) >= max_tracked_bytes and maddr not in byte_vals:
                 return

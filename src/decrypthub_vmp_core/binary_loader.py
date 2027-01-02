@@ -28,10 +28,57 @@ def _make_arm64_cs():
 def strip_arm64_pac(addr: int, *, va_bits: int = 48) -> int:
     """Strip ARM64e PAC / TBI upper tag bits from a 64-bit user-space pointer."""
     val = int(addr) & 0xFFFFFFFFFFFFFFFF
-    if (val >> 48) == 0xFFFF:
+    bits = max(32, min(int(va_bits), 56))
+    upper_ones = (1 << (64 - bits)) - 1
+    if (val >> bits) == upper_ones:
         return val
-    mask = (1 << max(32, min(int(va_bits), 56))) - 1
-    return val & mask
+    return val & ((1 << bits) - 1)
+
+
+def decode_arm64_stub_got_va(raw: bytes, stub_va: int) -> int | None:
+    """Decode an ARM64/ARM64e PLT / `__stubs` / `__auth_stubs` sequence to its GOT slot VA.
+
+    Supports:
+    - ELF `.plt`:            `ADRP x16, #page; LDR x17, [x16, #off]`
+    - Mach-O `__stubs`:      `ADRP x16, #page; LDR x16, [x16, #off]`
+    - ARM64e `__auth_stubs`: `ADRP x17, #page; ADD x17, x17, #off1; LDR x16, [x17, #off2]; BRAA x16, x17`
+    """
+    if not raw or len(raw) < 8:
+        return None
+    w0, w1 = struct.unpack_from("<II", raw, 0)
+    if (w0 & 0x9F000000) != 0x90000000:
+        return None
+    base_reg = w0 & 0x1F
+    if base_reg not in (16, 17):
+        return None
+    immlo = (w0 >> 29) & 3
+    immhi = (w0 >> 5) & 0x7FFFF
+    imm = (immhi << 2) | immlo
+    if imm & (1 << 20):
+        imm -= (1 << 21)
+    page = (stub_va & ~0xFFF) + (imm << 12)
+
+    # 2-instruction form: ADRP Xb, #page ; LDR Xt, [Xb, #imm12*8]
+    if (w1 & 0xFFC00000) == 0xF9400000:
+        rn = (w1 >> 5) & 0x1F
+        rt = w1 & 0x1F
+        if rn == base_reg and rt in (16, 17):
+            return page + (((w1 >> 10) & 0xFFF) * 8)
+
+    # 3/4-instruction form (arm64e __auth_stubs): ADRP Xb, #page ; ADD Xb, Xb, #imm12 ; LDR Xt, [Xb, #off]
+    if len(raw) >= 12 and (w1 & 0xFF800000) == 0x91000000:
+        rn_add = (w1 >> 5) & 0x1F
+        rd_add = w1 & 0x1F
+        if rn_add == base_reg and rd_add == base_reg:
+            sh = (w1 >> 22) & 1
+            add_off = ((w1 >> 10) & 0xFFF) << (12 if sh else 0)
+            w2 = struct.unpack_from("<I", raw, 8)[0]
+            if (w2 & 0xFFC00000) == 0xF9400000:
+                rn_ldr = (w2 >> 5) & 0x1F
+                rt_ldr = w2 & 0x1F
+                if rn_ldr == base_reg and rt_ldr in (16, 17):
+                    return page + add_off + (((w2 >> 10) & 0xFFF) * 8)
+    return None
 
 
 
@@ -55,21 +102,64 @@ _LINUX_ARM64_SYSCALLS: dict[int, str] = {
 
 _DARWIN_ARM64_SYSCALLS: dict[int, str] = {
     1: "exit", 3: "read", 4: "write", 5: "open", 6: "close", 20: "getpid",
-    24: "getuid", 26: "ptrace", 33: "access", 37: "kill", 46: "sigaction",
-    73: "munmap", 74: "mprotect", 116: "gettimeofday", 197: "mmap",
-    202: "sysctl", 286: "gettid", 338: "stat64", 339: "fstat64", 340: "lstat64",
+    24: "getuid", 25: "geteuid", 26: "ptrace", 33: "access", 37: "kill", 46: "sigaction",
+    73: "munmap", 74: "mprotect", 92: "fcntl", 116: "gettimeofday", 197: "mmap",
+    199: "lseek", 202: "sysctl", 286: "gettid", 338: "stat64", 339: "fstat64", 340: "lstat64",
     366: "bsdthread_register", 372: "thread_selfid", 396: "read_nocancel",
     397: "write_nocancel", 398: "open_nocancel", 399: "close_nocancel",
-    463: "openat", 466: "faccessat",
+    463: "openat", 466: "faccessat", 500: "getentropy",
+}
+
+_DARWIN_ARM64_MACH_TRAPS: dict[int, str] = {
+    -10: "_kernelrpc_mach_vm_allocate_trap",
+    -12: "_kernelrpc_mach_vm_deallocate_trap",
+    -14: "_kernelrpc_mach_vm_protect_trap",
+    -15: "_kernelrpc_mach_vm_map_trap",
+    -16: "_kernelrpc_mach_port_allocate_trap",
+    -18: "_kernelrpc_mach_port_deallocate_trap",
+    -19: "_kernelrpc_mach_port_mod_refs_trap",
+    -24: "_kernelrpc_mach_port_construct_trap",
+    -25: "_kernelrpc_mach_port_destruct_trap",
+    -26: "mach_reply_port",
+    -27: "thread_self_trap",
+    -28: "task_self_trap",
+    -29: "host_self_trap",
+    -31: "mach_msg_trap",
+    -32: "mach_msg_overwrite_trap",
+    -33: "semaphore_signal_trap",
+    -34: "semaphore_signal_all_trap",
+    -35: "semaphore_signal_thread_trap",
+    -36: "semaphore_wait_trap",
+    -37: "semaphore_wait_signal_trap",
+    -38: "semaphore_timedwait_trap",
+    -39: "semaphore_timedwait_signal_trap",
+    -43: "mach_generate_activity_id",
+    -44: "task_name_for_pid",
+    -45: "task_for_pid",
+    -46: "pid_for_task",
+    -47: "mach_msg2_trap",
+    -59: "swtch_pri",
+    -60: "swtch",
+    -61: "thread_switch",
+    -89: "mach_timebase_info_trap",
+    -90: "mach_wait_until_trap",
+    -91: "mk_timer_create_trap",
+    -92: "mk_timer_destroy_trap",
+    -93: "mk_timer_arm_trap",
+    -94: "mk_timer_cancel_trap",
 }
 
 
 def lookup_arm64_syscall_name(nr: int | None, *, darwin: bool = False) -> str | None:
-    """Resolve an ARM64 Linux (`svc #0`) or Darwin (`svc #0x80`) syscall number to its symbolic name."""
+    """Resolve an ARM64 Linux (`svc #0`) or Darwin (`svc #0x80`) syscall/Mach-trap number to its symbolic name."""
     if nr is None:
         return None
-    table = _DARWIN_ARM64_SYSCALLS if darwin else _LINUX_ARM64_SYSCALLS
-    return table.get(int(nr))
+    n = int(nr)
+    if darwin:
+        if n < 0:
+            return _DARWIN_ARM64_MACH_TRAPS.get(n)
+        return _DARWIN_ARM64_SYSCALLS.get(n)
+    return _LINUX_ARM64_SYSCALLS.get(n)
 
 
 @dataclass
@@ -365,7 +455,12 @@ def _apply_aps2_raw_helper(
     raw: bytes,
     sym_lookup: Any,
 ) -> None:
-    for r_off, r_info, r_add in decode_android_rela_aps2(raw):
+    try:
+        entries = decode_android_rela_aps2(raw)
+    except ValueError:
+        img.truncated_tables.append("SHT_ANDROID_RELA")
+        return
+    for r_off, r_info, r_add in entries:
         r_type = r_info & 0xFFFFFFFF
         if r_type == 1027:  # R_AARCH64_RELATIVE (signed addend; commercial SOs may use negative addends)
             img.relatives[r_off] = r_add
@@ -401,20 +496,29 @@ def _load_elf(path: Path, data: bytes) -> LoadedImage:
 
     img = LoadedImage(path=str(path), fmt="elf", data=data)
     elf = ELFFile(io.BytesIO(data))
-    for seg in elf.iter_segments():
-        if seg["p_type"] != "PT_LOAD":
-            continue
-        flags = int(seg["p_flags"])
-        img.segments.append(Segment(
-            name=f"PT_LOAD_{seg['p_vaddr']:#x}",
-            vaddr=int(seg["p_vaddr"]),
-            memsz=int(seg["p_memsz"]),
-            fileoff=int(seg["p_offset"]),
-            filesz=int(seg["p_filesz"]),
-            readable=bool(flags & 4),
-            writable=bool(flags & 2),
-            executable=bool(flags & 1),
-        ))
+    try:
+        for seg in elf.iter_segments():
+            if seg["p_type"] != "PT_LOAD":
+                continue
+            p_vaddr = int(seg["p_vaddr"])
+            p_memsz = int(seg["p_memsz"])
+            p_off = int(seg["p_offset"])
+            p_filesz = int(seg["p_filesz"])
+            if p_filesz > 0 and p_off + p_filesz > len(data):
+                img.truncated_tables.append(f"segment:PT_LOAD_{p_vaddr:#x}")
+            flags = int(seg["p_flags"])
+            img.segments.append(Segment(
+                name=f"PT_LOAD_{p_vaddr:#x}",
+                vaddr=p_vaddr,
+                memsz=p_memsz,
+                fileoff=p_off,
+                filesz=p_filesz,
+                readable=bool(flags & 4),
+                writable=bool(flags & 2),
+                executable=bool(flags & 1),
+            ))
+    except Exception:
+        img.truncated_tables.append("PT_LOAD")
 
     def _apply_relr_raw(raw: bytes) -> None:
         for slot_va in decode_elf64_relr(raw):
@@ -452,148 +556,191 @@ def _load_elf(path: Path, data: bytes) -> LoadedImage:
                 return ""
         return _lookup
 
+    def _safe_sec_data(sec_obj: Any, sec_label: str) -> bytes | None:
+        try:
+            s_off_chk = int(sec_obj["sh_offset"])
+            s_sz_chk = int(sec_obj["sh_size"])
+            if s_sz_chk > 0 and s_off_chk + s_sz_chk > len(data):
+                img.truncated_tables.append(f"section:{sec_label}")
+            return sec_obj.data()
+        except Exception:
+            img.truncated_tables.append(f"section:{sec_label}")
+            return None
+
     saw_relr_sec = False
     saw_aps2_sec = False
     saw_rela_dyn_sec = False
     saw_rela_plt_sec = False
     rela_sec_addrs: set[int] = set()
     dynsym: Any = None
-    for sec in elf.iter_sections():
-        sh_type = sec["sh_type"]
-        sh_flags = int(sec["sh_flags"])
-        sh_addr = int(sec["sh_addr"])
-        sh_size = int(sec["sh_size"])
-        sh_off = int(sec["sh_offset"])
-        if sh_type != "SHT_NOBITS" and sh_size > 0 and sh_addr > 0:
-            img.sections.append(Section(
-                name=sec.name,
-                segment=_segment_name_for(sh_addr),
-                vaddr=sh_addr,
-                size=sh_size,
-                fileoff=sh_off,
-                executable=bool(sh_flags & 0x4),
-                writable=bool(sh_flags & 0x1),
-            ))
-        if sec.name == ".init_array" and sh_size >= 8:
-            raw_ia = sec.data()
-            for off_i in range(0, len(raw_ia) - 7, 8):
-                fn_va = struct.unpack_from("<Q", raw_ia, off_i)[0]
-                if fn_va and fn_va != 0xFFFFFFFFFFFFFFFF:
-                    img.init_array.append(fn_va)
-        if isinstance(sec, SymbolTableSection):
-            if sec.name == ".dynsym" or sh_type == "SHT_DYNSYM":
-                dynsym = sec
-            for sym in sec.iter_symbols():
-                val = int(sym["st_value"])
-                if sym.name and val > 0:
-                    img.symbols[sym.name] = val
-                    img.addr_to_sym.setdefault(val, sym.name)
-                    try:
-                        st_t = sym["st_info"]["type"]
-                        if st_t in ("STT_GNU_IFUNC", "STT_LOOS", 10):
-                            img.ifunc_symbols.add(sym.name)
-                    except Exception:
-                        pass
-        if isinstance(sec, RelocationSection):
-            if sh_addr:
-                rela_sec_addrs.add(sh_addr)
-            if sec.name in (".rela.plt", ".rel.plt"):
-                saw_rela_plt_sec = True
-            elif sec.name in (".rela.dyn", ".rel.dyn"):
-                saw_rela_dyn_sec = True
-            symtab = elf.get_section(sec["sh_link"])
-            for rel in sec.iter_relocations():
-                r_type = rel["r_info_type"]
-                r_off = int(rel["r_offset"])
-                if r_type == 1027 and rel.is_RELA():  # R_AARCH64_RELATIVE (allow negative signed addends)
-                    img.relatives[r_off] = int(rel["r_addend"])
-                    continue
-                if r_type == 1032 and rel.is_RELA():  # R_AARCH64_IRELATIVE
-                    r_add = int(rel["r_addend"])
-                    if r_add > 0:
-                        img.irelatives[r_off] = r_add
-                    continue
-                if r_type in _AARCH64_TLS_RELOC_NAMES:
-                    sname = ""
-                    if isinstance(symtab, SymbolTableSection):
-                        si = rel["r_info_sym"]
-                        if si:
-                            sym = symtab.get_symbol(si)
-                            if sym and sym.name:
-                                sname = str(sym.name)
-                    img.tls_relocs[r_off] = {
-                        "type": _AARCH64_TLS_RELOC_NAMES[r_type],
-                        "r_type": int(r_type),
-                        "symbol": sname,
-                        "addend": int(rel["r_addend"]) if rel.is_RELA() else 0,
-                    }
-                    continue
-                if isinstance(symtab, SymbolTableSection):
-                    si = rel["r_info_sym"]
-                    if si:
-                        sym = symtab.get_symbol(si)
-                        if sym and sym.name:
-                            img.imports[r_off] = sym.name
-                            if rel.is_RELA() and int(rel["r_addend"]):
-                                img.import_addends[r_off] = int(rel["r_addend"])
-        elif sh_type in _SHT_RELR_TYPES or sec.name == ".relr.dyn":
-            saw_relr_sec = True
-            _apply_relr_raw(sec.data())
-        elif sh_type in _SHT_ANDROID_RELA_TYPES:
-            saw_aps2_sec = True
-            link_sec = elf.get_section(sec["sh_link"]) if sec["sh_link"] else dynsym
-            _apply_aps2_raw(sec.data(), _symtab_name_fn(link_sec))
+    try:
+        for sec in elf.iter_sections():
+            sh_type = sec["sh_type"]
+            sh_flags = int(sec["sh_flags"])
+            sh_addr = int(sec["sh_addr"])
+            sh_size = int(sec["sh_size"])
+            sh_off = int(sec["sh_offset"])
+            sec_name = sec.name
+            if sh_type != "SHT_NOBITS" and sh_size > 0 and sh_addr > 0:
+                if sh_off + sh_size > len(data):
+                    img.truncated_tables.append(f"section:{sec_name or hex(sh_addr)}")
+                img.sections.append(Section(
+                    name=sec_name,
+                    segment=_segment_name_for(sh_addr),
+                    vaddr=sh_addr,
+                    size=sh_size,
+                    fileoff=sh_off,
+                    executable=bool(sh_flags & 0x4),
+                    writable=bool(sh_flags & 0x1),
+                ))
+            if sec_name == ".init_array" and sh_size >= 8:
+                raw_ia = _safe_sec_data(sec, ".init_array")
+                if raw_ia:
+                    for off_i in range(0, len(raw_ia) - 7, 8):
+                        fn_va = struct.unpack_from("<Q", raw_ia, off_i)[0]
+                        if fn_va and fn_va != 0xFFFFFFFFFFFFFFFF:
+                            img.init_array.append(fn_va)
+            if isinstance(sec, SymbolTableSection):
+                if sec_name == ".dynsym" or sh_type == "SHT_DYNSYM":
+                    dynsym = sec
+                try:
+                    for sym in sec.iter_symbols():
+                        val = int(sym["st_value"])
+                        if sym.name and val > 0:
+                            img.symbols[sym.name] = val
+                            img.addr_to_sym.setdefault(val, sym.name)
+                            try:
+                                st_t = sym["st_info"]["type"]
+                                if st_t in ("STT_GNU_IFUNC", "STT_LOOS", 10):
+                                    img.ifunc_symbols.add(sym.name)
+                            except Exception:
+                                pass
+                except Exception:
+                    img.truncated_tables.append(f"section:{sec_name or 'symtab'}")
+            if isinstance(sec, RelocationSection):
+                if sh_addr:
+                    rela_sec_addrs.add(sh_addr)
+                if sec_name in (".rela.plt", ".rel.plt"):
+                    saw_rela_plt_sec = True
+                elif sec_name in (".rela.dyn", ".rel.dyn"):
+                    saw_rela_dyn_sec = True
+                try:
+                    symtab = elf.get_section(sec["sh_link"])
+                except Exception:
+                    symtab = None
+                try:
+                    for rel in sec.iter_relocations():
+                        r_type = rel["r_info_type"]
+                        r_off = int(rel["r_offset"])
+                        if r_type == 1027 and rel.is_RELA():  # R_AARCH64_RELATIVE (allow negative signed addends)
+                            img.relatives[r_off] = int(rel["r_addend"])
+                            continue
+                        if r_type == 1032 and rel.is_RELA():  # R_AARCH64_IRELATIVE
+                            r_add = int(rel["r_addend"])
+                            if r_add > 0:
+                                img.irelatives[r_off] = r_add
+                            continue
+                        if r_type in _AARCH64_TLS_RELOC_NAMES:
+                            sname = ""
+                            if isinstance(symtab, SymbolTableSection):
+                                si = rel["r_info_sym"]
+                                if si:
+                                    try:
+                                        sym = symtab.get_symbol(si)
+                                        if sym and sym.name:
+                                            sname = str(sym.name)
+                                    except Exception:
+                                        pass
+                            img.tls_relocs[r_off] = {
+                                "type": _AARCH64_TLS_RELOC_NAMES[r_type],
+                                "r_type": int(r_type),
+                                "symbol": sname,
+                                "addend": int(rel["r_addend"]) if rel.is_RELA() else 0,
+                            }
+                            continue
+                        if isinstance(symtab, SymbolTableSection):
+                            si = rel["r_info_sym"]
+                            if si:
+                                try:
+                                    sym = symtab.get_symbol(si)
+                                except Exception:
+                                    sym = None
+                                if sym and sym.name:
+                                    img.imports[r_off] = sym.name
+                                    if rel.is_RELA() and int(rel["r_addend"]):
+                                        img.import_addends[r_off] = int(rel["r_addend"])
+                except Exception:
+                    img.truncated_tables.append(f"section:{sec_name or 'rela'}")
+            elif sh_type in _SHT_RELR_TYPES or sec_name == ".relr.dyn":
+                saw_relr_sec = True
+                raw_relr = _safe_sec_data(sec, sec_name or ".relr.dyn")
+                if raw_relr:
+                    _apply_relr_raw(raw_relr)
+            elif sh_type in _SHT_ANDROID_RELA_TYPES:
+                saw_aps2_sec = True
+                try:
+                    link_sec = elf.get_section(sec["sh_link"]) if sec["sh_link"] else dynsym
+                except Exception:
+                    link_sec = dynsym
+                raw_aps2 = _safe_sec_data(sec, sec_name or "SHT_ANDROID_RELA")
+                if raw_aps2:
+                    _apply_aps2_raw(raw_aps2, _symtab_name_fn(link_sec))
+    except Exception:
+        img.truncated_tables.append("ELF_SECTIONS")
 
     # Parse PT_DYNAMIC unconditionally for DT_NEEDED and for any relocation / init / sym tables missing from sections
     dyn_vals: dict[str, int] = {}
     needed_str_offs: list[int] = []
-    for seg in elf.iter_segments():
-        if seg["p_type"] != "PT_DYNAMIC":
-            continue
-        for tag in seg.iter_tags():
-            dt = tag.entry.d_tag
-            dv = int(tag.entry.d_val)
-            if dt in ("DT_NEEDED", 1):
-                needed_name = getattr(tag, "needed", None)
-                if isinstance(needed_name, str) and needed_name:
-                    if needed_name not in img.needed_libs:
-                        img.needed_libs.append(needed_name)
-                else:
-                    needed_str_offs.append(dv)
-            elif dt in _DT_RELR_TAGS:
-                dyn_vals["relr_va"] = dv
-            elif dt in _DT_RELRSZ_TAGS:
-                dyn_vals["relr_sz"] = dv
-            elif dt in _DT_ANDROID_RELA_TAGS:
-                dyn_vals["aps2_va"] = dv
-            elif dt in _DT_ANDROID_RELASZ_TAGS:
-                dyn_vals["aps2_sz"] = dv
-            elif dt in ("DT_SYMTAB", 6):
-                dyn_vals["symtab"] = dv
-            elif dt in ("DT_STRTAB", 5):
-                dyn_vals["strtab"] = dv
-            elif dt in ("DT_STRSZ", 10):
-                dyn_vals["strsz"] = dv
-            elif dt in ("DT_SYMENT", 11):
-                dyn_vals["syment"] = dv
-            elif dt in ("DT_HASH", 4):
-                dyn_vals["hash"] = dv
-            elif dt in ("DT_GNU_HASH", 0x6FFFFEF5):
-                dyn_vals["gnu_hash"] = dv
-            elif dt in ("DT_RELA", 7):
-                dyn_vals["rela"] = dv
-            elif dt in ("DT_RELASZ", 8):
-                dyn_vals["relasz"] = dv
-            elif dt in ("DT_RELAENT", 9):
-                dyn_vals["relaent"] = dv
-            elif dt in ("DT_JMPREL", 23):
-                dyn_vals["jmprel"] = dv
-            elif dt in ("DT_PLTRELSZ", 2):
-                dyn_vals["pltrelsz"] = dv
-            elif dt in ("DT_INIT_ARRAY", 25):
-                dyn_vals["init_array"] = dv
-            elif dt in ("DT_INIT_ARRAYSZ", 27):
-                dyn_vals["init_arraysz"] = dv
+    try:
+        for seg in elf.iter_segments():
+            if seg["p_type"] != "PT_DYNAMIC":
+                continue
+            for tag in seg.iter_tags():
+                dt = tag.entry.d_tag
+                dv = int(tag.entry.d_val)
+                if dt in ("DT_NEEDED", 1):
+                    needed_name = getattr(tag, "needed", None)
+                    if isinstance(needed_name, str) and needed_name:
+                        if needed_name not in img.needed_libs:
+                            img.needed_libs.append(needed_name)
+                    else:
+                        needed_str_offs.append(dv)
+                elif dt in _DT_RELR_TAGS:
+                    dyn_vals["relr_va"] = dv
+                elif dt in _DT_RELRSZ_TAGS:
+                    dyn_vals["relr_sz"] = dv
+                elif dt in _DT_ANDROID_RELA_TAGS:
+                    dyn_vals["aps2_va"] = dv
+                elif dt in _DT_ANDROID_RELASZ_TAGS:
+                    dyn_vals["aps2_sz"] = dv
+                elif dt in ("DT_SYMTAB", 6):
+                    dyn_vals["symtab"] = dv
+                elif dt in ("DT_STRTAB", 5):
+                    dyn_vals["strtab"] = dv
+                elif dt in ("DT_STRSZ", 10):
+                    dyn_vals["strsz"] = dv
+                elif dt in ("DT_SYMENT", 11):
+                    dyn_vals["syment"] = dv
+                elif dt in ("DT_HASH", 4):
+                    dyn_vals["hash"] = dv
+                elif dt in ("DT_GNU_HASH", 0x6FFFFEF5):
+                    dyn_vals["gnu_hash"] = dv
+                elif dt in ("DT_RELA", 7):
+                    dyn_vals["rela"] = dv
+                elif dt in ("DT_RELASZ", 8):
+                    dyn_vals["relasz"] = dv
+                elif dt in ("DT_RELAENT", 9):
+                    dyn_vals["relaent"] = dv
+                elif dt in ("DT_JMPREL", 23):
+                    dyn_vals["jmprel"] = dv
+                elif dt in ("DT_PLTRELSZ", 2):
+                    dyn_vals["pltrelsz"] = dv
+                elif dt in ("DT_INIT_ARRAY", 25):
+                    dyn_vals["init_array"] = dv
+                elif dt in ("DT_INIT_ARRAYSZ", 27):
+                    dyn_vals["init_arraysz"] = dv
+    except Exception:
+        img.truncated_tables.append("PT_DYNAMIC")
 
     strtab_va = dyn_vals.get("strtab", 0)
     strsz = dyn_vals.get("strsz", 0)
@@ -747,36 +894,65 @@ def _load_elf(path: Path, data: bytes) -> LoadedImage:
     return img
 
 
+_MACHO_ZEROFILL_TYPES = {0x1, 0xC, 0x12}  # S_ZEROFILL, S_GB_ZEROFILL, S_THREAD_LOCAL_ZEROFILL
+
+
 def _load_macho(path: Path, data: bytes) -> LoadedImage:
     # Handle fat/universal binary by selecting arm64 slice (CPU_TYPE_ARM64 = 0x0100000c)
+    if len(data) < 4:
+        raise ValueError(f"Truncated Mach-O binary ({len(data)} bytes < 4): {path}")
     magic = struct.unpack_from(">I", data, 0)[0]
     slice_off = 0
     slice_data = data
+    fat_slice_truncated = False
     if magic in (0xCAFEBABE, 0xCAFEBABF):
+        if len(data) < 8:
+            raise ValueError(f"Truncated fat Mach-O header ({len(data)} bytes < 8): {path}")
         nfat = struct.unpack_from(">I", data, 4)[0]
-        for i in range(nfat):
+        ent_sz = 20 if magic == 0xCAFEBABE else 32
+        max_entries = min(nfat, 64, max(0, (len(data) - 8) // ent_sz))
+        found_arm64 = False
+        seen_cpus: list[int] = []
+        for i in range(max_entries):
             if magic == 0xCAFEBABE:
                 cputype, _sub, off, sz, _align = struct.unpack_from(">IIIII", data, 8 + i * 20)
             else:
                 cputype, _sub, off, sz, _align, _res = struct.unpack_from(">IIQQII", data, 8 + i * 32)
+            seen_cpus.append(cputype)
             if cputype == 0x0100000C:
+                if off >= len(data):
+                    raise ValueError(f"Truncated fat Mach-O arm64 slice (offset {off:#x} >= file size {len(data):#x}): {path}")
+                if off + sz > len(data):
+                    fat_slice_truncated = True
                 slice_off = off
-                slice_data = data[off:off + sz]
+                slice_data = data[off:min(len(data), off + sz)]
+                found_arm64 = True
                 break
+        if not found_arm64:
+            raise ValueError(
+                f"Fat/universal Mach-O binary contains no arm64 slice "
+                f"(found cputypes={[hex(c) for c in seen_cpus]}): {path}"
+            )
 
+    if len(slice_data) < 32:
+        raise ValueError(f"Truncated Mach-O 64-bit header ({len(slice_data)} bytes < 32): {path}")
     mh_magic = struct.unpack_from("<I", slice_data, 0)[0]
     if mh_magic != 0xFEEDFACF:
         raise ValueError(f"Unsupported Mach-O magic: {mh_magic:#x}")
 
     _cputype, _cpusub, _filetype, ncmds, _sizeofcmds, _flags, _res = struct.unpack_from("<7I", slice_data, 4)
     img = LoadedImage(path=str(path), fmt="macho", data=slice_data)
+    if fat_slice_truncated:
+        img.truncated_tables.append("fat_slice:arm64")
 
     pos = 32
     symtab_cmd = None
+    dysymtab_cmd = None
     chained_fixups_cmd = None
     exports_trie_cmd = None
     dyld_info_cmd = None
     raw_segments: list[tuple[str, int, int, int]] = []
+    indirect_sections: list[tuple[int, str, int, int, int, int, int]] = []
     text_base = 0
     for _ in range(ncmds):
         if pos + 8 > len(slice_data):
@@ -813,29 +989,34 @@ def _load_macho(path: Path, data: bytes) -> LoadedImage:
                     break
                 sectname = slice_data[spos:spos + 16].split(b"\x00", 1)[0].decode("ascii", "replace")
                 s_segname = slice_data[spos + 16:spos + 32].split(b"\x00", 1)[0].decode("ascii", "replace")
-                s_addr, s_size, s_off, _align, _reloff, _nreloc, s_flags = struct.unpack_from(
-                    "<QQIIIII", slice_data, spos + 32
+                s_addr, s_size, s_off, _align, _reloff, _nreloc, s_flags, s_res1, s_res2 = struct.unpack_from(
+                    "<QQIIIIIII", slice_data, spos + 32
                 )
+                sec_type = s_flags & 0xFF
                 is_exec = bool(s_flags & 0x80000400) or sectname in {
                     "__text", "__stubs", "__auth_stubs", "__objc_stubs", "__stub_helper"
                 }
                 is_wr = bool(initprot & 2) and s_segname != "__DATA_CONST"
-                img.sections.append(Section(
-                    name=sectname,
-                    segment=s_segname,
-                    vaddr=s_addr,
-                    size=s_size,
-                    fileoff=s_off,
-                    executable=is_exec,
-                    writable=is_wr,
-                ))
-                if (s_flags & 0xFF) == 9 or sectname == "__mod_init_func":
+                if sec_type not in _MACHO_ZEROFILL_TYPES and s_size > 0:
+                    img.sections.append(Section(
+                        name=sectname,
+                        segment=s_segname,
+                        vaddr=s_addr,
+                        size=s_size,
+                        fileoff=s_off,
+                        executable=is_exec,
+                        writable=is_wr,
+                    ))
+                if sec_type in (0x6, 0x7, 0x8) and s_size > 0:
+                    # S_NON_LAZY_SYMBOL_POINTERS (0x6), S_LAZY_SYMBOL_POINTERS (0x7), S_SYMBOL_STUBS (0x8)
+                    indirect_sections.append((sec_type, sectname, s_addr, s_size, s_off, s_res1, s_res2))
+                if sec_type == 9 or sectname == "__mod_init_func":
                     if s_off + s_size <= len(slice_data):
                         for ioff in range(0, s_size - 7, 8):
                             fn_va = struct.unpack_from("<Q", slice_data, s_off + ioff)[0]
                             if fn_va:
                                 img.init_array.append(fn_va)
-                elif (s_flags & 0xFF) == 0x16 or sectname == "__init_offsets":
+                elif sec_type == 0x16 or sectname == "__init_offsets":
                     # Modern iOS 16+ S_INIT_FUNC_OFFSETS: 32-bit offsets relative to __TEXT base
                     if s_off + s_size <= len(slice_data):
                         for ioff in range(0, s_size - 3, 4):
@@ -845,6 +1026,8 @@ def _load_macho(path: Path, data: bytes) -> LoadedImage:
                 spos += 80
         elif cmd == 0x2 and cmdsize >= 24:  # LC_SYMTAB
             symtab_cmd = struct.unpack_from("<IIII", slice_data, pos + 8)
+        elif cmd == 0xB and cmdsize >= 64:  # LC_DYSYMTAB
+            dysymtab_cmd = struct.unpack_from("<II", slice_data, pos + 56)
         elif cmd in (0x22, 0x80000022) and cmdsize >= 48:  # LC_DYLD_INFO / LC_DYLD_INFO_ONLY
             dyld_info_cmd = struct.unpack_from("<10I", slice_data, pos + 8)
         elif cmd == 0x80000033 and cmdsize >= 16:  # LC_DYLD_EXPORTS_TRIE
@@ -865,21 +1048,30 @@ def _load_macho(path: Path, data: bytes) -> LoadedImage:
                     img.needed_libs.append(raw_nm)
         pos += cmdsize
 
+    symtab_names: list[str] = []
     if symtab_cmd:
         symoff, nsyms, stroff, strsize = symtab_cmd
-        if nsyms > 0 and (symoff >= len(slice_data) or symoff + min(nsyms, 500000) * 16 > len(slice_data) or stroff + strsize > len(slice_data)):
+        if nsyms > 0 and (
+            symoff >= len(slice_data)
+            or symoff + min(nsyms, 500000) * 16 > len(slice_data)
+            or stroff >= len(slice_data)
+            or stroff + strsize > len(slice_data)
+        ):
             img.truncated_tables.append("LC_SYMTAB")
         if symoff < len(slice_data) and stroff < len(slice_data):
             strtab = slice_data[stroff:min(len(slice_data), stroff + strsize)]
             max_avail = min(nsyms, 500000, max(0, (len(slice_data) - symoff) // 16))
             for i in range(max_avail):
                 n_strx, n_type, _n_sect, _n_desc, n_value = struct.unpack_from("<IBBHQ", slice_data, symoff + i * 16)
-                if n_value > 0 and (n_type & 0x0E) == 0x0E and n_strx < len(strtab):
+                name = ""
+                if (n_type & 0xE0) == 0 and n_strx < len(strtab):
                     end = strtab.find(b"\x00", n_strx)
                     if end > n_strx:
                         name = strtab[n_strx:end].decode("utf-8", "replace")
-                        img.symbols[name] = n_value
-                        img.addr_to_sym.setdefault(n_value, name)
+                symtab_names.append(name)
+                if name and n_value > 0 and (n_type & 0x0E) == 0x0E:
+                    img.symbols[name] = n_value
+                    img.addr_to_sym.setdefault(n_value, name)
     if dyld_info_cmd:
         if any(off and sz and off + sz > len(slice_data) for off, sz in zip(dyld_info_cmd[0::2], dyld_info_cmd[1::2])):
             img.truncated_tables.append("LC_DYLD_INFO")
@@ -899,6 +1091,43 @@ def _load_macho(path: Path, data: bytes) -> LoadedImage:
             text_base,
             img,
         )
+    # Recover GOT & stub imports from read-only __TEXT + __LINKEDIT via LC_DYSYMTAB indirect symbol table
+    # (essential for live-memory iOS 16+ dumps where dyld overwrote chained fixup slots in __DATA_CONST/__DATA).
+    if dysymtab_cmd and symtab_names and indirect_sections:
+        ind_off, n_ind = dysymtab_cmd
+        if n_ind > 0 and (ind_off >= len(slice_data) or ind_off + min(n_ind, 500000) * 4 > len(slice_data)):
+            img.truncated_tables.append("LC_DYSYMTAB")
+        if ind_off < len(slice_data) and n_ind > 0:
+            max_ind = min(n_ind, 500000, max(0, (len(slice_data) - ind_off) // 4))
+            for sec_type, _sectname, s_addr, s_size, s_off, res1, res2 in indirect_sections:
+                if res1 >= max_ind:
+                    continue
+                if sec_type in (0x6, 0x7):  # S_NON_LAZY_SYMBOL_POINTERS / S_LAZY_SYMBOL_POINTERS
+                    cnt = min(s_size // 8, max_ind - res1)
+                    for i in range(cnt):
+                        sym_idx = struct.unpack_from("<I", slice_data, ind_off + (res1 + i) * 4)[0]
+                        if (sym_idx & 0xC0000000) != 0 or sym_idx >= len(symtab_names):
+                            continue
+                        sname = symtab_names[sym_idx]
+                        if sname:
+                            img.imports.setdefault(s_addr + i * 8, sname)
+                elif sec_type == 0x8:  # S_SYMBOL_STUBS (__stubs / __auth_stubs)
+                    stub_sz = res2 if res2 >= 8 else 12
+                    cnt = min(s_size // stub_sz, max_ind - res1)
+                    for i in range(cnt):
+                        sym_idx = struct.unpack_from("<I", slice_data, ind_off + (res1 + i) * 4)[0]
+                        if (sym_idx & 0xC0000000) != 0 or sym_idx >= len(symtab_names):
+                            continue
+                        sname = symtab_names[sym_idx]
+                        if not sname:
+                            continue
+                        stub_va = s_addr + i * stub_sz
+                        stub_off = s_off + i * stub_sz
+                        if 0 <= stub_off and stub_off + 8 <= len(slice_data):
+                            stub_raw = slice_data[stub_off:min(len(slice_data), stub_off + stub_sz)]
+                            got_va = decode_arm64_stub_got_va(stub_raw, stub_va)
+                            if got_va is not None:
+                                img.imports.setdefault(got_va, sname)
     # Reconcile __mod_init_func entries whose raw on-disk value was a chained rebase slot
     if img.init_array and img.relatives:
         mod_sec = next((s for s in img.sections if s.name == "__mod_init_func"), None)
@@ -1006,61 +1235,64 @@ def _parse_macho_dyld_info(
         pos = 0
         seg_idx = 0
         seg_off = 0
-        while pos < len(stream):
-            b = stream[pos]
-            pos += 1
-            op = b & 0xF0
-            imm = b & 0x0F
-            if op == 0x00:  # REBASE_OPCODE_DONE
-                break
-            elif op == 0x10:  # SET_TYPE_IMM
-                pass
-            elif op == 0x20:  # SET_SEGMENT_AND_OFFSET_ULEB
-                seg_idx = imm
-                seg_off, pos = _decode_uleb128(stream, pos)
-            elif op == 0x30:  # ADD_ADDR_ULEB
-                delta, pos = _decode_uleb128(stream, pos)
-                seg_off = (seg_off + delta) & 0xFFFFFFFFFFFFFFFF
-            elif op == 0x40:  # ADD_ADDR_IMM_SCALED
-                seg_off += imm * 8
-            elif op == 0x50:  # DO_REBASE_IMM_TIMES
-                for _ in range(imm):
+        try:
+            while pos < len(stream):
+                b = stream[pos]
+                pos += 1
+                op = b & 0xF0
+                imm = b & 0x0F
+                if op == 0x00:  # REBASE_OPCODE_DONE
+                    break
+                elif op == 0x10:  # SET_TYPE_IMM
+                    pass
+                elif op == 0x20:  # SET_SEGMENT_AND_OFFSET_ULEB
+                    seg_idx = imm
+                    seg_off, pos = _decode_uleb128(stream, pos)
+                elif op == 0x30:  # ADD_ADDR_ULEB
+                    delta, pos = _decode_uleb128(stream, pos)
+                    seg_off = (seg_off + delta) & 0xFFFFFFFFFFFFFFFF
+                elif op == 0x40:  # ADD_ADDR_IMM_SCALED
+                    seg_off += imm * 8
+                elif op == 0x50:  # DO_REBASE_IMM_TIMES
+                    for _ in range(imm):
+                        va = _seg_va(seg_idx, seg_off)
+                        if va is not None:
+                            raw_v = img.read_va(va, 8)
+                            if raw_v and len(raw_v) == 8:
+                                img.relatives[va] = struct.unpack("<Q", raw_v)[0]
+                        seg_off += 8
+                elif op == 0x60:  # DO_REBASE_ULEB_TIMES
+                    cnt, pos = _decode_uleb128(stream, pos)
+                    for _ in range(min(cnt, 200000)):
+                        va = _seg_va(seg_idx, seg_off)
+                        if va is not None:
+                            raw_v = img.read_va(va, 8)
+                            if raw_v and len(raw_v) == 8:
+                                img.relatives[va] = struct.unpack("<Q", raw_v)[0]
+                        seg_off += 8
+                elif op == 0x70:  # DO_REBASE_ADD_ADDR_ULEB
                     va = _seg_va(seg_idx, seg_off)
                     if va is not None:
                         raw_v = img.read_va(va, 8)
                         if raw_v and len(raw_v) == 8:
                             img.relatives[va] = struct.unpack("<Q", raw_v)[0]
-                    seg_off += 8
-            elif op == 0x60:  # DO_REBASE_ULEB_TIMES
-                cnt, pos = _decode_uleb128(stream, pos)
-                for _ in range(min(cnt, 200000)):
-                    va = _seg_va(seg_idx, seg_off)
-                    if va is not None:
-                        raw_v = img.read_va(va, 8)
-                        if raw_v and len(raw_v) == 8:
-                            img.relatives[va] = struct.unpack("<Q", raw_v)[0]
-                    seg_off += 8
-            elif op == 0x70:  # DO_REBASE_ADD_ADDR_ULEB
-                va = _seg_va(seg_idx, seg_off)
-                if va is not None:
-                    raw_v = img.read_va(va, 8)
-                    if raw_v and len(raw_v) == 8:
-                        img.relatives[va] = struct.unpack("<Q", raw_v)[0]
-                delta, pos = _decode_uleb128(stream, pos)
-                seg_off = (seg_off + 8 + delta) & 0xFFFFFFFFFFFFFFFF
-            elif op == 0x80:  # DO_REBASE_ULEB_TIMES_SKIPPING_ULEB
-                cnt, pos = _decode_uleb128(stream, pos)
-                skip, pos = _decode_uleb128(stream, pos)
-                for _ in range(min(cnt, 200000)):
-                    va = _seg_va(seg_idx, seg_off)
-                    if va is not None:
-                        raw_v = img.read_va(va, 8)
-                        if raw_v and len(raw_v) == 8:
-                            img.relatives[va] = struct.unpack("<Q", raw_v)[0]
-                    seg_off = (seg_off + 8 + skip) & 0xFFFFFFFFFFFFFFFF
+                    delta, pos = _decode_uleb128(stream, pos)
+                    seg_off = (seg_off + 8 + delta) & 0xFFFFFFFFFFFFFFFF
+                elif op == 0x80:  # DO_REBASE_ULEB_TIMES_SKIPPING_ULEB
+                    cnt, pos = _decode_uleb128(stream, pos)
+                    skip, pos = _decode_uleb128(stream, pos)
+                    for _ in range(min(cnt, 200000)):
+                        va = _seg_va(seg_idx, seg_off)
+                        if va is not None:
+                            raw_v = img.read_va(va, 8)
+                            if raw_v and len(raw_v) == 8:
+                                img.relatives[va] = struct.unpack("<Q", raw_v)[0]
+                        seg_off = (seg_off + 8 + skip) & 0xFFFFFFFFFFFFFFFF
+        except ValueError:
+            img.truncated_tables.append("LC_DYLD_INFO:rebase")
 
     # 2. Bind / Weak-Bind / Lazy-Bind streams
-    def _decode_bind_stream(b_off: int, b_sz: int, *, lazy: bool = False) -> None:
+    def _decode_bind_stream(b_off: int, b_sz: int, *, lazy: bool = False, label: str = "bind") -> None:
         if not b_off or not b_sz or b_off + b_sz > len(slice_data):
             return
         stream = slice_data[b_off:b_off + b_sz]
@@ -1069,76 +1301,79 @@ def _parse_macho_dyld_info(
         seg_off = 0
         sym_name = ""
         addend = 0
-        while pos < len(stream):
-            b = stream[pos]
-            pos += 1
-            op = b & 0xF0
-            imm = b & 0x0F
-            if op == 0x00:  # BIND_OPCODE_DONE
-                if not lazy:
-                    break
-            elif op == 0x10:  # SET_DYLIB_ORDINAL_IMM
-                pass
-            elif op == 0x20:  # SET_DYLIB_ORDINAL_ULEB
-                _, pos = _decode_uleb128(stream, pos)
-            elif op == 0x30:  # SET_DYLIB_SPECIAL_IMM
-                pass
-            elif op == 0x40:  # SET_SYMBOL_TRAILING_FLAGS_IMM
-                end = stream.find(b"\x00", pos)
-                if end < 0:
-                    break
-                sym_name = stream[pos:end].decode("utf-8", "replace")
-                pos = end + 1
-            elif op == 0x50:  # SET_TYPE_IMM
-                pass
-            elif op == 0x60:  # SET_ADDEND_SLEB
-                addend, pos = _decode_sleb128(stream, pos)
-            elif op == 0x70:  # SET_SEGMENT_AND_OFFSET_ULEB
-                seg_idx = imm
-                seg_off, pos = _decode_uleb128(stream, pos)
-            elif op == 0x80:  # ADD_ADDR_ULEB
-                delta, pos = _decode_uleb128(stream, pos)
-                seg_off = (seg_off + delta) & 0xFFFFFFFFFFFFFFFF
-            elif op == 0x90:  # DO_BIND
-                va = _seg_va(seg_idx, seg_off)
-                if va is not None and sym_name:
-                    img.imports[va] = sym_name
-                    if addend:
-                        img.import_addends[va] = addend
-                seg_off += 8
-            elif op == 0xA0:  # DO_BIND_ADD_ADDR_ULEB
-                va = _seg_va(seg_idx, seg_off)
-                if va is not None and sym_name:
-                    img.imports[va] = sym_name
-                    if addend:
-                        img.import_addends[va] = addend
-                delta, pos = _decode_uleb128(stream, pos)
-                seg_off = (seg_off + 8 + delta) & 0xFFFFFFFFFFFFFFFF
-            elif op == 0xB0:  # DO_BIND_ADD_ADDR_IMM_SCALED
-                va = _seg_va(seg_idx, seg_off)
-                if va is not None and sym_name:
-                    img.imports[va] = sym_name
-                    if addend:
-                        img.import_addends[va] = addend
-                seg_off += 8 + imm * 8
-            elif op == 0xC0:  # DO_BIND_ULEB_TIMES_SKIPPING_ULEB
-                cnt, pos = _decode_uleb128(stream, pos)
-                skip, pos = _decode_uleb128(stream, pos)
-                for _ in range(min(cnt, 200000)):
+        try:
+            while pos < len(stream):
+                b = stream[pos]
+                pos += 1
+                op = b & 0xF0
+                imm = b & 0x0F
+                if op == 0x00:  # BIND_OPCODE_DONE
+                    if not lazy:
+                        break
+                elif op == 0x10:  # SET_DYLIB_ORDINAL_IMM
+                    pass
+                elif op == 0x20:  # SET_DYLIB_ORDINAL_ULEB
+                    _, pos = _decode_uleb128(stream, pos)
+                elif op == 0x30:  # SET_DYLIB_SPECIAL_IMM
+                    pass
+                elif op == 0x40:  # SET_SYMBOL_TRAILING_FLAGS_IMM
+                    end = stream.find(b"\x00", pos)
+                    if end < 0:
+                        break
+                    sym_name = stream[pos:end].decode("utf-8", "replace")
+                    pos = end + 1
+                elif op == 0x50:  # SET_TYPE_IMM
+                    pass
+                elif op == 0x60:  # SET_ADDEND_SLEB
+                    addend, pos = _decode_sleb128(stream, pos)
+                elif op == 0x70:  # SET_SEGMENT_AND_OFFSET_ULEB
+                    seg_idx = imm
+                    seg_off, pos = _decode_uleb128(stream, pos)
+                elif op == 0x80:  # ADD_ADDR_ULEB
+                    delta, pos = _decode_uleb128(stream, pos)
+                    seg_off = (seg_off + delta) & 0xFFFFFFFFFFFFFFFF
+                elif op == 0x90:  # DO_BIND
                     va = _seg_va(seg_idx, seg_off)
                     if va is not None and sym_name:
                         img.imports[va] = sym_name
                         if addend:
                             img.import_addends[va] = addend
-                    seg_off = (seg_off + 8 + skip) & 0xFFFFFFFFFFFFFFFF
-            elif op == 0xD0:  # THREADED
-                subop = imm
-                if subop == 0:  # APPLY_TABLE_SIZE
-                    _, pos = _decode_uleb128(stream, pos)
+                    seg_off += 8
+                elif op == 0xA0:  # DO_BIND_ADD_ADDR_ULEB
+                    va = _seg_va(seg_idx, seg_off)
+                    if va is not None and sym_name:
+                        img.imports[va] = sym_name
+                        if addend:
+                            img.import_addends[va] = addend
+                    delta, pos = _decode_uleb128(stream, pos)
+                    seg_off = (seg_off + 8 + delta) & 0xFFFFFFFFFFFFFFFF
+                elif op == 0xB0:  # DO_BIND_ADD_ADDR_IMM_SCALED
+                    va = _seg_va(seg_idx, seg_off)
+                    if va is not None and sym_name:
+                        img.imports[va] = sym_name
+                        if addend:
+                            img.import_addends[va] = addend
+                    seg_off += 8 + imm * 8
+                elif op == 0xC0:  # DO_BIND_ULEB_TIMES_SKIPPING_ULEB
+                    cnt, pos = _decode_uleb128(stream, pos)
+                    skip, pos = _decode_uleb128(stream, pos)
+                    for _ in range(min(cnt, 200000)):
+                        va = _seg_va(seg_idx, seg_off)
+                        if va is not None and sym_name:
+                            img.imports[va] = sym_name
+                            if addend:
+                                img.import_addends[va] = addend
+                        seg_off = (seg_off + 8 + skip) & 0xFFFFFFFFFFFFFFFF
+                elif op == 0xD0:  # THREADED
+                    subop = imm
+                    if subop == 0:  # APPLY_TABLE_SIZE
+                        _, pos = _decode_uleb128(stream, pos)
+        except ValueError:
+            img.truncated_tables.append(f"LC_DYLD_INFO:{label}")
 
-    _decode_bind_stream(bind_off, bind_sz, lazy=False)
-    _decode_bind_stream(weak_off, weak_sz, lazy=False)
-    _decode_bind_stream(lazy_off, lazy_sz, lazy=True)
+    _decode_bind_stream(bind_off, bind_sz, lazy=False, label="bind")
+    _decode_bind_stream(weak_off, weak_sz, lazy=False, label="weak_bind")
+    _decode_bind_stream(lazy_off, lazy_sz, lazy=True, label="lazy_bind")
     if exp_off and exp_sz:
         _parse_macho_exports_trie(slice_data, exp_off, exp_sz, text_base, img)
 
@@ -1151,7 +1386,12 @@ def _parse_macho_chained_fixups(
     text_base: int,
     img: LoadedImage,
 ) -> None:
-    """Decode LC_DYLD_CHAINED_FIXUPS binds and rebases into `img.imports` and `img.relatives`."""
+    """Decode LC_DYLD_CHAINED_FIXUPS binds and rebases into `img.imports` and `img.relatives`.
+
+    Stages all entries first and validates chain consistency before committing, so live-memory
+    dumped iOS 16+ Mach-O binaries (where dyld already overwrote chained fixup slots with slid
+    and/or PAC-signed pointers) do not pollute `img.relatives` or `img.imports`.
+    """
     if datasize < 28 or dataoff + datasize > len(slice_data):
         return
     fixups_ver, starts_off, imports_off, symbols_off, imports_cnt, imports_fmt, symbols_fmt = struct.unpack_from(
@@ -1210,6 +1450,22 @@ def _parse_macho_chained_fixups(
     if starts_base + 4 > len(slice_data):
         return
     seg_count = struct.unpack_from("<I", slice_data, starts_base)[0]
+
+    seg_lo = min((s.vaddr for s in img.segments if s.memsz > 0), default=text_base)
+    seg_hi = max(
+        (s.vaddr + max(s.memsz, s.filesz) for s in img.segments if s.memsz > 0),
+        default=text_base + len(slice_data),
+    )
+
+    staged_imports: dict[int, str] = {}
+    staged_addends: dict[int, int] = {}
+    staged_relatives: dict[int, int] = {}
+    total_slots = 0
+    valid_binds = 0
+    invalid_bind_ordinals = 0
+    out_of_page_steps = 0
+    out_of_image_rebases = 0
+
     for si in range(min(seg_count, 256)):
         if starts_base + 4 + (si + 1) * 4 > len(slice_data):
             break
@@ -1261,6 +1517,7 @@ def _parse_macho_chained_fixups(
                     if file_pos + 8 > len(slice_data):
                         break
                     raw = struct.unpack_from("<Q", slice_data, file_pos)[0]
+                    total_slots += 1
                     if ptr_fmt in (2, 6):  # DYLD_CHAINED_PTR_64 / DYLD_CHAINED_PTR_64_OFFSET
                         is_bind = (raw >> 63) & 1
                         step = ((raw >> 51) & 0xFFF) * 4
@@ -1270,15 +1527,22 @@ def _parse_macho_chained_fixups(
                             if ordinal < len(imports_list):
                                 sym_name, sym_addend = imports_list[ordinal]
                                 if sym_name:
-                                    img.imports[slot_va] = sym_name
+                                    staged_imports[slot_va] = sym_name
+                                    valid_binds += 1
                                     tot_add = sym_addend + inline_addend
                                     if tot_add:
-                                        img.import_addends[slot_va] = tot_add
+                                        staged_addends[slot_va] = tot_add
+                                else:
+                                    invalid_bind_ordinals += 1
+                            else:
+                                invalid_bind_ordinals += 1
                         else:
                             target = raw & 0xFFFFFFFFF
                             high8 = (raw >> 36) & 0xFF
                             base_va = (text_base + target) if ptr_fmt == 6 else target
-                            img.relatives[slot_va] = base_va | (high8 << 56)
+                            staged_relatives[slot_va] = base_va | (high8 << 56)
+                            if not (seg_lo <= base_va <= seg_hi):
+                                out_of_image_rebases += 1
                     elif ptr_fmt in (1, 7, 9, 10, 12):
                         # Apple mach-o/fixup-chains.h:
                         # 1=ARM64E (stride 8, target=vmaddr), 9=ARM64E_USERLAND (stride 8, target=vm_offset),
@@ -1297,23 +1561,59 @@ def _parse_macho_chained_fixups(
                             if ordinal < len(imports_list):
                                 sym_name, sym_addend = imports_list[ordinal]
                                 if sym_name:
-                                    img.imports[slot_va] = sym_name
+                                    staged_imports[slot_va] = sym_name
+                                    valid_binds += 1
                                     tot_add = sym_addend + inline_addend
                                     if tot_add:
-                                        img.import_addends[slot_va] = tot_add
+                                        staged_addends[slot_va] = tot_add
+                                else:
+                                    invalid_bind_ordinals += 1
+                            else:
+                                invalid_bind_ordinals += 1
                         else:
                             if is_auth:
-                                img.relatives[slot_va] = text_base + (raw & 0xFFFFFFFF)
+                                base_va = text_base + (raw & 0xFFFFFFFF)
+                                staged_relatives[slot_va] = base_va
                             else:
                                 target = raw & 0x7FFFFFFFFFF
                                 high8 = (raw >> 43) & 0xFF
                                 base_va = (text_base + target) if ptr_fmt in (7, 9, 10, 12) else target
-                                img.relatives[slot_va] = base_va | (high8 << 56)
+                                staged_relatives[slot_va] = base_va | (high8 << 56)
+                            if not (seg_lo <= base_va <= seg_hi):
+                                out_of_image_rebases += 1
                     else:
                         break
                     if step == 0:
                         break
+                    if cur_off + step >= page_size:
+                        out_of_page_steps += 1
+                        break
                     cur_off += step
+
+    # Detect dyld-applied / live-overwritten pointer chains before committing
+    corrupted = False
+    if total_slots > 0:
+        if len(imports_list) > 0 and valid_binds == 0:
+            corrupted = True
+        elif invalid_bind_ordinals > 0 and (
+            valid_binds == 0 or invalid_bind_ordinals * 4 >= (valid_binds + invalid_bind_ordinals)
+        ):
+            corrupted = True
+        elif out_of_page_steps > 0 and (
+            out_of_page_steps >= 2 or out_of_page_steps * 4 >= total_slots
+        ):
+            corrupted = True
+        elif out_of_image_rebases > 0 and (
+            out_of_image_rebases * 4 >= max(1, len(staged_relatives))
+        ):
+            corrupted = True
+
+    if corrupted:
+        return
+
+    img.imports.update(staged_imports)
+    img.import_addends.update(staged_addends)
+    img.relatives.update(staged_relatives)
 
 
 _BINARY_CACHE_LOCK = threading.Lock()
@@ -1367,7 +1667,7 @@ def decode_chained_ptr(raw_u64: int, image_base: int = 0x100000000) -> int:
 
 
 def index_macho_cfstrings(img: LoadedImage, *, limit: int = 50000) -> list[dict[str, Any]]:
-    """Fast offline index of Mach-O __cfstring entries (va -> text)."""
+    """Fast offline index of Mach-O __cfstring entries (va -> text), with ARM64e PAC stripping & live ASLR slide inference."""
     if img.fmt != "macho":
         return []
     sec = next((s for s in img.sections if s.name == "__cfstring"), None)
@@ -1375,9 +1675,123 @@ def index_macho_cfstrings(img: LoadedImage, *, limit: int = 50000) -> list[dict[
         return []
     text_seg = next((s for s in img.segments if s.name == "__TEXT"), None)
     text_base = text_seg.vaddr if text_seg is not None else 0x100000000
+    img_lo = min((s.vaddr for s in img.segments if s.memsz > 0), default=text_base)
+    img_hi = max((s.vaddr + max(s.memsz, s.filesz) for s in img.segments if s.memsz > 0), default=text_base + len(img.data))
+    utf8_secs = [s for s in img.sections if s.name == "__cstring" and s.size > 0]
+    utf16_secs = [s for s in img.sections if s.name == "__ustring" and s.size > 0]
+    str_secs = utf8_secs + utf16_secs
+
+    def _in_sections(va: int, secs: list[Section]) -> bool:
+        return any(s.vaddr <= va < s.vaddr + s.size for s in secs)
+
+    def _is_valid_cfstr_at(str_va: int, length: int, is_utf16: bool) -> bool:
+        if str_va <= 0 or length < 0 or length > 4096:
+            return False
+        unit = 2 if is_utf16 else 1
+        byte_len = length * unit
+        raw_s = img.read_va(str_va, byte_len)
+        if raw_s is None:
+            return False
+        # Require NUL terminator when readable within image
+        term = img.read_va(str_va + byte_len, unit)
+        if term is not None and term != (b"\x00\x00" if is_utf16 else b"\x00"):
+            return False
+        if length == 0:
+            return term == (b"\x00\x00" if is_utf16 else b"\x00")
+        try:
+            text = raw_s.decode("utf-16-le" if is_utf16 else "utf-8", errors="strict")
+        except UnicodeDecodeError:
+            return False
+        if "\x00" in text:
+            return False
+        printable = sum(1 for ch in text if ch.isprintable() or ch in "\r\n\t")
+        return printable * 100 >= len(text) * 85
+
+    count = min(sec.size // 32, limit)
+    # Sample entries to detect whether live-memory runtime ASLR slide inference is needed
+    sample_cap = min(count, 128)
+    samples: list[tuple[int, bool, int, int]] = []  # (clean_ptr, is_utf16, length, raw_ptr)
+    direct_valid = 0
+    out_of_bounds = 0
+    for i in range(sample_cap):
+        va = sec.vaddr + i * 32
+        off = sec.fileoff + i * 32
+        if off + 32 > len(img.data):
+            break
+        _isa, flags, raw_ptr, length = struct.unpack_from("<QQQQ", img.data, off)
+        if length > 4096 or raw_ptr == 0:
+            continue
+        is_utf16 = bool(flags & 0x10)
+        rel_ptr = img.relatives.get(va + 16)
+        if rel_ptr is not None:
+            cand_rel = strip_arm64_pac(rel_ptr, va_bits=40)
+            if _is_valid_cfstr_at(cand_rel, int(length), is_utf16):
+                direct_valid += 1
+                continue
+        clean_ptr = strip_arm64_pac(raw_ptr, va_bits=40)
+        samples.append((clean_ptr, is_utf16, int(length), raw_ptr))
+        target_secs = (utf16_secs if is_utf16 else utf8_secs) or str_secs
+        in_str_sec = _in_sections(clean_ptr, target_secs) if target_secs else (img_lo <= clean_ptr < img_hi)
+        if in_str_sec and _is_valid_cfstr_at(clean_ptr, int(length), is_utf16):
+            direct_valid += 1
+        else:
+            chained = decode_chained_ptr(raw_ptr, image_base=text_base)
+            if chained and chained != clean_ptr and _is_valid_cfstr_at(chained, int(length), is_utf16):
+                direct_valid += 1
+            elif not in_str_sec:
+                out_of_bounds += 1
+
+    inferred_slide = 0
+    if out_of_bounds > 0 and out_of_bounds > direct_valid and samples:
+        candidate_slides: dict[int, int] = {}
+        probe_samples = [s for s in samples if s[2] >= 1][:16] or samples[:16]
+        for clean_ptr, is_utf16, ln, _raw_ptr in probe_samples:
+            target_secs = (utf16_secs if is_utf16 else utf8_secs) or str_secs
+            if not target_secs:
+                target_secs = [s for s in img.sections if not s.executable and s.size > 0]
+            page_off = clean_ptr & 0xFFF
+            unit = 2 if is_utf16 else 1
+            byte_len = ln * unit
+            for cs in target_secs:
+                if cs.size < byte_len or cs.fileoff >= len(img.data):
+                    continue
+                first_va = (cs.vaddr & ~0xFFF) + page_off
+                if first_va < cs.vaddr:
+                    first_va += 0x1000
+                sec_end = cs.vaddr + cs.size
+                pages_checked = 0
+                cur_va = first_va
+                while cur_va + byte_len <= sec_end and pages_checked < 16384:
+                    pages_checked += 1
+                    slide_cand = clean_ptr - cur_va
+                    if slide_cand > 0 and (slide_cand & 0xFFF) == 0:
+                        if _is_valid_cfstr_at(cur_va, ln, is_utf16):
+                            candidate_slides[slide_cand] = candidate_slides.get(slide_cand, 0) + 1
+                    cur_va += 0x1000
+
+        best_slide = 0
+        best_score = direct_valid
+        # Score top distinct candidate slides across all sampled entries
+        ranked_cands = sorted(candidate_slides.items(), key=lambda kv: -kv[1])[:32]
+        for slide_cand, _votes in ranked_cands:
+            score = 0
+            for clean_ptr, is_utf16, ln, _raw_ptr in samples:
+                if clean_ptr < slide_cand:
+                    continue
+                unslid_va = clean_ptr - slide_cand
+                target_secs = (utf16_secs if is_utf16 else utf8_secs) or str_secs
+                if target_secs and not _in_sections(unslid_va, target_secs):
+                    continue
+                if _is_valid_cfstr_at(unslid_va, ln, is_utf16):
+                    score += 1
+            if score > best_score:
+                best_score = score
+                best_slide = slide_cand
+        if best_slide > 0 and best_score >= max(1, min(len(samples), 2) if len(samples) >= 2 else 1):
+            inferred_slide = best_slide
+
     out: list[dict[str, Any]] = []
     # Each CFConstantString is 32 bytes: [isa, flags, data_ptr, length]
-    count = min(sec.size // 32, limit)
     for i in range(count):
         va = sec.vaddr + i * 32
         off = sec.fileoff + i * 32
@@ -1386,7 +1800,16 @@ def index_macho_cfstrings(img: LoadedImage, *, limit: int = 50000) -> list[dict[
         _isa, flags, raw_ptr, length = struct.unpack_from("<QQQQ", img.data, off)
         if length > 4096:
             continue
-        str_va = img.relatives.get(va + 16) or decode_chained_ptr(raw_ptr, image_base=text_base)
+        rel_ptr = img.relatives.get(va + 16)
+        clean_ptr = strip_arm64_pac(rel_ptr if rel_ptr is not None else raw_ptr, va_bits=40)
+        if inferred_slide > 0 and clean_ptr >= inferred_slide and not (img_lo <= clean_ptr < img_hi):
+            str_va = clean_ptr - inferred_slide
+        elif img_lo <= clean_ptr < img_hi:
+            str_va = clean_ptr
+        elif rel_ptr is not None:
+            str_va = clean_ptr
+        else:
+            str_va = decode_chained_ptr(raw_ptr, image_base=text_base)
         is_utf16 = bool(flags & 0x10)
         byte_len = int(length) * (2 if is_utf16 else 1)
         raw_s = img.read_va(str_va, byte_len) if str_va else None

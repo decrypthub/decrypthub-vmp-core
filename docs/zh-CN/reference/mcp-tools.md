@@ -146,7 +146,7 @@ PC 侧高速 ARM64 ELF/Mach-O VMP 静态分析器，支持可选 SQLite 索引�
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
 | `mode` | `"dispatch" \| "deflatten"` | 否 | `"dispatch"` | 运行模式：VMP 分发器探测（`"dispatch"`）或 OLLVM CFF 反平坦化（`"deflatten"`）。 |
-| `binary` | `string` | 是 | — | 本地 ELF/Mach-O 文件路径。 |
+| `binary` | `string` | 条件必填 | `null` | 本地 ELF/Mach-O 文件路径（`mode="deflatten"` 必填；`mode="dispatch"` 且 `bundle` 提供 `imagePath` 时可选）。 |
 | `symbol` | `string \| integer` | 是 | — | 入口符号名或十六进制 VA。 |
 | `dispatch_pc` | `string \| integer` | 条件必填 | 自动发现 | 分发器 VA（`mode="dispatch"` 必填；`mode="deflatten"` 可选覆写）。 |
 | `bundle` | `string` | 否 | `null` | 可选 `emu_bundle/` 或 `.dhbox` 快照目录（`mode="dispatch"`）。 |

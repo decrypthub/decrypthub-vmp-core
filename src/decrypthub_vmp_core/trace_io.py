@@ -188,9 +188,28 @@ def normalize_trace_row(raw: dict[str, Any], default_seq: int) -> dict[str, Any]
     sp = raw.get("sp")
     if isinstance(sp, (str, int)) and not isinstance(sp, bool):
         row["sp"] = _hex64(sp)
-    regs = raw.get("regs") or raw.get("x0_x30") or raw.get("x0_x15")
+    nzcv = raw.get("nzcv")
+    if isinstance(nzcv, (str, int)) and not isinstance(nzcv, bool):
+        if not isinstance(nzcv, str) or nzcv.strip():
+            row["nzcv"] = _hex64(nzcv)
+    if "flags" in raw and raw["flags"] is not None:
+        row["flags"] = raw["flags"]
+    regs = raw.get("regs") or raw.get("x0_x30")
+    if not isinstance(regs, list):
+        lo_regs = raw.get("x0_x15")
+        hi_regs = raw.get("x16_x30")
+        if isinstance(lo_regs, list) and isinstance(hi_regs, list):
+            regs = list(lo_regs) + list(hi_regs)
+        elif isinstance(lo_regs, list):
+            regs = lo_regs
     if isinstance(regs, list):
         row["regs"] = [_hex64(r if r is not None else 0) for r in regs[:31]]
+    q0_q31 = raw.get("q0_q31")
+    if isinstance(q0_q31, list) and q0_q31:
+        row["q0_q31"] = list(q0_q31[:32])
+    simd = raw.get("simd")
+    if simd is not None and simd != [] and simd != {}:
+        row["simd"] = simd
     return row
 
 

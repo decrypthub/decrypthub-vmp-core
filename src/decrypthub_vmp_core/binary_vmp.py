@@ -31,6 +31,7 @@ from .binary_loader import (
     _load_elf,
     _load_macho,
     _make_arm64_cs,
+    decode_arm64_stub_got_va,
     decode_chained_ptr,
     index_macho_cfstrings,
     load_binary,
@@ -598,21 +599,13 @@ def scan_crypto_and_whitebox(img: LoadedImage) -> dict[str, Any]:
 
 
 def _resolve_plt_stub_target(img: LoadedImage, stub_va: int) -> str | None:
-    """Resolve a 1-hop ARM64 ADRP+LDR .plt / __stubs entry to its imported symbol name."""
-    raw = img.read_va(stub_va, 12)
-    if not raw or len(raw) < 8:
+    """Resolve a 1-hop ARM64/ARM64e `.plt` / `__stubs` / `__auth_stubs` entry to its imported symbol name."""
+    off = img.va_to_off(stub_va)
+    if off is None or off + 8 > len(img.data):
         return None
-    w0, w1 = struct.unpack_from("<II", raw, 0)
-    if (w0 & 0x9F00001F) != 0x90000010 or (w1 & 0xFFC003FF) != 0xF9400211:
-        return None
-    immlo = (w0 >> 29) & 3
-    immhi = (w0 >> 5) & 0x7FFFF
-    imm = (immhi << 2) | immlo
-    if imm & (1 << 20):
-        imm -= (1 << 21)
-    page = (stub_va & ~0xFFF) + (imm << 12)
-    got_va = page + (((w1 >> 10) & 0xFFF) * 8)
-    return img.imports.get(got_va)
+    raw = img.data[off:min(len(img.data), off + 16)]
+    got_va = decode_arm64_stub_got_va(raw, stub_va)
+    return img.imports.get(got_va) if got_va is not None else None
 
 
 def cluster_interpreter_calls(
@@ -733,6 +726,12 @@ def _file_quick_fingerprint(p: Path) -> tuple[int, int, str]:
     return st.st_size, int(st.st_mtime_ns), h.hexdigest()
 
 
+def _current_core_version() -> str:
+    import decrypthub_vmp_core  # noqa: PLC0415
+
+    return str(getattr(decrypthub_vmp_core, "__version__", ""))
+
+
 class BinaryIndexCache:
     """SQLite persistent binary index cache (<binary>.dhidx.sqlite) for instant repeat queries."""
 
@@ -758,7 +757,12 @@ class BinaryIndexCache:
                 report = json.loads(row[4])
                 if not report.get("_cacheFull"):
                     return None
+                if report.get("_coreVersion") != _current_core_version():
+                    return None
+                if report.get("partialImage"):
+                    return None
                 report.pop("_cacheFull", None)
+                report.pop("_coreVersion", None)
                 report["fromCache"] = True
                 report["cachePath"] = str(self.cache_path)
                 return report
@@ -773,6 +777,8 @@ class BinaryIndexCache:
         return None
 
     def save(self, img: LoadedImage, report: dict[str, Any]) -> None:
+        if report.get("partialImage"):
+            return
         size, mtime_ns, sha = _file_quick_fingerprint(self.binary_path)
         tmp = self.cache_path.with_name(f"{self.cache_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
         con: sqlite3.Connection | None = None
@@ -784,7 +790,7 @@ class BinaryIndexCache:
             con.execute("CREATE TABLE symbols (name TEXT, va INTEGER)")
             con.execute("CREATE INDEX idx_sym_name ON symbols(name)")
             con.execute("CREATE INDEX idx_sym_va ON symbols(va)")
-            payload = {**report, "_cacheFull": True}
+            payload = {**report, "_cacheFull": True, "_coreVersion": _current_core_version()}
             con.execute(
                 "INSERT INTO meta VALUES (1, ?, ?, ?, ?, ?)",
                 (self.SCHEMA_VERSION, size, mtime_ns, sha, json.dumps(payload, ensure_ascii=False)),
@@ -1061,7 +1067,7 @@ def analyze_binary_vmp(
         # Automatically cluster callsites to detected x30 dispatchers if multi-site
         iva = int(x30[0]["dispatcherVa"], 16)
         out["interpreterClusters"] = cluster_interpreter_calls(img, iva)
-    if cache is not None:
+    if cache is not None and not out.get("partialImage"):
         cache.save(img, out)
         out["cachePath"] = str(cache.cache_path)
     return _apply_detail_view(out, detail=detail)
@@ -1146,7 +1152,7 @@ def inspect_binary_vmp(
 
     if m == "strings":
         needle = (filter_text or "").lower()
-        lim = max(1, min(int(limit), 200))
+        lim = max(1, min(int(limit), 500))
         min_l = max(4, min(int(min_str_len), 64))
         hits: list[dict[str, Any]] = []
         seen_secs = img.sections if img.sections else [
@@ -1155,9 +1161,11 @@ def inspect_binary_vmp(
         ]
         _WORD_CHARS = set(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./:=&-%@+ ")
         for sec in seen_secs:
-            if sec.executable or sec.size <= 0:
+            if sec.executable or sec.size <= 0 or sec.fileoff < 0 or sec.fileoff >= len(img.data):
                 continue
-            blob = img.data[sec.fileoff:sec.fileoff + sec.size]
+            if sec.fileoff == 0 and sec.name in ("__bss", "__common", "__thread_bss", ".bss", ".tbss"):
+                continue
+            blob = img.data[sec.fileoff:min(len(img.data), sec.fileoff + sec.size)]
             i = 0
             n = len(blob)
             while i < n:

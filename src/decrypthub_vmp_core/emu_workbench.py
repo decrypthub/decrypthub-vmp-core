@@ -183,6 +183,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         self._max_lazy_pages = max(0, int(max_lazy_pages))
         self.lazy_pages_fetched: list[dict[str, Any]] = []
         self._lazy_failed_pages: set[int] = set()
+        self._pac_fetch_resume_pc: int | None = None
         self._live_rpc_call = rpc_call
 
         # Memory allocator state (bump + coalescing free-list + dedicated mmap region)
@@ -292,10 +293,19 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         self.patch_errors = list(self.patch_overlay.get_errors())
 
     def _on_mem_unmapped(self, uc: Uc, access: int, address: int, size: int, value: int, _u: Any) -> bool:
-        """Lazy Live-Fetch hook: pulls missing 4KB data/code pages from bundle cache or online device on demand."""
-        clean_addr = strip_arm64_pac(address)
+        """Lazy Live-Fetch & ARM64e PAC-fetch recovery hook."""
+        va_bits = 40 if (self.img is not None and self.img.fmt == "macho") else 48
+        clean_addr = strip_arm64_pac(address, va_bits=va_bits)
+        if va_bits != 40 and (address >> 40) != 0 and self._find_mapped_region(clean_addr) is None:
+            cand40 = strip_arm64_pac(address, va_bits=40)
+            if cand40 >= 0x10000 and self._find_mapped_region(cand40) is not None:
+                clean_addr = cand40
         if clean_addr < 0x10000:
             return False
+        if clean_addr != address and access == UC_MEM_FETCH_UNMAPPED and self._find_mapped_region(clean_addr) is not None:
+            uc.reg_write(A.UC_ARM64_REG_PC, clean_addr)
+            self._pac_fetch_resume_pc = clean_addr
+            return True
         page = _align_down(clean_addr)
         if page in self._lazy_failed_pages:
             return False
@@ -325,6 +335,9 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             pass
         uc.mem_write(page, padded)
         if access == UC_MEM_FETCH_UNMAPPED:
+            if clean_addr != address:
+                uc.reg_write(A.UC_ARM64_REG_PC, clean_addr)
+                self._pac_fetch_resume_pc = clean_addr
             try:
                 uc.ctl_remove_cache(page, page + _PAGE)
             except Exception:
@@ -344,12 +357,33 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         })
         return True
 
+    def _emu_start_pac_safe(self, start_pc: int, until: int, *, count: int) -> None:
+        """Invoke `self.uc.emu_start`, transparently resuming at the stripped PC after a PAC-tagged fetch fault."""
+        cur_pc = int(start_pc)
+        for _ in range(4096):
+            self._pac_fetch_resume_pc = None
+            try:
+                self.uc.emu_start(cur_pc, until, count=count)
+                return
+            except UcError:
+                resume_pc = self._pac_fetch_resume_pc
+                if resume_pc is not None and resume_pc != cur_pc:
+                    self._pac_fetch_resume_pc = None
+                    cur_pc = resume_pc
+                    continue
+                raise
 
     def _apply_file_va_slide(self, va: int) -> int:
-        if self.img is not None and self.image_slide and 0 <= va < self.image_slide:
-            for seg in self.img.segments:
-                if seg.memsz > 0 and seg.name != "__PAGEZERO" and seg.vaddr <= va < seg.vaddr + seg.memsz:
-                    return va + self.image_slide
+        if self.img is not None and self.image_slide:
+            min_va = min(
+                (seg.vaddr for seg in self.img.segments if seg.memsz > 0 and seg.name != "__PAGEZERO"),
+                default=0,
+            )
+            min_guest_va = min_va + self.image_slide
+            if 0 <= va < min_guest_va:
+                for seg in self.img.segments:
+                    if seg.memsz > 0 and seg.name != "__PAGEZERO" and seg.vaddr <= va < seg.vaddr + seg.memsz:
+                        return va + self.image_slide
         return va
 
     def _resolve_ifunc(self, resolver_guest_va: int) -> int:
@@ -491,7 +525,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         saved_bundle_ctx = self.uc.context_save() if self._bundle_regs else None
         try:
             for idx, raw_va in enumerate(ctors):
-                fn_va = (raw_va + self.image_slide) if (self.image_slide and raw_va < self.image_slide) else raw_va
+                fn_va = self._apply_file_va_slide(raw_va)
                 r = self.run_call(
                     fn_va,
                     [],
@@ -570,8 +604,13 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         if not loadable:
             raise ValueError(f"Binary image contains no loadable segments: {path}")
         min_va = min(seg.vaddr for seg in loadable)
-        # Relocate PIE ELF / Mach-O dylib starting near 0 to self.image_base; preserve Mach-O MH_EXECUTE at 0x100000000
-        self.image_slide = self.image_base if min_va < 0x10000000 else 0
+        # Relocate PIE ELF / Mach-O dylib starting near 0 to self.image_base;
+        # honor runtime ASLR slide on Mach-O MH_EXECUTE when self.image_base > min_va (e.g. live iOS snapshots)
+        self.image_slide = (
+            self.image_base
+            if min_va < 0x10000000
+            else (self.image_base - min_va if self.image_base > min_va else 0)
+        )
         # Map merged page-aligned segment intervals individually so huge Mach-O gaps never cause OOM or collide with heap/stubs
         intervals = sorted(
             (_align_down(seg.vaddr + self.image_slide), _align_up(seg.vaddr + seg.memsz + self.image_slide))
@@ -708,6 +747,9 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             regs = bundle.regs
         else:
             if binary_override is not None and self.img is None:
+                if manifest.get("imageBase"):
+                    ib = manifest["imageBase"]
+                    self.image_base = int(ib, 0) if isinstance(ib, str) else int(ib)
                 self.load_image(binary_override)
             img_ranges = _collect_image_ranges()
             for seg in manifest.get("segments", []):
@@ -1270,12 +1312,13 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                 elif cur_pg != zero_page:
                     dirty_pages[_HEAP_BASE + off] = cur_pg
 
-        # 4. TLS + anonymous mmap regions (no silent 4 MiB cap!)
-        tls_blob = bytes(self.uc.mem_read(_TLS_BASE, _PAGE * 4))
+        # 4. TLS (all 8 pages: [_TLS_BASE - _PAGE, _TLS_BASE + 7*_PAGE)) + anonymous mmap regions
+        tls_lo = _TLS_BASE - _PAGE
+        tls_blob = bytes(self.uc.mem_read(tls_lo, _PAGE * 8))
         for off in range(0, len(tls_blob), _PAGE):
             pg = tls_blob[off:off + _PAGE]
             if pg != zero_page:
-                dirty_pages[_TLS_BASE + off] = pg
+                dirty_pages[tls_lo + off] = pg
         for m_va, m_sz in self._mmap_regions.items():
             for c_off in range(0, int(m_sz), chunk_sz):
                 step = min(chunk_sz, int(m_sz) - c_off)
@@ -1380,12 +1423,13 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                 elif pg != zero_page:
                     dirty_pages[_HEAP_BASE + off] = pg
 
-        # TLS + mmap regions
-        tls_blob = bytes(self.uc.mem_read(_TLS_BASE, _PAGE * 4))
+        # TLS (all 8 pages: [_TLS_BASE - _PAGE, _TLS_BASE + 7*_PAGE)) + mmap regions
+        tls_lo = _TLS_BASE - _PAGE
+        tls_blob = bytes(self.uc.mem_read(tls_lo, _PAGE * 8))
         for off in range(0, len(tls_blob), _PAGE):
             pg = tls_blob[off:off + _PAGE]
             if pg != zero_page:
-                dirty_pages[_TLS_BASE + off] = pg
+                dirty_pages[tls_lo + off] = pg
         for m_va, m_sz in self._mmap_regions.items():
             for c_off in range(0, int(m_sz), chunk_sz):
                 step = min(chunk_sz, int(m_sz) - c_off)
@@ -1433,11 +1477,13 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         if base_snap is not None:
             self.restore_clean_state(base_snap)
 
-        # Zero any stack/heap tail dirtied by a prior post-checkpoint run
+        # Zero any stack/heap/TLS tail dirtied by a prior post-checkpoint run
         st_top = _STACK_BASE + _STACK_SIZE
         clr_lo = max(_STACK_BASE, _align_down(min(prev_sp, int(ckpt["sp"])) - 0x10000))
         if st_top > clr_lo:
             self._zero_mem_chunked(clr_lo, st_top - clr_lo)
+        if base_snap is None or not base_snap.get("tls_blob"):
+            self._zero_mem_chunked(_TLS_BASE - _PAGE, _PAGE * 8)
         ckpt_heap = int(ckpt["heap_cursor"])
         self._ensure_heap_mapped(max(prev_heap_cursor, ckpt_heap))
         if prev_heap_cursor > ckpt_heap:
@@ -1473,6 +1519,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         self.syscalls.clear()
         self.stub_calls.clear()
         self._jni_calls.clear()
+        self.objc.objc_calls.clear()
 
     def resume_from_checkpoint(
         self,
@@ -1500,6 +1547,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
     ) -> dict[str, Any]:
         """Restore a sparse checkpoint and resume execution with full tracing/analysis hooks."""
         self.restore_checkpoint(ckpt)
+        lazy_start_idx = len(self.lazy_pages_fetched)
         res = self._execute_with_hooks(
             start_pc=int(ckpt["pc"]),
             target_hex=str(ckpt.get("target") or hex(int(ckpt["pc"]))),
@@ -1523,6 +1571,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             skip_insns=skip_insns,
             count_insns=count_insns,
             hook_pcs=hook_pcs,
+            lazy_start_idx=lazy_start_idx,
         )
         res["resumedFromCheckpointSeq"] = int(ckpt.get("seq", 0))
         return res
@@ -1554,6 +1603,9 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         hook_pcs: list[dict[str, Any]] | None = None,
         stub_start_idx: int = 0,
         sc_start_idx: int = 0,
+        jni_start_idx: int = 0,
+        objc_start_idx: int = 0,
+        lazy_start_idx: int = 0,
         use_native: bool = False,
         enable_threading: bool | None = None,
         thread_quantum_insns: int = 20_000,
@@ -1562,6 +1614,9 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         self._sync_patch_overlay()
         stub_start_idx = len(self.stub_calls)
         sc_start_idx = len(self.syscalls)
+        jni_start_idx = len(self._jni_calls)
+        objc_start_idx = len(self.objc.objc_calls)
+        lazy_start_idx = len(self.lazy_pages_fetched)
         native_fallback_reason: str | None = None
         if (
             use_native
@@ -1652,12 +1707,15 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                     "traceMode": "none",
                     "executedInsns": ff_seq,
                     "memoryMap": self.memory_map_summary(),
-                    "syscalls": list(self.syscalls),
-                    "jniCalls": list(self._jni_calls),
+                    **self._run_obs_lists(
+                        sc_start_idx=sc_start_idx,
+                        jni_start_idx=jni_start_idx,
+                        objc_start_idx=objc_start_idx,
+                        lazy_start_idx=lazy_start_idx,
+                    ),
                     "unhandledStubs": unhandled_stubs,
                     "stubCallsSummary": stub_summary,
                     **({"patchErrors": list(self.patch_errors)} if self.patch_errors else {}),
-                    "lazyPagesFetched": list(self.lazy_pages_fetched),
                     "aesSchedules": self.scan_live_aes_schedules() if scan_aes_schedules else list(self.aes_schedules_captured),
                     "traceRows": [],
                 }
@@ -1677,12 +1735,15 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                     "traceMode": (trace_mode or "full").strip().lower() if record_trace else "none",
                     "executedInsns": ff_seq,
                     "memoryMap": self.memory_map_summary(),
-                    "syscalls": list(self.syscalls),
-                    "jniCalls": list(self._jni_calls),
+                    **self._run_obs_lists(
+                        sc_start_idx=sc_start_idx,
+                        jni_start_idx=jni_start_idx,
+                        objc_start_idx=objc_start_idx,
+                        lazy_start_idx=lazy_start_idx,
+                    ),
                     "unhandledStubs": unhandled_stubs,
                     "stubCallsSummary": stub_summary,
                     **({"patchErrors": list(self.patch_errors)} if self.patch_errors else {}),
-                    "lazyPagesFetched": list(self.lazy_pages_fetched),
                     "aesSchedules": live_scheds,
                     "traceRows": [],
                 }
@@ -1712,6 +1773,9 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             hook_pcs=hook_pcs,
             stub_start_idx=stub_start_idx,
             sc_start_idx=sc_start_idx,
+            jni_start_idx=jni_start_idx,
+            objc_start_idx=objc_start_idx,
+            lazy_start_idx=lazy_start_idx,
             thread_quantum_insns=thread_quantum_insns,
         )
         if ff_seq > 0:
@@ -1721,6 +1785,39 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
             res["nativeFallback"] = True
             res["nativeFallbackReason"] = native_fallback_reason
         return res
+
+    @staticmethod
+    def _format_capped_obs(
+        items: list[dict[str, Any]],
+        start_idx: int,
+        key: str,
+        *,
+        cap: int = 128,
+    ) -> dict[str, Any]:
+        sliced = list(items[start_idx:])
+        total = len(sliced)
+        if total > cap:
+            return {
+                f"{key}Total": total,
+                f"{key}Truncated": True,
+                key: sliced[:cap],
+            }
+        return {key: sliced}
+
+    def _run_obs_lists(
+        self,
+        *,
+        sc_start_idx: int,
+        jni_start_idx: int,
+        objc_start_idx: int,
+        lazy_start_idx: int,
+    ) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        out.update(self._format_capped_obs(self.syscalls, sc_start_idx, "syscalls"))
+        out.update(self._format_capped_obs(self._jni_calls, jni_start_idx, "jniCalls"))
+        out.update(self._format_capped_obs(self.objc.objc_calls, objc_start_idx, "objcCalls"))
+        out.update(self._format_capped_obs(self.lazy_pages_fetched, lazy_start_idx, "lazyPagesFetched"))
+        return out
 
     def _execute_with_hooks(
         self,
@@ -1749,6 +1846,9 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         hook_pcs: list[dict[str, Any]] | None = None,
         stub_start_idx: int = 0,
         sc_start_idx: int = 0,
+        jni_start_idx: int = 0,
+        objc_start_idx: int = 0,
+        lazy_start_idx: int = 0,
         thread_quantum_insns: int = 20_000,
     ) -> dict[str, Any]:
         mode = (trace_mode or "full").strip().lower()
@@ -2223,7 +2323,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         if hooks:
             self._flush_tb_cache()
         try:
-            self.uc.emu_start(start_pc, _SENTINEL, count=max_insns)
+            self._emu_start_pac_safe(start_pc, _SENTINEL, count=max_insns)
             if self.pthreads._py_active:
                 py_threading_report = self.pthreads.run_python_scheduler_loop(
                     max_insns=max_insns,
@@ -2351,13 +2451,16 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                 else {}
             ),
             "memoryMap": self.memory_map_summary(),
-            "syscalls": list(self.syscalls),
-            "jniCalls": list(self._jni_calls),
+            **self._run_obs_lists(
+                sc_start_idx=sc_start_idx,
+                jni_start_idx=jni_start_idx,
+                objc_start_idx=objc_start_idx,
+                lazy_start_idx=lazy_start_idx,
+            ),
             "unhandledStubs": unhandled_stubs,
             "stubCallsSummary": stub_summary,
             **({"patchErrors": list(self.patch_errors)} if self.patch_errors else {}),
             **({"registeredNatives": list(self.registered_natives)} if self.registered_natives else {}),
-            "lazyPagesFetched": list(self.lazy_pages_fetched),
             "aesSchedules": live_scheds,
             "traceRows": trace_rows,
         }
@@ -2819,8 +2922,10 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
                 mmap_blobs.append((m_va, bytes(self.uc.mem_read(m_va, m_sz))))
             except Exception:
                 pass
+        tls_blob = bytes(self.uc.mem_read(_TLS_BASE - _PAGE, _PAGE * 8))
         return {
             "wr_segs": wr_segs,
+            "tls_blob": tls_blob,
             "heap_prefix": heap_prefix,
             "heap_cursor": self._heap_cursor,
             "allocs": dict(self._allocs),
@@ -2835,9 +2940,11 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         }
 
     def restore_clean_state(self, snap: dict[str, Any]) -> None:
-        """Restore writable image segments, heap, mmap, and VFS state captured by `capture_clean_state`."""
+        """Restore writable image segments, TLS, heap, mmap, and VFS state captured by `capture_clean_state`."""
         for va, blob in snap["wr_segs"]:
             self.uc.mem_write(va, blob)
+        if snap.get("tls_blob"):
+            self.uc.mem_write(_TLS_BASE - _PAGE, snap["tls_blob"])
         self._ensure_heap_mapped(int(snap["heap_cursor"]))
         if snap.get("heap_prefix"):
             self.uc.mem_write(_HEAP_BASE, snap["heap_prefix"])
@@ -2861,6 +2968,7 @@ class Arm64EmuWorkbench(JniEnvMixin, PosixStubsMixin):
         self.syscalls.clear()
         self.stub_calls.clear()
         self._jni_calls.clear()
+        self.objc.objc_calls.clear()
 
     @classmethod
     def probe_crypto_oracle(

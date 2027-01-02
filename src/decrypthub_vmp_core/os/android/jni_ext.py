@@ -64,7 +64,72 @@ def _read_jvalue_array(wb: "Arm64EmuWorkbench", arr_ptr: int, max_args: int = 8)
     return vals
 
 
-def _decode_jni_arg_for_rpc(wb: "Arm64EmuWorkbench", raw_val: int) -> Any:
+def _parse_jni_param_types(msig: str) -> list[str] | None:
+    """Parse JNI method descriptor parameter types, e.g. '(ZISBLjava/lang/String;[B)V'."""
+    if not msig or "(" not in msig or ")" not in msig:
+        return None
+    inner = msig[msig.find("(") + 1 : msig.find(")")]
+    out: list[str] = []
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch in "ZBSCIJFD":
+            out.append(ch)
+            i += 1
+        elif ch == "L":
+            end = inner.find(";", i + 1)
+            if end < 0:
+                return None
+            out.append(inner[i : end + 1])
+            i = end + 1
+        elif ch == "[":
+            start = i
+            while i < n and inner[i] == "[":
+                i += 1
+            if i >= n:
+                return None
+            if inner[i] == "L":
+                end = inner.find(";", i + 1)
+                if end < 0:
+                    return None
+                i = end + 1
+            elif inner[i] in "ZBSCIJFD":
+                i += 1
+            else:
+                return None
+            out.append(inner[start:i])
+        else:
+            return None
+    return out
+
+
+def _decode_jni_arg_for_rpc(
+    wb: "Arm64EmuWorkbench",
+    raw_val: int,
+    jni_type: str | None = None,
+) -> Any:
+    if jni_type == "Z":
+        return bool(int(raw_val) & 0xFF)
+    if jni_type == "B":
+        v = int(raw_val) & 0xFF
+        return v - 256 if (v & 0x80) else v
+    if jni_type == "S":
+        v = int(raw_val) & 0xFFFF
+        return v - 65536 if (v & 0x8000) else v
+    if jni_type == "C":
+        return int(raw_val) & 0xFFFF
+    if jni_type == "I":
+        return _s32(raw_val)
+    if jni_type == "J":
+        u = int(raw_val) & 0xFFFFFFFFFFFFFFFF
+        return u - (1 << 64) if (u & (1 << 63)) else u
+    if jni_type == "F":
+        return struct.unpack("<f", struct.pack("<I", int(raw_val) & 0xFFFFFFFF))[0]
+    if jni_type == "D":
+        return struct.unpack("<d", struct.pack("<Q", int(raw_val) & 0xFFFFFFFFFFFFFFFF))[0]
+    if jni_type is not None and jni_type.startswith(("L", "[")) and int(raw_val) == 0:
+        return None
     obj = wb._jni_objects.get(raw_val)
     if obj is None:
         return raw_val
@@ -75,28 +140,95 @@ def _decode_jni_arg_for_rpc(wb: "Arm64EmuWorkbench", raw_val: int) -> Any:
     return str(obj)
 
 
-def _marshal_return_value(wb: "Arm64EmuWorkbench", kind: str, val: Any) -> None:
+def _coerce_bool_return(val: Any) -> int:
+    if isinstance(val, bool):
+        return 1 if val else 0
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ("false", "0", "", "null", "none", "no"):
+            return 0
+        if s in ("true", "1", "yes"):
+            return 1
+        try:
+            return 1 if int(s, 0) != 0 else 0
+        except ValueError:
+            return 1
+    if isinstance(val, (int, float)):
+        return 1 if val != 0 else 0
+    return 1 if val else 0
+
+
+def _coerce_int_return(kind_low: str, val: Any) -> int:
+    if val is None:
+        return 0
+    if isinstance(val, bool):
+        return 1 if val else 0
+    if isinstance(val, str):
+        s = val.strip()
+        if not s or s.lower() in ("null", "none"):
+            return 0
+        if "char" in kind_low and len(val) == 1 and not val.isdigit():
+            return ord(val)
+        try:
+            return int(s, 0)
+        except ValueError:
+            try:
+                return int(float(s))
+            except ValueError:
+                return 0
+    return int(val)
+
+
+def _extract_bytes_hex(val: Any) -> bytes | None:
+    if isinstance(val, (bytes, bytearray)):
+        return bytes(val)
+    if isinstance(val, dict):
+        if val.get("type") == "bytes" and "hex" in val:
+            return bytes.fromhex(str(val["hex"]))
+        if "$bytesHex" in val:
+            return bytes.fromhex(str(val["$bytesHex"]))
+        if isinstance(val.get("resultHex"), str):
+            return bytes.fromhex(val["resultHex"])
+    return None
+
+
+def _marshal_return_value(
+    wb: "Arm64EmuWorkbench",
+    kind: str,
+    val: Any,
+    *,
+    msig: str = "",
+    from_rpc: bool = False,
+) -> None:
     uc = wb.uc
     low = kind.lower()
     if "void" in low:
         return
     if "boolean" in low:
-        uc.reg_write(A.UC_ARM64_REG_X0, 1 if val else 0)
+        uc.reg_write(A.UC_ARM64_REG_X0, _coerce_bool_return(val))
         return
     if any(t in low for t in ("byte", "char", "short", "int", "long")):
-        uc.reg_write(A.UC_ARM64_REG_X0, int(val or 0) & 0xFFFFFFFFFFFFFFFF)
+        uc.reg_write(A.UC_ARM64_REG_X0, _coerce_int_return(low, val) & 0xFFFFFFFFFFFFFFFF)
         return
     # Object return
+    ret_sig = msig.rsplit(")", 1)[1] if ")" in msig else ""
     if val is None:
         uc.reg_write(A.UC_ARM64_REG_X0, 0)
-    elif isinstance(val, int) and val in wb._jni_objects:
+        return
+    if isinstance(val, dict) and (val.get("null") is True or val.get("type") == "null"):
+        uc.reg_write(A.UC_ARM64_REG_X0, 0)
+        return
+    if isinstance(val, str) and val.strip() == "null" and (from_rpc or ret_sig != "Ljava/lang/String;"):
+        uc.reg_write(A.UC_ARM64_REG_X0, 0)
+        return
+    if isinstance(val, int) and val in wb._jni_objects:
         uc.reg_write(A.UC_ARM64_REG_X0, val)
-    elif isinstance(val, (bytes, bytearray)):
-        uc.reg_write(A.UC_ARM64_REG_X0, wb.jni_register_object(bytearray(val)))
-    elif isinstance(val, dict) and val.get("type") == "bytes" and "hex" in val:
-        uc.reg_write(A.UC_ARM64_REG_X0, wb.jni_register_object(bytearray(bytes.fromhex(str(val["hex"])))))
-    else:
-        uc.reg_write(A.UC_ARM64_REG_X0, wb.jni_register_object(val))
+        return
+    raw_bytes = _extract_bytes_hex(val)
+    if raw_bytes is not None:
+        uc.reg_write(A.UC_ARM64_REG_X0, wb.jni_register_object(bytearray(raw_bytes)))
+        return
+    uc.reg_write(A.UC_ARM64_REG_X0, wb.jni_register_object(val))
 
 
 def resolve_jni_invocation(
@@ -134,7 +266,7 @@ def resolve_jni_invocation(
     )
     if handler is not None:
         val = handler(wb, target_h, raw_args) if callable(handler) else handler
-        _marshal_return_value(wb, kind, val)
+        _marshal_return_value(wb, kind, val, msig=msig)
         return
 
     # 2. User patch overlay JNI mocks (crash-isolated)
@@ -143,7 +275,7 @@ def resolve_jni_invocation(
         handled, val = overlay.invoke_jni_mock(cname, mname, msig or None, wb, target_h, raw_args)
         if handled:
             call_rec["patchedByOverlay"] = True
-            _marshal_return_value(wb, kind, val)
+            _marshal_return_value(wb, kind, val, msig=msig)
             return
 
     # 3. Existing `jni_callbacks` dict (Class.method or method)
@@ -154,20 +286,29 @@ def resolve_jni_invocation(
     )
     if cb is not None:
         val = cb(wb, target_h, raw_args)
-        _marshal_return_value(wb, kind, val)
+        _marshal_return_value(wb, kind, val, msig=msig)
         return
 
     # 3.5 Built-in offline Standard Java / Android JNI class library
     std_ok, std_val = dispatch_java_stdlib(wb, kind, cname, mname, msig, target_h, raw_args)
     if std_ok:
         call_rec["resolvedVia"] = "java-stdlib"
-        _marshal_return_value(wb, kind, std_val)
+        _marshal_return_value(wb, kind, std_val, msig=msig)
         return
 
     # 4. Automatic Live RPC fallback when LiveBridge.rpc_call is attached
     rpc_fn = getattr(wb, "_live_rpc_call", None)
     if callable(rpc_fn):
         try:
+            param_types = _parse_jni_param_types(msig)
+            if param_types is not None:
+                rpc_args = [
+                    _decode_jni_arg_for_rpc(wb, raw_args[i], pt)
+                    for i, pt in enumerate(param_types)
+                    if i < len(raw_args)
+                ]
+            else:
+                rpc_args = [_decode_jni_arg_for_rpc(wb, a) for a in raw_args]
             rpc_resp = rpc_fn({
                 "kind": "jni",
                 "op": kind,
@@ -175,23 +316,33 @@ def resolve_jni_invocation(
                 "method": mname,
                 "sig": msig,
                 "target": _decode_jni_arg_for_rpc(wb, target_h),
-                "args": [_decode_jni_arg_for_rpc(wb, a) for a in raw_args],
+                "args": rpc_args,
             })
             if isinstance(rpc_resp, dict) and rpc_resp.get("ok", True):
                 call_rec["resolvedVia"] = "live-rpc"
-                rpc_val = rpc_resp.get("result")
-                if isinstance(rpc_val, (str, int, float, bool, dict)) or rpc_val is None:
+                if isinstance(rpc_resp.get("resultHex"), str) and rpc_resp["resultHex"]:
+                    rpc_val: Any = {"type": "bytes", "hex": rpc_resp["resultHex"]}
+                else:
+                    rpc_val = rpc_resp.get("result")
+                    if isinstance(rpc_val, dict) and "$bytesHex" in rpc_val:
+                        rpc_val = {"type": "bytes", "hex": str(rpc_val["$bytesHex"])}
+                rec_val: Any = rpc_val
+                if isinstance(rec_val, (bytes, bytearray)):
+                    rec_val = {"type": "bytes", "hex": bytes(rec_val).hex()}
+                elif isinstance(rec_val, str) and rec_val.strip() == "null":
+                    rec_val = None
+                if isinstance(rec_val, (str, int, float, bool, dict)) or rec_val is None:
                     if not hasattr(wb, "_recorded_rpc_jni_mocks"):
                         wb._recorded_rpc_jni_mocks = {}
-                    wb._recorded_rpc_jni_mocks[f"{cname}.{mname}{msig}" if msig else f"{cname}.{mname}"] = rpc_val
-                    wb._recorded_rpc_jni_mocks.setdefault(f"{cname}.{mname}", rpc_val)
-                _marshal_return_value(wb, kind, rpc_val)
+                    wb._recorded_rpc_jni_mocks[f"{cname}.{mname}{msig}" if msig else f"{cname}.{mname}"] = rec_val
+                    wb._recorded_rpc_jni_mocks.setdefault(f"{cname}.{mname}", rec_val)
+                _marshal_return_value(wb, kind, rpc_val, msig=msig, from_rpc=True)
                 return
         except Exception as exc:  # noqa: BLE001
             call_rec["rpcError"] = str(exc)
 
     call_rec["unmocked"] = True
-    _marshal_return_value(wb, kind, None)
+    _marshal_return_value(wb, kind, None, msig=msig)
 
 
 def install_extended_jni_slots(
@@ -215,6 +366,17 @@ def install_extended_jni_slots(
             mid = int(uc.reg_read(A.UC_ARM64_REG_X2))
             if mode == "varargs":
                 raw_args = [int(uc.reg_read(_XREGS[i])) for i in range(3, 8)]
+                # Read up to 3 AAPCS64 stack spill args when method signature has >5 params
+                meta_i = wb._jni_objects.get(mid)
+                msig_i = str(meta_i[3]) if isinstance(meta_i, tuple) and len(meta_i) >= 4 else ""
+                ptypes_i = _parse_jni_param_types(msig_i)
+                if ptypes_i and len(ptypes_i) > 5:
+                    sp_v = int(uc.reg_read(A.UC_ARM64_REG_SP))
+                    for si in range(min(len(ptypes_i) - 5, 3)):
+                        try:
+                            raw_args.append(struct.unpack("<Q", bytes(uc.mem_read(sp_v + si * 8, 8)))[0])
+                        except Exception:
+                            break
             elif mode == "valist":
                 raw_args = _read_aapcs64_va_list_vals(wb, int(uc.reg_read(A.UC_ARM64_REG_X3)))
             else:  # "array" (jvalue*)
@@ -230,6 +392,17 @@ def install_extended_jni_slots(
             cname = cls_obj[1] if isinstance(cls_obj, tuple) and len(cls_obj) > 1 else str(cls_obj)
             if mode == "varargs":
                 raw_args = [int(uc.reg_read(_XREGS[i])) for i in range(3, 8)]
+                # Read up to 3 AAPCS64 stack spill args when method signature has >5 params
+                meta_i = wb._jni_objects.get(mid)
+                msig_i = str(meta_i[3]) if isinstance(meta_i, tuple) and len(meta_i) >= 4 else ""
+                ptypes_i = _parse_jni_param_types(msig_i)
+                if ptypes_i and len(ptypes_i) > 5:
+                    sp_v = int(uc.reg_read(A.UC_ARM64_REG_SP))
+                    for si in range(min(len(ptypes_i) - 5, 3)):
+                        try:
+                            raw_args.append(struct.unpack("<Q", bytes(uc.mem_read(sp_v + si * 8, 8)))[0])
+                        except Exception:
+                            break
             elif mode == "valist":
                 raw_args = _read_aapcs64_va_list_vals(wb, int(uc.reg_read(A.UC_ARM64_REG_X3)))
             else:
